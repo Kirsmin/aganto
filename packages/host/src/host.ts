@@ -1,0 +1,1104 @@
+import * as path from 'node:path'
+import * as fs from 'node:fs'
+import { zodToJsonSchema } from 'zod-to-json-schema'
+import {
+  Event, NewEvent, JournalEntry, SessionHeader, Project, QueueItem, PlanItem,
+  PermissionMode, WsServer, WorkProfile, ProviderProfile, DEFAULT_PROFILE, newId,
+} from '@aganto/schema'
+import { Store } from '@aganto/store'
+import { fold, seedEvents, renderContext, emptyProjection, type SessionProjection } from '@aganto/core'
+import { createBuiltinTools, type ToolDef, type ToolContext, type FileOpMeta, type ToolResultValue } from '@aganto/tools'
+import { Config } from './settings.js'
+import { makeFsService, scanIntent, resultEntries, planUndo, gitSnapshot, hashBytes, type UndoResult } from './fsjournal.js'
+import { buildRequestBody, streamChat, type ChatTool } from './llm.js'
+import { evaluatePlan, memoryCovers, rememberPlan, modifiedPlanWithinBounds, APPROVAL_WHITELIST } from './gate.js'
+import { PluginSupervisor } from './plugins.js'
+
+export interface ActiveRun {
+  runId: string
+  abort: AbortController
+  soft: boolean
+  status: 'running' | 'waiting-approval'
+  done: Promise<void>
+  resolveDone: () => void
+}
+
+export interface Injection { text: string; source: 'user' | 'agent-message' | 'subagent-settled'; causationId?: string; from?: string }
+
+export interface Runtime {
+  header: SessionHeader
+  activeRun: ActiveRun | null
+  injections: Injection[]
+  approvalWaiters: Map<string, (d: ApprovalDecisionInternal) => void>
+  reads: Set<string>
+  projCache: SessionProjection | null
+  pinnedToolVersions: Record<string, string> | null
+  fixedPermission: PermissionMode | null // 子 Session 创建时永久固定
+}
+
+export interface ApprovalDecisionInternal {
+  decision: 'approve' | 'reject'
+  modifiedPlan?: PlanItem[]
+  by: 'user' | 'reviewer' | 'memory' | 'timeout'
+}
+
+interface HostTool {
+  name: string
+  description: string
+  jsonSchema: any
+  readonly: boolean
+  version: string
+  def?: ToolDef
+  plugin?: { id: string; tool: string; resourceKeys: string[]; undo: any }
+}
+
+export interface HostOptions {
+  dataDir: string
+  retryDelays?: number[]
+  reviewer?: (providerId: string, prompt: string) => Promise<string> // 测试注入
+}
+
+export class Host {
+  store: Store
+  config: Config
+  supervisor: PluginSupervisor
+  runtimes = new Map<string, Runtime>()
+  listeners = new Set<(msg: WsServer) => void>
+  settleWaiters = new Map<string, ((r: { stopReason: string; finalText: string }) => void)[]>()
+  jobs = new Map<string, { command: string; cwd: string; output: string; done: boolean; proc: any }>()
+  builtin = new Map<string, ToolDef>()
+  closed = false
+  retryDelays: number[]
+  reviewerFn: (providerId: string, prompt: string) => Promise<string>
+  fsService: ReturnType<typeof makeFsService>
+
+  constructor(opts: HostOptions) {
+    this.store = new Store(opts.dataDir)
+    this.config = new Config(this.store)
+    this.retryDelays = opts.retryDelays ?? [5000, 10000, 30000, 60000, 300000]
+    this.fsService = makeFsService(this.store)
+    for (const t of createBuiltinTools()) this.builtin.set(t.name, t)
+    const cfg = this.config
+    this.supervisor = new PluginSupervisor(() => cfg.plugins, {
+      get idleKillSec() { return cfg.settings.plugin.idleKillSec },
+      get maxHeapMB() { return cfg.settings.plugin.maxHeapMB },
+    })
+    this.supervisor.onCrash = (pluginId, error, restarts) => {
+      // 崩溃事件落到当前活跃 session（无则不落事件，仅状态）
+      const active = [...this.runtimes.values()].find((r) => r.activeRun)
+      if (active) {
+        this.commit([{ t: 'plugin.crash', projectId: active.header.projectId, sessionId: active.header.id, runId: active.activeRun?.runId ?? null, payload: { pluginId, error, restarts } }])
+      }
+    }
+    this.reviewerFn = opts.reviewer ?? (async (providerId, prompt) => {
+      const provider = this.config.provider(providerId)
+      if (!provider) throw new Error('未配置审核模型')
+      const body = buildRequestBody(provider, [{ role: 'user', content: prompt }], undefined, { maxTokens: 2000 }, false)
+      const res = await fetch(provider.baseURL.replace(/\/$/, '') + '/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${provider.apiKey}` },
+        body: JSON.stringify(body),
+      })
+      const j: any = await res.json()
+      return j.choices?.[0]?.message?.content ?? ''
+    })
+  }
+
+  // ---------- 基础设施 ----------
+  broadcast(msg: WsServer) { for (const l of this.listeners) { try { l(msg) } catch {} } }
+
+  commit(events: NewEvent[], journal: JournalEntry[] = []): Event[] {
+    if (this.closed) return []
+    const { events: committed } = this.store.commit(events, journal)
+    for (const e of committed) {
+      const rt = this.runtimes.get(e.sessionId)
+      if (rt) rt.projCache = null
+    }
+    this.broadcast({ type: 'events', events: committed })
+    return committed
+  }
+
+  runtime(sessionId: string): Runtime {
+    let rt = this.runtimes.get(sessionId)
+    if (!rt) {
+      const header = this.store.getSession(sessionId)
+      if (!header) throw new Error(`未知 session ${sessionId}`)
+      rt = {
+        header, activeRun: null, injections: [], approvalWaiters: new Map(), reads: new Set(),
+        projCache: null, pinnedToolVersions: null,
+        fixedPermission: header.parentSession ? this.store.kvGet(`fixedPerm:${sessionId}`, null) : null,
+      }
+      this.runtimes.set(sessionId, rt)
+    }
+    return rt
+  }
+
+  projection(sessionId: string): SessionProjection {
+    if (this.closed) return emptyProjection()
+    const rt = this.runtime(sessionId)
+    if (!rt.projCache) {
+      rt.projCache = fold(this.store.sessionEvents(sessionId))
+      for (const r of rt.projCache.reads) rt.reads.add(path.resolve(rt.header.cwd, r))
+    }
+    return rt.projCache
+  }
+
+  permission(projectId: string): PermissionMode {
+    return this.store.latestPermission(projectId)
+      ?? this.store.getProject(projectId)?.permission
+      ?? this.config.settings.permission.mode
+  }
+
+  sessionPermission(sessionId: string): PermissionMode {
+    const rt = this.runtime(sessionId)
+    if (rt.fixedPermission) return rt.fixedPermission
+    return this.permission(rt.header.projectId)
+  }
+
+  profileFor(sessionId: string): WorkProfile {
+    const rt = this.runtime(sessionId)
+    return this.config.profile(rt.header.profileId) ?? DEFAULT_PROFILE
+  }
+
+  // ---------- 工具注册 ----------
+  hostTools(sessionId: string): HostTool[] {
+    const profile = this.profileFor(sessionId)
+    const out: HostTool[] = []
+    for (const name of profile.tools) {
+      const def = this.builtin.get(name)
+      if (!def) continue
+      out.push({
+        name, description: def.description,
+        jsonSchema: zodToJsonSchema(def.params as any, { target: 'openApi3' }),
+        readonly: def.readonly, version: def.version, def,
+      })
+    }
+    for (const { pluginId, meta } of this.supervisor.readyTools()) {
+      const name = `${pluginId}_${meta.name}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+      out.push({
+        name, description: meta.description, jsonSchema: meta.parameters,
+        readonly: meta.readonly, version: '1',
+        plugin: { id: pluginId, tool: meta.name, resourceKeys: meta.resourceKeys, undo: this.supervisor.defaultUndo(meta) },
+      })
+    }
+    // tool schema 按 session 钉版本
+    const rt = this.runtime(sessionId)
+    if (!rt.pinnedToolVersions) {
+      rt.pinnedToolVersions = {}
+      for (const t of out) rt.pinnedToolVersions[t.name] = t.version
+    }
+    return out
+  }
+
+  chatTools(sessionId: string): ChatTool[] {
+    return this.hostTools(sessionId).map((t) => ({
+      type: 'function', function: { name: t.name, description: t.description, parameters: t.jsonSchema },
+    }))
+  }
+
+  makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[]): ToolContext {
+    const rt = this.runtime(sessionId)
+    const host = this
+    return {
+      sessionId, projectId: rt.header.projectId, cwd: rt.header.cwd,
+      workspaceRoot: this.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd,
+      signal, deadlineMs,
+      services: {
+        fs: {
+          async writeFile(p, content) { const m = await host.fsService.writeFile(p, content); metaSink.push(m); return m },
+          async deleteFile(p) { const m = await host.fsService.deleteFile(p); metaSink.push(m); return m },
+          async moveFile(s, d) { const m = await host.fsService.moveFile(s, d); metaSink.push(m); return m },
+        },
+        blobPut: async (data) => this.store.blobPut(data),
+        blobGet: async (ref) => this.store.blobGet(ref),
+        markRead: (p) => rt.reads.add(path.resolve(rt.header.cwd, p)),
+        hasRead: (p) => rt.reads.has(path.resolve(rt.header.cwd, p)),
+        subagents: {
+          create: (req) => this.subagentCreate(sessionId, req),
+          awaitSettled: (childId, sig) => this.awaitSettled(childId, sig),
+          send: (toNameOrId, text) => this.agentSend(sessionId, toNameOrId, text),
+          list: (scope) => this.agentList(sessionId, scope),
+        },
+        jobs: {
+          start: async (command, cwd, timeoutSec) => {
+            const jobId = newId('job')
+            const proc = Bun.spawn(['bash', '-c', command], { cwd, stdout: 'pipe', stderr: 'pipe', detached: true } as any)
+            const job = { command, cwd, output: '', done: false, proc }
+            this.jobs.set(jobId, job)
+            const collect = async (stream: ReadableStream<Uint8Array>) => {
+              const reader = stream.getReader(); const dec = new TextDecoder()
+              try { while (true) { const { done, value } = await reader.read(); if (done) break; job.output += dec.decode(value, { stream: true }) } } catch {}
+            }
+            Promise.all([collect(proc.stdout as any), collect(proc.stderr as any)]).then(() => { job.done = true })
+            setTimeout(() => { try { process.kill(-proc.pid, 'SIGKILL') } catch { try { proc.kill() } catch {} } }, Math.min(timeoutSec, 600) * 1000)
+            await new Promise((r) => setTimeout(r, 200))
+            return { jobId, preview: job.output.slice(0, 2000) }
+          },
+        },
+      },
+    }
+  }
+
+  // ---------- 队列与运行入口 ----------
+  enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string): { runId?: string; queued?: QueueItem } {
+    const rt = this.runtime(sessionId)
+    if (mode === 'abort-insert' && rt.activeRun) {
+      this.interrupt(sessionId, 'hard')
+      const done = rt.activeRun.done
+      done.then(() => this.startRun(sessionId, text, { providerIdOverride }))
+      return {}
+    }
+    if (rt.activeRun) {
+      const item: QueueItem = { id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: mode === 'insert' ? 'insert' : 'queue', createdAt: Date.now() }
+      this.store.queuePush(item)
+      this.broadcast({ type: 'queue', projectId: rt.header.projectId, items: this.store.queueList(rt.header.projectId) })
+      return { queued: item }
+    }
+    const runId = this.startRun(sessionId, text, { providerIdOverride })
+    return { runId }
+  }
+
+  broadcastQueue(projectId: string) {
+    this.broadcast({ type: 'queue', projectId, items: this.store.queueList(projectId) })
+  }
+
+  /** 将队列中的消息立即发送：空闲则直接启动；运行中则在当前步骤结束后立即插入 */
+  sendQueueNow(id: string): { runId?: string; queued?: QueueItem } {
+    const item = this.store.queueGet(id)
+    if (!item) throw new Error('无此队列项')
+    this.store.queueRemove(id)
+    this.broadcastQueue(item.projectId)
+    return this.enqueueOrStart(item.sessionId, item.text, 'insert')
+  }
+
+  drainQueue(sessionId: string) {
+    if (this.closed) return
+    const rt = this.runtime(sessionId)
+    if (rt.activeRun) return
+    // 先投递未消费的注入（结算/消息）
+    if (rt.injections.length) {
+      const inj = rt.injections.shift()!
+      this.startRun(sessionId, inj.text, { source: inj.source, causationId: inj.causationId, from: inj.from })
+      return
+    }
+    const items = this.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId && q.mode === 'queue')
+    if (items.length) {
+      const next = items[0]
+      this.store.queueRemove(next.id)
+      this.broadcastQueue(rt.header.projectId)
+      this.startRun(sessionId, next.text)
+    }
+  }
+
+  drainInjections(sessionId: string, runId: string) {
+    const rt = this.runtime(sessionId)
+    const events: NewEvent[] = []
+    // 持久化队列中的 insert 项
+    const inserts = this.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId && q.mode === 'insert')
+    for (const q of inserts) {
+      events.push({ t: 'user.msg', projectId: rt.header.projectId, sessionId, runId, payload: { text: q.text, source: 'user' } })
+      this.store.queueRemove(q.id)
+    }
+    if (inserts.length) this.broadcastQueue(rt.header.projectId)
+    // 内存注入（agent-message / subagent-settled，崩溃由 inbox/结算恢复）
+    while (rt.injections.length) {
+      const inj = rt.injections.shift()!
+      events.push({
+        t: 'user.msg', projectId: rt.header.projectId, sessionId, runId,
+        causationId: inj.causationId,
+        payload: { text: inj.text, source: inj.source, from: inj.from },
+      })
+    }
+    if (events.length) this.commit(events)
+  }
+
+  // ---------- 主循环 ----------
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string } = {}): string {
+    const rt = this.runtime(sessionId)
+    if (rt.activeRun) throw new Error('session busy')
+    const runId = newId('run')
+    const profile = this.profileFor(sessionId)
+    const provider = this.config.provider(opts.providerIdOverride ?? profile.providerId)
+    let resolveDone = () => {}
+    const done = new Promise<void>((r) => { resolveDone = r })
+    const active: ActiveRun = { runId, abort: new AbortController(), soft: false, status: 'running', done, resolveDone }
+    rt.activeRun = active
+
+    const base = { projectId: rt.header.projectId, sessionId, runId }
+    this.commit([
+      { t: 'user.msg', ...base, causationId: opts.causationId, payload: { text, source: opts.source ?? 'user', from: opts.from } },
+      { t: 'run.started', ...base, payload: { profileId: profile.id, model: provider?.model ?? '(未配置)', providerId: provider?.id ?? '' } },
+    ])
+    this.broadcast({ type: 'run', sessionId, runId, status: 'running' })
+
+    const loop = async () => {
+      let stopReason: any = 'stop'
+      let finalText = ''
+      let errorText: string | undefined
+      try {
+        if (!provider) throw new Error('未配置 provider：请在设置页添加并选择')
+        // run 开始隐藏 ref 快照（journal 优先，git 兜底）
+        const snap = await gitSnapshot(rt.header.cwd, runId).catch(() => null)
+        if (snap) this.store.kvSet(`snapshot:${runId}`, snap)
+        let steps = 0
+        while (steps++ < 64) {
+          this.drainInjections(sessionId, runId)
+          if (active.soft) { stopReason = 'interrupted'; break }
+          const events = this.store.sessionEvents(sessionId)
+          const thinking = provider.thinking !== 'off'
+          const rendered = renderContext(events, {
+            systemPrompt: this.systemPromptFor(sessionId, profile),
+            capability: { thinking, reasoningPassback: provider.reasoningPassback, supportsTools: provider.supportsTools },
+            toolVersions: rt.pinnedToolVersions ?? {},
+            modelParams: { model: provider.model, ...profile.params, thinking: provider.thinking },
+          })
+          const tools = this.chatTools(sessionId)
+          const body = buildRequestBody(provider, rendered.messages, tools.length ? tools : undefined, profile.params, true)
+          this.commit([{ t: 'llm.request', ...base, payload: { ctxHash: rendered.ctxHash, model: provider.model, raw: body } }])
+          const result = await streamChat(provider, body, active.abort.signal, {
+            onDelta: (kind, textDelta, callId) => this.broadcast({ type: 'delta', sessionId, runId, kind, text: textDelta, callId }),
+          }, this.retryDelays)
+          this.config.calibrate(provider.id, rendered.estimateTokens, result.usage.inputTokens)
+          this.commit([{ t: 'llm.response', ...base, payload: { raw: result.message, usage: result.usage, stopReason: result.stopReason } }])
+          if (active.soft) { stopReason = 'interrupted'; break }
+          if (result.message.tool_calls?.length) {
+            await this.executeToolCalls(sessionId, runId, result.message.tool_calls, active)
+            if (active.soft) { stopReason = 'interrupted'; break }
+            continue
+          }
+          finalText = result.message.content
+          stopReason = result.stopReason === 'length' ? 'length' : 'stop'
+          break
+        }
+        if (steps >= 64) { stopReason = 'error'; errorText = '达到最大步数 64' }
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || active.abort.signal.aborted) {
+          stopReason = 'interrupted'
+        } else {
+          stopReason = 'error'
+          errorText = String(err?.message ?? err)
+        }
+        // 补合成 result：所有 started 未 finished 的 tool
+        if (!this.closed) this.synthesizeUnfinished(sessionId, runId, 'aborted')
+      } finally {
+        rt.activeRun = null
+        if (!this.closed) {
+          this.commit([{ t: 'run.finished', ...base, payload: { stopReason, finalText, error: errorText } }])
+          this.broadcast({ type: 'run', sessionId, runId: null, status: 'idle' })
+          try { this.onRunSettled(sessionId, runId, stopReason, finalText || errorText || '') } catch {}
+          // 队列推进
+          setTimeout(() => { try { this.drainQueue(sessionId) } catch {} }, 0)
+        }
+        resolveDone()
+      }
+    }
+    loop()
+    return runId
+  }
+
+  systemPromptFor(sessionId: string, profile: WorkProfile): string {
+    const rt = this.runtime(sessionId)
+    let prompt = profile.systemPrompt
+    if (rt.fixedPermission) {
+      prompt += `\n\n你的权限档位固定为 ${rt.fixedPermission}，创建时设定，不可从内部更改。`
+    }
+    return prompt
+  }
+
+  synthesizeUnfinished(sessionId: string, runId: string, outcome: 'aborted' | 'indeterminate', detail?: string) {
+    const proj = this.projection(sessionId)
+    const events: NewEvent[] = []
+    for (const [, tc] of proj.toolCalls) {
+      if (tc.finishedSeq === undefined && proj.events.some((e) => e.runId === runId && e.t === 'tool.started' && (e.payload as any).callId === tc.callId)) {
+        events.push({
+          t: 'tool.finished', projectId: proj.events[0]?.projectId ?? '', sessionId, runId,
+          payload: { callId: tc.callId, outcome, error: detail ?? (outcome === 'aborted' ? '执行被中断' : '结果未知') },
+        })
+      }
+    }
+    if (events.length) this.commit(events)
+  }
+
+  // ---------- 计划执行 + 权限门 ----------
+  async executeToolCalls(sessionId: string, runId: string, toolCalls: any[], active: ActiveRun) {
+    const rt = this.runtime(sessionId)
+    const base = { projectId: rt.header.projectId, sessionId, runId }
+    const tools = this.hostTools(sessionId)
+    const deadlineMs = this.config.settings.tool.deadlineSec * 1000
+    const items: PlanItem[] = []
+    const rejected: { callId: string; error: string }[] = []
+
+    for (const tc of toolCalls) {
+      const ht = tools.find((t) => t.name === tc.function?.name)
+      if (!ht) { rejected.push({ callId: tc.id, error: `未知工具 ${tc.function?.name}，可用：${tools.map((t) => t.name).join(', ')}` }); continue }
+      let argv: any
+      try { argv = JSON.parse(tc.function.arguments || '{}') } catch {
+        rejected.push({ callId: tc.id, error: '参数不是合法 JSON' }); continue
+      }
+      if (ht.def) {
+        const parsed = (ht.def.params as any).safeParse(argv)
+        if (!parsed.success) {
+          rejected.push({ callId: tc.id, error: `参数校验失败：${JSON.stringify(parsed.error.issues)}。请按 schema 修正后重试。` })
+          continue
+        }
+        argv = parsed.data
+      }
+      const ctx = this.makeToolContext(sessionId, active.abort.signal, deadlineMs, [])
+      try {
+        const resourceKeys = ht.def ? ht.def.resourceKeys(argv, ctx) : ht.plugin!.resourceKeys
+        const undo = ht.def ? await ht.def.undoFor(argv, ctx) : ht.plugin!.undo
+        const intent = ht.def ? ht.def.intentFor(argv, ctx) : { kind: 'plugin', resourceKeys, summary: `${ht.name}(${JSON.stringify(argv).slice(0, 120)})` }
+        // git switch 补偿需要 from/to：记录当前分支
+        if (ht.name === 'git' && argv.op === 'switch') {
+          try {
+            const cur = Bun.spawnSync(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: ctx.cwd }).stdout.toString().trim()
+            intent.summary = JSON.stringify({ from: cur, to: argv.name ?? argv.ref })
+          } catch {}
+        }
+        const preview = this.previewFor(ht.name, argv, ctx)
+        items.push({ callId: tc.id, tool: ht.name, argv, resourceKeys, undo, intent, preview })
+      } catch (err: any) {
+        rejected.push({ callId: tc.id, error: String(err?.message ?? err) })
+      }
+    }
+    // 校验失败：直接 started+finished(error)，模型可读错误修正
+    for (const r of rejected) {
+      this.commit([
+        { t: 'tool.started', ...base, payload: { callId: r.callId, tool: '(invalid)', toolVersion: '1', argv: {}, resourceKeys: [], undo: { kind: 'none', reason: '未执行' }, intent: { kind: 'none', resourceKeys: [], summary: '参数校验失败' } } },
+        { t: 'tool.finished', ...base, payload: { callId: r.callId, outcome: 'error', error: r.error } },
+      ])
+    }
+    if (!items.length) return
+
+    const planId = newId('plan')
+    this.commit([{ t: 'plan.proposed', ...base, payload: { planId, items } }])
+
+    // 权限门
+    const mode = this.sessionPermission(sessionId)
+    const projectPath = this.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd
+    const { blocked, reasons } = evaluatePlan({
+      items, mode, rules: this.config.settings.sensitiveRules, projectPath,
+      isReadonly: (name) => tools.find((t) => t.name === name)?.readonly ?? false,
+    })
+    let decidedEvent: NewEvent | null = null
+    let execItems = items
+    if (blocked.length) {
+      const approvalId = newId('ap')
+      if (memoryCovers(this.store, rt.header.projectId, blocked)) {
+        for (const b of blocked) this.store.memoryConsume(rt.header.projectId, b.tool, b.resourceKeys)
+        this.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons } }])
+        decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', by: 'memory' } }
+      } else {
+        this.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons } }])
+        active.status = 'waiting-approval'
+        this.broadcast({ type: 'run', sessionId, runId, status: 'waiting-approval' })
+        const decision = await this.waitApproval(sessionId, approvalId, items, reasons, active)
+        active.status = 'running'
+        this.broadcast({ type: 'run', sessionId, runId, status: 'running' })
+        if (decision.decision === 'reject') {
+          this.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: decision.by } }])
+          for (const item of items) {
+            this.commit([
+              { t: 'tool.started', ...base, payload: { callId: item.callId, tool: item.tool, toolVersion: '1', argv: item.argv, resourceKeys: item.resourceKeys, undo: item.undo, intent: { kind: 'none', resourceKeys: item.resourceKeys, summary: '被拒绝' } } },
+              { t: 'tool.finished', ...base, payload: { callId: item.callId, outcome: 'aborted', error: '用户拒绝了该操作。请调整方案或询问用户。' } },
+            ])
+          }
+          return
+        }
+        if (decision.modifiedPlan) {
+          if (decision.by === 'reviewer' && !modifiedPlanWithinBounds(items, decision.modifiedPlan)) {
+            // 审核模型扩权 → 转人审（重新阻塞）
+            const approvalId2 = newId('ap')
+            this.commit([{ t: 'approval.requested', ...base, payload: { approvalId: approvalId2, planId, reasons: [...reasons, '审核模型扩大了资源键集合，转人审'] } }])
+            const d2 = await this.waitApproval(sessionId, approvalId2, items, reasons, active)
+            if (d2.decision === 'reject') {
+              this.commit([{ t: 'approval.decided', ...base, payload: { approvalId: approvalId2, decision: 'reject', by: d2.by } }])
+              for (const item of items) {
+                this.commit([
+                  { t: 'tool.started', ...base, payload: { callId: item.callId, tool: item.tool, toolVersion: '1', argv: item.argv, resourceKeys: item.resourceKeys, undo: item.undo, intent: { kind: 'none', resourceKeys: item.resourceKeys, summary: '被拒绝' } } },
+                  { t: 'tool.finished', ...base, payload: { callId: item.callId, outcome: 'aborted', error: '用户拒绝' } },
+                ])
+              }
+              return
+            }
+            decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId: approvalId2, decision: 'approve', by: d2.by } }
+          } else {
+            execItems = decision.modifiedPlan
+          }
+        }
+        if (!decidedEvent) {
+          decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', modifiedPlan: decision.modifiedPlan, by: decision.by } }
+        }
+      }
+    }
+
+    // 顺序执行；首个 tool.started 与 approval.decided、journal intent 同事务
+    for (let i = 0; i < execItems.length; i++) {
+      const item = execItems[i]
+      const ht = tools.find((t) => t.name === item.tool)!
+      const txId = newId('tx')
+      const jBase = { callId: item.callId, txId, projectId: rt.header.projectId, sessionId }
+      const intents = scanIntent(this.store, jBase, item.intent.kind, item.resourceKeys)
+      const startedEv: NewEvent = {
+        t: 'tool.started', ...base,
+        payload: { callId: item.callId, tool: item.tool, toolVersion: ht.version, argv: item.argv, resourceKeys: item.resourceKeys, undo: item.undo, intent: item.intent },
+      }
+      const txEvents: NewEvent[] = i === 0 && decidedEvent ? [decidedEvent, startedEv] : [startedEv]
+      this.commit(txEvents, intents)
+      if (active.abort.signal.aborted || active.soft && i > 0) {
+        this.commit([{ t: 'tool.finished', ...base, payload: { callId: item.callId, outcome: 'aborted', error: '中断' } }])
+        continue
+      }
+      const metas: FileOpMeta[] = []
+      const ctx = this.makeToolContext(sessionId, active.abort.signal, deadlineMs, metas)
+      const t0 = Date.now()
+      let outcome: 'ok' | 'error' | 'aborted' | 'indeterminate' = 'ok'
+      let result: ToolResultValue['content'] | undefined
+      let error: string | undefined
+      try {
+        let value: ToolResultValue
+        if (ht.def) {
+          value = await withDeadline(ht.def.execute(item.argv, ctx), deadlineMs, active.abort.signal)
+        } else {
+          const r = await this.supervisor.call(ht.plugin!.id, ht.plugin!.tool, item.argv, active.abort.signal, deadlineMs)
+          value = { content: r.content, isError: r.isError }
+        }
+        if (value.isError) { outcome = 'error'; error = truncateError(typeof value.content === 'string' ? value.content : value.content.preview) }
+        else {
+          result = typeof value.content === 'string' && value.content.length > 30000
+            ? { blobRef: this.store.blobPut(value.content), size: value.content.length, preview: value.content.slice(0, 2000), truncated: true }
+            : value.content
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || active.abort.signal.aborted) outcome = 'aborted'
+        else if (err?.indeterminate) outcome = 'indeterminate'
+        else if (err?.timeout) outcome = 'indeterminate'
+        else { outcome = 'error'; error = truncateError(String(err?.message ?? err)) }
+        if (outcome === 'aborted') error = '执行被中断'
+        if (outcome === 'indeterminate') error = truncateError(`结果未知：${err?.message ?? err}`)
+      }
+      this.commit([{
+        t: 'tool.finished', ...base,
+        payload: { callId: item.callId, outcome, result, error, durationMs: Date.now() - t0 },
+      }], resultEntries(this.store, jBase, metas))
+      if (active.soft) {
+        // soft：跑完当前 tool，其余补 aborted
+        for (let j = i + 1; j < execItems.length; j++) {
+          const rest = execItems[j]
+          this.commit([
+            { t: 'tool.started', ...base, payload: { callId: rest.callId, tool: rest.tool, toolVersion: ht.version, argv: rest.argv, resourceKeys: rest.resourceKeys, undo: rest.undo, intent: rest.intent } },
+            { t: 'tool.finished', ...base, payload: { callId: rest.callId, outcome: 'aborted', error: '软中断：未执行' } },
+          ])
+        }
+        break
+      }
+    }
+  }
+
+  previewFor(tool: string, argv: any, ctx: ToolContext): string | undefined {
+    try {
+      const p = path.resolve(ctx.cwd, argv.file_path ?? '')
+      if (tool === 'Edit' && fs.existsSync(p)) {
+        return `--- ${p}\n+++ ${p}\n-${argv.old_string?.slice(0, 400)}\n+${argv.new_string?.slice(0, 400)}`
+      }
+      if (tool === 'Write') {
+        const old = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''
+        return diffText(old, String(argv.content ?? ''), p)
+      }
+      if (tool === 'Delete') return `删除 ${p}`
+      if (tool === 'Move') return `${argv.source} → ${argv.destination}`
+    } catch {}
+    return undefined
+  }
+
+  waitApproval(sessionId: string, approvalId: string, items: PlanItem[], reasons: string[], active: ActiveRun): Promise<ApprovalDecisionInternal> {
+    const rt = this.runtime(sessionId)
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (d: ApprovalDecisionInternal) => {
+        if (settled) return
+        settled = true
+        rt.approvalWaiters.delete(approvalId)
+        resolve(d)
+      }
+      rt.approvalWaiters.set(approvalId, finish)
+      active.abort.signal.addEventListener('abort', () => finish({ decision: 'reject', by: 'user' }), { once: true })
+      const s = this.config.settings.approval
+      if (s.timeoutSec > 0 && s.onTimeout !== 'wait') {
+        setTimeout(async () => {
+          if (settled) return
+          if (s.onTimeout === 'execute') {
+            this.decideApproval(approvalId, 'approve', undefined, false, 'timeout')
+          } else if (s.onTimeout === 'reviewer' && s.reviewerProviderId) {
+            try {
+              const prompt = `你是操作审核员。待审计划(JSON)：\n${JSON.stringify({ reasons, items }, null, 2)}\n只输出 JSON：{"decision":"approve"|"reject","modifiedPlan":可选，资源键集合不得扩大}`
+              const text = await this.reviewerFn(s.reviewerProviderId, prompt)
+              const m = text.match(/\{[\s\S]*\}/)
+              const j = m ? JSON.parse(m[0]) : null
+              if (j?.decision === 'approve' || j?.decision === 'reject') {
+                this.decideApproval(approvalId, j.decision, j.modifiedPlan, false, 'reviewer')
+              }
+            } catch { /* 审核失败 → 继续等人审 */ }
+          }
+        }, s.timeoutSec * 1000)
+      }
+    })
+  }
+
+  /** API 入口：人/记忆/超时/审核 决策。先落盘再 resolve。 */
+  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user'): { ok: boolean; error?: string } {
+    // 找到拥有该待审的 session
+    for (const [sessionId, rt] of this.runtimes) {
+      const proj = this.projection(sessionId)
+      const pa = proj.pendingApprovals.find((a) => a.approvalId === approvalId)
+      if (!pa) continue
+      if (modifiedPlan && by === 'reviewer' && !modifiedPlanWithinBounds(pa.items, modifiedPlan)) {
+        // 扩权 → 不执行决策，保持待审转人审（由调用方处理）
+        return { ok: false, error: 'modifiedPlan 扩大资源键集合' }
+      }
+      const waiter = rt.approvalWaiters.get(approvalId)
+      if (!waiter) {
+        // 恢复态：待审回待审，决策仅记录，绝不自动执行
+        this.commit([{ t: 'approval.decided', projectId: rt.header.projectId, sessionId, payload: { approvalId, decision, modifiedPlan, by } }])
+        return { ok: true }
+      }
+      // 有 waiter：decided 事件与 tool.started 同事务由 executeToolCalls 提交；此处先 resolve
+      if (remember && decision === 'approve') {
+        const s = this.config.settings.approvalMemory
+        rememberPlan(this.store, rt.header.projectId, pa.items, s.ttlSec, s.maxUses)
+      }
+      waiter({ decision, modifiedPlan, by })
+      return { ok: true }
+    }
+    return { ok: false, error: '无此待审' }
+  }
+
+  // ---------- 中断 ----------
+  interrupt(sessionId: string, level: 'soft' | 'hard' | 'rewind'): { ok: boolean } {
+    const rt = this.runtime(sessionId)
+    const active = rt.activeRun
+    if (!active) return { ok: true }
+    if (level === 'soft') { active.soft = true; return { ok: true } }
+    const runId = active.runId
+    active.abort.abort()
+    if (level === 'rewind') {
+      active.done.then(() => {
+        try {
+          const proj = this.projection(sessionId)
+          const callIds = [...proj.toolCalls.values()]
+            .filter((tc) => tc.undo.kind === 'restore' && proj.events.some((e) => e.runId === runId && e.t === 'tool.started' && (e.payload as any).callId === tc.callId))
+            .map((tc) => tc.callId)
+          if (callIds.length) this.undo(sessionId, callIds, undefined, false)
+        } catch {}
+      })
+    }
+    return { ok: true }
+  }
+
+  // ---------- Undo ----------
+  undo(sessionId: string, callIds: string[] | undefined, lastN: number | undefined, confirmCompensate = false): { undoId: string; results: UndoResult[] } {
+    const rt = this.runtime(sessionId)
+    const proj = this.projection(sessionId)
+    let targets = callIds
+    if (!targets?.length) {
+      const finished = [...proj.toolCalls.values()].filter((tc) => tc.finishedSeq !== undefined && tc.undo.kind !== 'none')
+        .sort((a, b) => b.startedSeq - a.startedSeq)
+      targets = finished.slice(0, lastN ?? 1).map((tc) => tc.callId)
+    }
+    const undoId = newId('undo')
+    const base = { projectId: rt.header.projectId, sessionId }
+    this.commit([{ t: 'undo.started', ...base, payload: { undoId, callIds: targets } }])
+    const events = this.store.sessionEvents(sessionId)
+    // git restore 级操作：逆向 git op（journal 之外）
+    const gitResults: UndoResult[] = []
+    const fileTargets: string[] = []
+    for (const id of targets) {
+      const tc = proj.toolCalls.get(id)
+      if (tc?.tool === 'git' && tc.undo.kind === 'restore') gitResults.push(this.undoGit(tc.argv, rt.header.cwd, id))
+      else fileTargets.push(id)
+    }
+    const plan = fileTargets.length
+      ? planUndo(this.store, sessionId, fileTargets, events, confirmCompensate)
+      : { order: [], results: [] as UndoResult[], rejected: false }
+    plan.results = [...gitResults, ...plan.results]
+    // compensate 执行（git switch 回退）
+    for (const r of plan.results) {
+      if (r.status === 'compensated' && r.detail) {
+        try {
+          const info = JSON.parse(r.detail)
+          if (info.from) Bun.spawnSync(['git', 'switch', info.from], { cwd: rt.header.cwd })
+        } catch {}
+      }
+    }
+    this.commit([{ t: 'undo.finished', ...base, payload: { undoId, results: plan.results } }])
+    return { undoId, results: plan.results }
+  }
+
+  undoGit(argv: any, cwd: string, callId: string): UndoResult {
+    const run = (args: string[]): UndoResult => {
+      const r = Bun.spawnSync(['git', ...args], { cwd })
+      return r.exitCode === 0
+        ? { callId, status: 'restored', detail: `git ${args.join(' ')}` }
+        : { callId, status: 'stale', detail: r.stderr.toString().slice(0, 200) }
+    }
+    switch (argv.op) {
+      case 'add': return run(['reset', 'HEAD', ...(argv.paths ?? [])])
+      case 'commit': return run(['reset', '--soft', 'HEAD~1'])
+      case 'branch': return argv.name ? run(['branch', '-d', argv.name]) : { callId, status: 'skipped', detail: '只读 branch 列举' }
+      case 'stash': return run(['stash', 'pop'])
+      default: return { callId, status: 'skipped', detail: `git ${argv.op} 无需撤销` }
+    }
+  }
+
+  // ---------- SubAgent ----------
+  treeSessions(rootId: string): SessionHeader[] {
+    // 找树根
+    let root = this.store.getSession(rootId)!
+    while (root.parentSession) root = this.store.getSession(root.parentSession)!
+    const all = this.store.listSessions(root.projectId)
+    const out: SessionHeader[] = []
+    const walk = (id: string) => {
+      const s = all.find((x) => x.id === id)
+      if (!s) return
+      out.push(s)
+      for (const c of all.filter((x) => x.parentSession === id)) walk(c.id)
+    }
+    walk(root.id)
+    return out
+  }
+
+  async subagentCreate(parentId: string, req: { description: string; prompt: string; name?: string; mode: 'fork' | 'spawn'; background: boolean }): Promise<{ childId: string; name: string }> {
+    const parent = this.runtime(parentId)
+    const settings = this.config.settings.subagent
+    const tree = this.treeSessions(parentId)
+    const activeCount = tree.filter((s) => !s.retiredAt).length - 1 // 除根外
+    if (activeCount >= settings.maxActive) throw new Error(`子代理容量已满（${settings.maxActive}），直接拒绝不排队`)
+    const runtimeDepth = this.effectiveDepth(parentId)
+    if (runtimeDepth + 1 > settings.maxDepth) throw new Error(`超过最大委派深度 ${settings.maxDepth}`)
+    if (req.name === 'lead') throw new Error('lead 为根保留名')
+    const siblings = tree.filter((s) => s.parentSession === parentId)
+    let local = req.name
+    if (!local) {
+      let n = 1
+      while (siblings.some((s) => s.name.endsWith(`/agent-${n}`) || s.name === `agent-${n}`)) n++
+      local = `agent-${n}`
+    }
+    if (siblings.some((s) => s.name.split('/').pop() === local)) throw new Error(`同级重名 ${local}`)
+    const fullName = `${parent.header.name}/${local}`
+    const childId = newId('s')
+    const mode = req.mode
+    const header: SessionHeader = {
+      id: childId, projectId: parent.header.projectId, cwd: parent.header.cwd,
+      parentSession: parentId, origin: mode, delegationDepth: runtimeDepth + 1,
+      isSeeded: mode === 'fork', profileId: parent.header.profileId, name: fullName,
+      branchId: 'main', createdAt: Date.now(),
+    }
+    this.store.putSession(header)
+    // 权限创建时永久固定
+    const perm = this.sessionPermission(parentId)
+    this.store.kvSet(`fixedPerm:${childId}`, perm)
+    this.runtime(childId).fixedPermission = perm
+    // fork 种子：父日志截到最后一个已完成 Run
+    if (mode === 'fork') {
+      const seed = seedEvents(this.store.sessionEvents(parentId))
+      if (seed.length) {
+        this.commit(seed.map((e) => ({
+          t: e.t, projectId: header.projectId, sessionId: childId, runId: e.runId,
+          payload: e.payload, causationId: `seed:${e.seq}`,
+        } as NewEvent)))
+      }
+    }
+    this.commit([
+      { t: 'subagent/catalog', projectId: header.projectId, sessionId: parentId, payload: { childId, mode, name: fullName, label: req.description } },
+      { t: 'subagent/descriptor', projectId: header.projectId, sessionId: parentId, payload: { childId, descriptor: { description: req.description, prompt: req.prompt } } },
+    ])
+    // 子会话独立鉴权：创建者设备自动 grant 由 server 层处理（此处授全部现有设备？不——按子 Session 寻址鉴权）
+    // 启动子 run
+    this.startRun(childId, req.prompt)
+    return { childId, name: fullName }
+  }
+
+  effectiveDepth(sessionId: string): number {
+    const header = this.store.getSession(sessionId)!
+    let runtimeDepth = 0
+    let cur: SessionHeader | null = header
+    while (cur?.parentSession) { runtimeDepth++; cur = this.store.getSession(cur.parentSession) }
+    return Math.max(header.delegationDepth, runtimeDepth)
+  }
+
+  awaitSettled(childId: string, signal: AbortSignal): Promise<{ stopReason: string; finalText: string }> {
+    const proj = this.projection(childId)
+    const lastRun = proj.runs[proj.runs.length - 1]
+    if (lastRun?.finishedSeq !== undefined) {
+      return Promise.resolve({ stopReason: lastRun.stopReason ?? 'stop', finalText: lastRun.finalText ?? lastRun.error ?? '' })
+    }
+    return new Promise((resolve, reject) => {
+      const list = this.settleWaiters.get(childId) ?? []
+      const fn = (r: { stopReason: string; finalText: string }) => { resolve(r) }
+      list.push(fn)
+      this.settleWaiters.set(childId, list)
+      signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+    })
+  }
+
+  onRunSettled(sessionId: string, runId: string, stopReason: string, finalText: string) {
+    // awaitSettled 唤醒
+    const waiters = this.settleWaiters.get(sessionId)
+    if (waiters?.length) {
+      this.settleWaiters.delete(sessionId)
+      for (const w of waiters) w({ stopReason, finalText })
+    }
+    // 子 Session 结算：无条件通知父级（subagent-settled，单向）
+    const header = this.store.getSession(sessionId)!
+    if (header.parentSession && !header.retiredAt) {
+      const parent = this.store.getSession(header.parentSession)
+      if (parent && !parent.retiredAt) {
+        const text = `agent ${header.name} 已结算 (${stopReason}):\n${finalText}`
+        this.deliver(parent.id, text, 'subagent-settled', header.name)
+      }
+    }
+  }
+
+  /** 投递：空闲即启动；运行中注入 Step 边界 */
+  deliver(sessionId: string, text: string, source: Injection['source'], from?: string, causationId?: string) {
+    const rt = this.runtime(sessionId)
+    if (rt.activeRun) {
+      rt.injections.push({ text, source, from, causationId })
+    } else {
+      this.startRun(sessionId, text, { source, from, causationId })
+    }
+  }
+
+  resolveAgent(fromSessionId: string, nameOrId: string): SessionHeader | null {
+    const from = this.store.getSession(fromSessionId)!
+    const tree = this.treeSessions(fromSessionId)
+    // 相邻血缘：父或子
+    const adjacent = tree.filter((s) => s.id === from.parentSession || s.parentSession === fromSessionId)
+    const short = nameOrId.split('/').pop()!
+    return adjacent.find((s) => s.id === nameOrId || s.name === nameOrId || s.name.split('/').pop() === short) ?? null
+  }
+
+  async agentSend(fromSessionId: string, toNameOrId: string, text: string): Promise<{ messageId: string }> {
+    const target = this.resolveAgent(fromSessionId, toNameOrId)
+    if (!target) throw new Error(`相邻血缘中无 ${toNameOrId}（只能父↔子）`)
+    if (target.retiredAt) throw new Error(`${target.name} 已退役`)
+    const from = this.store.getSession(fromSessionId)!
+    const messageId = newId('msg')
+    // inbox 即日志：先落盘再返回 messageId
+    this.commit([{
+      t: 'message.accepted', projectId: target.projectId, sessionId: target.id,
+      payload: { messageId, from: from.name, to: target.id, text },
+    }])
+    this.deliver(target.id, text, 'agent-message', from.name, messageId)
+    return { messageId }
+  }
+
+  agentList(sessionId: string, scope: 'children' | 'descendants'): { id: string; name: string; label: string; status: 'running' | 'idle' | 'retired'; mode: string }[] {
+    const tree = this.treeSessions(sessionId)
+    const rows = scope === 'children'
+      ? tree.filter((s) => s.parentSession === sessionId)
+      : tree.filter((s) => s.id !== sessionId && this.isDescendant(s, sessionId))
+    return rows.filter((s) => !s.retiredAt).map((s) => {
+      const rt = this.runtimes.get(s.id)
+      const proj = this.projection(s.id)
+      const catalog = this.projection(sessionId).agents.get(s.id)
+      return {
+        id: s.id, name: s.name, label: catalog?.label ?? '',
+        status: rt?.activeRun ? 'running' : 'idle', mode: s.origin ?? 'spawn',
+      }
+    })
+  }
+
+  isDescendant(s: SessionHeader, ancestorId: string): boolean {
+    let cur: SessionHeader | null = s
+    while (cur?.parentSession) {
+      if (cur.parentSession === ancestorId) return true
+      cur = this.store.getSession(cur.parentSession)
+    }
+    return false
+  }
+
+  retire(sessionId: string, reason: string) {
+    const header = this.store.getSession(sessionId)
+    if (!header) throw new Error('未知 session')
+    if (header.parentSession) {
+      this.interrupt(sessionId, 'hard')
+      this.commit([{ t: 'subagent/retired', projectId: header.projectId, sessionId: header.parentSession, payload: { childId: sessionId, reason } }])
+    }
+    header.retiredAt = Date.now()
+    this.store.putSession(header)
+    const rt = this.runtimes.get(sessionId)
+    if (rt) rt.header = header
+  }
+
+  // ---------- 分叉 / 回放 ----------
+  fork(sessionId: string, fromSeq: number): { newSessionId: string } {
+    const src = this.store.getSession(sessionId)!
+    const events = this.store.sessionEvents(sessionId).filter((e) => e.seq <= fromSeq)
+    const newSessionId = newId('s')
+    const branchId = newId('br')
+    const header: SessionHeader = {
+      ...src, id: newSessionId, parentSession: null, origin: 'fork', delegationDepth: 0,
+      isSeeded: true, name: `${src.name.split('/').pop()}-fork-${branchId.slice(0, 4)}`, branchId, createdAt: Date.now(), retiredAt: null,
+    }
+    this.store.putSession(header)
+    const copies: NewEvent[] = events.map((e) => ({
+      t: e.t, projectId: src.projectId, sessionId: newSessionId, runId: e.runId, branchId,
+      payload: e.payload, causationId: `fork:${e.seq}`,
+    } as NewEvent))
+    copies.push({
+      t: 'session.fork', projectId: src.projectId, sessionId: newSessionId, branchId,
+      payload: { fromSeq, newBranchId: branchId, fromSessionId: sessionId },
+    })
+    this.commit(copies)
+    return { newSessionId }
+  }
+
+  replay(sessionId: string): { steps: { request: any; response: any; tools: { started: any; finished: any }[] }[] } {
+    const events = this.store.sessionEvents(sessionId)
+    const steps: { request: any; response: any; tools: { started: any; finished: any }[] }[] = []
+    let cur: { request: any; response: any; tools: { started: any; finished: any }[] } | null = null
+    const byCall = new Map<string, { started: any; finished: any }>()
+    for (const e of events) {
+      if (e.t === 'llm.request') { cur = { request: e.payload, response: null, tools: [] }; steps.push(cur) }
+      else if (e.t === 'llm.response' && cur) cur.response = e.payload
+      else if (e.t === 'tool.started') {
+        const t = { started: e.payload, finished: null }
+        byCall.set(e.payload.callId, t)
+        cur?.tools.push(t)
+      } else if (e.t === 'tool.finished') {
+        const t = byCall.get(e.payload.callId)
+        if (t) t.finished = e.payload
+      }
+    }
+    return { steps }
+  }
+
+  diff(sessionId: string, callId: string): { path: string; diff: string; pre: string; post: string } | null {
+    const entries = this.store.journalForCall(callId).filter((j) => j.sessionId === sessionId)
+    const intent = entries.find((j) => j.kind === 'intent')
+    const result = entries.find((j) => j.kind === 'result')
+    if (!intent) return null
+    const pre = intent.preBlobRef ? this.store.blobGet(intent.preBlobRef) : ''
+    let post = ''
+    if (result?.postBlobRef && this.store.blobExists(result.postBlobRef)) post = this.store.blobGet(result.postBlobRef)
+    else if (result?.postHash) {
+      try { const cur = fs.readFileSync(intent.path, 'utf8'); if (hashBytes(cur) === result.postHash) post = cur } catch {}
+    }
+    return { path: intent.path, diff: diffText(pre, post, intent.path), pre, post }
+  }
+
+  // ---------- 崩溃恢复 ----------
+  recoverOnStartup() {
+    for (const header of this.store.listSessions()) {
+      const rt = this.runtime(header.id)
+      const proj = this.projection(header.id)
+      // 未完成 run：indeterminate 对账 + run.finished，绝不自动执行/undo
+      const lastRun = proj.runs[proj.runs.length - 1]
+      if (lastRun && lastRun.finishedSeq === undefined && !rt.activeRun) {
+        for (const [, tc] of proj.toolCalls) {
+          if (tc.finishedSeq !== undefined) continue
+          const entries = this.store.journalForCall(tc.callId)
+          const results = entries.filter((j) => j.kind === 'result')
+          const intents = entries.filter((j) => j.kind === 'intent')
+          let detail = 'host 重启，结果未知'
+          const reconcile = (p: string, preHash: string | null | undefined, postHash: string | null | undefined) => {
+            try {
+              const cur = hashBytes(fs.readFileSync(p))
+              if (postHash && cur === postHash) return `对账：已应用（${p} hash=postHash）`
+              if (preHash && cur === preHash) return `对账：未应用（${p} hash=preHash）`
+              if (postHash || preHash) return `对账：外部干预（${p} hash 既非 pre 也非 post）`
+            } catch { return `对账：目标文件不存在（${p}）` }
+            return null
+          }
+          if (results.length) {
+            detail = reconcile(results[0].path, results[0].preHash, results[0].postHash) ?? detail
+          } else if (intents.length) {
+            // 无 result：从 intent 前像 + argv 推断预期后像
+            const it = intents[0]
+            let expectedPost: string | null = null
+            if (tc.tool === 'Write' && typeof tc.argv?.content === 'string') expectedPost = hashBytes(tc.argv.content)
+            else if (tc.tool === 'Edit' && it.preBlobRef) {
+              try {
+                const pre = this.store.blobGet(it.preBlobRef)
+                const next = tc.argv.replace_all
+                  ? pre.split(tc.argv.old_string).join(tc.argv.new_string)
+                  : pre.replace(tc.argv.old_string, tc.argv.new_string)
+                expectedPost = hashBytes(next)
+              } catch {}
+            } else if (tc.tool === 'Delete') {
+              detail = fs.existsSync(it.path) ? '对账：未应用（文件仍存在）' : '对账：已应用（文件已删除）'
+            }
+            detail = reconcile(it.path, it.preHash, expectedPost) ?? detail
+          }
+          this.commit([{ t: 'tool.finished', projectId: header.projectId, sessionId: header.id, runId: lastRun.runId, payload: { callId: tc.callId, outcome: 'indeterminate', error: detail } }])
+        }
+        this.commit([{ t: 'run.finished', projectId: header.projectId, sessionId: header.id, runId: lastRun.runId, payload: { stopReason: 'error', error: 'host 重启，运行中断（待审保持待审）' } }])
+      }
+    }
+    // inbox 重建 pending 投递
+    for (const header of this.store.listSessions()) {
+      if (header.retiredAt) continue
+      const proj = this.projection(header.id)
+      for (const m of proj.inboxPending) {
+        this.deliver(header.id, m.text, 'agent-message', m.from, m.messageId)
+      }
+      // 子已结算但父未收到通知
+      if (header.parentSession) {
+        const lastRun = proj.runs[proj.runs.length - 1]
+        const parent = this.store.getSession(header.parentSession)
+        if (lastRun?.finishedSeq !== undefined && parent && !parent.retiredAt) {
+          const parentProj = this.projection(parent.id)
+          const notified = parentProj.events.some((e) => e.t === 'user.msg' && e.payload.source === 'subagent-settled' && e.payload.from === header.name)
+          if (!notified) {
+            this.deliver(parent.id, `agent ${header.name} 已结算 (${lastRun.stopReason}):\n${lastRun.finalText ?? lastRun.error ?? ''}`, 'subagent-settled', header.name)
+          }
+        }
+      }
+    }
+    // 队列推进
+    for (const header of this.store.listSessions()) {
+      if (!header.retiredAt) setTimeout(() => { try { this.drainQueue(header.id) } catch {} }, 0)
+    }
+  }
+
+  saveSettingsSafe(s: any) { this.config.saveSettings(s) }
+
+  close() {
+    this.closed = true
+    for (const rt of this.runtimes.values()) rt.activeRun?.abort.abort()
+    this.supervisor.killAll()
+    this.store.close()
+  }
+}
+
+// ---------- helpers ----------
+function withDeadline<T>(p: Promise<T>, ms: number, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Object.assign(new Error(`工具超时 ${ms}ms`), { timeout: true })), ms)
+    const onAbort = () => reject(new DOMException('aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then((v) => { clearTimeout(timer); signal.removeEventListener('abort', onAbort); resolve(v) },
+      (e) => { clearTimeout(timer); signal.removeEventListener('abort', onAbort); reject(e) })
+  })
+}
+
+function truncateError(s: string): string {
+  if (s.length <= 10000) return s
+  return s.slice(0, 5000) + `\n…[截断 ${s.length - 10000} 字符]…\n` + s.slice(-5000)
+}
+
+/** 简易 unified diff：公共前后缀裁剪 */
+export function diffText(a: string, b: string, label: string): string {
+  const al = a.split('\n'), bl = b.split('\n')
+  let start = 0
+  while (start < al.length && start < bl.length && al[start] === bl[start]) start++
+  let endA = al.length, endB = bl.length
+  while (endA > start && endB > start && al[endA - 1] === bl[endB - 1]) { endA--; endB-- }
+  const out = [`--- ${label}`, `+++ ${label}`, `@@ -${start + 1},${endA - start} +${start + 1},${endB - start} @@`]
+  for (let i = Math.max(0, start - 2); i < start; i++) out.push(' ' + al[i])
+  for (let i = start; i < Math.min(endA, start + 60); i++) out.push('-' + al[i])
+  for (let i = start; i < Math.min(endB, start + 60); i++) out.push('+' + bl[i])
+  for (let i = endA; i < Math.min(al.length, endA + 2); i++) out.push(' ' + al[i])
+  if (endA - start > 60 || endB - start > 60) out.push('…(diff 截断)')
+  return out.join('\n')
+}

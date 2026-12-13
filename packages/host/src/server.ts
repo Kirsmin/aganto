@@ -1,0 +1,558 @@
+import { Hono } from 'hono'
+import { createBunWebSocket } from 'hono/bun'
+import type { ServerWebSocket } from 'bun'
+import * as path from 'node:path'
+import * as fs from 'node:fs'
+import {
+  Settings, ProviderProfile, WorkProfile, PluginManifest, SessionHeader, Project,
+  RunRequest, InterruptRequest, ApprovalDecision, UndoRequest, CtxEditRequest,
+  WsClient, newId, type Event,
+} from '@aganto/schema'
+import { renderContext, applyCtxEdits, baseMessages, estimateTokens } from '@aganto/core'
+import { Host, diffText } from './host.js'
+import { Auth, COOKIE_NAME } from './auth.js'
+import { probeProvider } from './llm.js'
+
+const { upgradeWebSocket, websocket } = createBunWebSocket<ServerWebSocket>()
+
+interface SocketState { deviceId: string; sessions: Set<string>; cursor: number; ws: ServerWebSocket<any> | null }
+
+export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<string, string>; bind: string; port: number }) {
+  const app = new Hono()
+  const auth = new Auth(host.store)
+  const sockets = new Set<SocketState>()
+
+  // 安全头 + 日志不记 query
+  app.use('*', async (c, next) => {
+    await next()
+    c.header('Referrer-Policy', 'no-referrer')
+    c.header('X-Content-Type-Options', 'nosniff')
+  })
+
+  // ---------- bootstrap：token → cookie ----------
+  app.get('/', async (c, next) => {
+    const token = c.req.query('token')
+    if (token) {
+      const r = auth.consumeToken(token, auth.fingerprint(c.req.raw.headers))
+      if (r) {
+        c.header('Set-Cookie', `${COOKIE_NAME}=${r.cookie}; HttpOnly; Path=/; SameSite=Lax; Max-Age=31536000`)
+        return c.redirect('/')
+      }
+    }
+    return next()
+  })
+
+  const deviceOf = (c: any) => auth.deviceFromCookie(auth.parseCookie(c.req.header('cookie'), COOKIE_NAME))
+
+  // API 认证
+  app.use('/api/*', async (c, next) => {
+    const device = deviceOf(c)
+    if (!device) return c.json({ error: '未认证：请用启动时打印的链接打开' }, 401)
+    ;(c as any).set('device', device)
+    return next()
+  })
+
+  const requireGrant = (c: any, sessionId: string): boolean => {
+    const device = (c as any).get('device')
+    return host.store.hasGrant(device.id, sessionId)
+  }
+
+  const maskProviders = (list: ProviderProfile[]) =>
+    list.map((p) => ({ ...p, apiKey: p.apiKey ? `****${p.apiKey.slice(-4)}` : '' }))
+
+  // ---------- bootstrap-state ----------
+  app.get('/api/bootstrap-state', (c) => c.json({
+    projects: host.store.listProjects(),
+    settings: host.config.settings,
+    providers: maskProviders(host.config.providers),
+    profiles: host.config.profiles,
+    plugins: host.supervisor.list(),
+    devices: host.store.deviceList(),
+  }))
+
+  // ---------- projects / sessions ----------
+  app.post('/api/projects', async (c) => {
+    const { path: p } = await c.req.json()
+    const abs = path.resolve(String(p ?? '').replace(/^~/, process.env.HOME ?? '~'))
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) return c.json({ error: `目录不存在: ${abs}` }, 400)
+    const existing = host.store.listProjects().find((x) => x.path === abs)
+    if (existing) return c.json({ project: existing })
+    const project: Project = { id: newId('p'), path: abs, name: path.basename(abs), permission: host.config.settings.permission.mode, createdAt: Date.now() }
+    host.store.putProject(project)
+    // 会话延迟到首条消息发送时才创建
+    return c.json({ project })
+  })
+
+  app.post('/api/sessions', async (c) => {
+    const { projectId, profileId, name } = await c.req.json()
+    const project = host.store.getProject(projectId)
+    if (!project) return c.json({ error: '未知 project' }, 404)
+    const counts = host.store.sessionEventCounts()
+    const roots = host.store.listSessions(projectId).filter((s) => !s.parentSession && (counts[s.id] || 0) > 0)
+    const session: SessionHeader = {
+      id: newId('s'), projectId, cwd: project.path, parentSession: null, origin: 'user',
+      delegationDepth: 0, isSeeded: false, profileId: profileId ?? (host.config.profiles[0]?.id ?? 'default'),
+      name: name ?? (roots.length ? `session-${roots.length + 1}` : 'lead'), branchId: 'main', createdAt: Date.now(),
+    }
+    host.store.putSession(session)
+    host.store.grant((c as any).get('device').id, session.id)
+    return c.json({ session })
+  })
+
+  app.get('/api/sessions', (c) => {
+    const projectId = c.req.query('projectId')
+    const counts = host.store.sessionEventCounts()
+    const sessions = host.store.listSessions(projectId || undefined).map((s) => ({ ...s, eventCount: counts[s.id] || 0 }))
+    return c.json({ sessions })
+  })
+
+  app.post('/api/session/:id/grant', (c) => {
+    const id = c.req.param('id')
+    if (!host.store.getSession(id)) return c.json({ error: '未知 session' }, 404)
+    host.store.grant((c as any).get('device').id, id)
+    return c.json({ ok: true })
+  })
+
+  app.post('/api/session/:id/retire', (c) => {
+    try { host.retire(c.req.param('id'), '用户退役'); return c.json({ ok: true }) }
+    catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  app.get('/api/session/:id', (c) => {
+    const id = c.req.param('id')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权该 session（先 grant）' }, 403)
+    const session = host.store.getSession(id)!
+    const cursor = Number(c.req.query('cursor') ?? 0)
+    const proj = host.projection(id)
+    const rt = host.runtime(id)
+    const events = cursor > 0 ? host.store.eventsSince(cursor, [id]) : proj.events
+    const pending = proj.pendingApprovals[proj.pendingApprovals.length - 1] ?? null
+    return c.json({
+      session, events,
+      run: { runId: rt.activeRun?.runId ?? null, status: rt.activeRun?.status ?? 'idle' },
+      queue: host.store.queueList(session.projectId),
+      permission: host.sessionPermission(id),
+      agents: host.agentList(id, 'children'),
+      todos: proj.todos,
+      pendingApproval: pending ? { approvalId: pending.approvalId, planId: pending.planId, items: pending.items, reasons: pending.reasons } : null,
+      usage: proj.usage,
+    })
+  })
+
+  // ---------- run / interrupt / queue ----------
+  app.post('/api/run', async (c) => {
+    const body = RunRequest.parse(await c.req.json())
+    if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
+    try {
+      const r = host.enqueueOrStart(body.sessionId, body.text, body.mode, body.providerIdOverride)
+      return c.json(r)
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  app.post('/api/interrupt', async (c) => {
+    const body = InterruptRequest.parse(await c.req.json())
+    if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
+    host.interrupt(body.sessionId, body.level)
+    if (body.level === 'hard' && body.text) {
+      const rt = host.runtime(body.sessionId)
+      rt.activeRun?.done.then(() => host.enqueueOrStart(body.sessionId, body.text!, 'queue'))
+    }
+    return c.json({ ok: true })
+  })
+
+  app.patch('/api/queue/:id', async (c) => {
+    const { text } = await c.req.json()
+    const item = host.store.queueGet(c.req.param('id'))
+    if (!item) return c.json({ error: '无此队列项' }, 404)
+    host.store.queueEdit(item.id, String(text))
+    host.broadcastQueue(item.projectId)
+    return c.json({ ok: true })
+  })
+  app.delete('/api/queue/:id', (c) => {
+    const item = host.store.queueGet(c.req.param('id'))
+    if (!item) return c.json({ error: '无此队列项' }, 404)
+    host.store.queueRemove(item.id)
+    host.broadcastQueue(item.projectId)
+    return c.json({ ok: true })
+  })
+  app.post('/api/queue/:id/send', (c) => {
+    const item = host.store.queueGet(c.req.param('id'))
+    if (!item) return c.json({ error: '无此队列项' }, 404)
+    if (!requireGrant(c, item.sessionId)) return c.json({ error: '未授权' }, 403)
+    try { return c.json({ ok: true, ...host.sendQueueNow(item.id) }) }
+    catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  // ---------- pause / resume ----------
+  app.post('/api/pause', async (c) => {
+    const { sessionId } = await c.req.json()
+    if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
+    const rt = host.runtime(sessionId)
+    if (rt.activeRun) {
+      host.interrupt(sessionId, 'soft')
+      const proj = host.projection(sessionId)
+      host.commit([{ t: 'run.pause', projectId: rt.header.projectId, sessionId, runId: rt.activeRun.runId, payload: { reason: '用户暂停' } }])
+    }
+    return c.json({ ok: true })
+  })
+  app.post('/api/resume', async (c) => {
+    const { sessionId } = await c.req.json()
+    if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
+    const rt = host.runtime(sessionId)
+    host.commit([{ t: 'run.resume', projectId: rt.header.projectId, sessionId, payload: {} }])
+    host.enqueueOrStart(sessionId, '继续', 'queue')
+    return c.json({ ok: true })
+  })
+
+  // ---------- approval / permission ----------
+  app.post('/api/approval', async (c) => {
+    const body = ApprovalDecision.parse(await c.req.json())
+    const r = host.decideApproval(body.approvalId, body.decision, body.modifiedPlan as any, body.remember ?? false, 'user')
+    return c.json(r, r.ok ? 200 : 400)
+  })
+
+  app.post('/api/permission', async (c) => {
+    const { projectId, mode } = await c.req.json()
+    const project = host.store.getProject(projectId)
+    if (!project) return c.json({ error: '未知 project' }, 404)
+    if (!['manual', 'auto', 'full'].includes(mode)) return c.json({ error: '非法档位' }, 400)
+    const from = host.permission(projectId)
+    const lead = host.store.listSessions(projectId).find((s) => !s.parentSession)
+    if (lead) {
+      host.commit([{ t: 'permission.change', projectId, sessionId: lead.id, payload: { from, to: mode, by: 'user' } }])
+    } else {
+      project.permission = mode
+      host.store.putProject(project)
+    }
+    return c.json({ ok: true })
+  })
+
+  // ---------- undo / journal / diff / blob ----------
+  app.post('/api/undo', async (c) => {
+    const body = UndoRequest.parse(await c.req.json())
+    if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
+    const r = host.undo(body.sessionId, body.callIds, body.lastN, body.confirmCompensate ?? false)
+    return c.json(r)
+  })
+
+  app.get('/api/journal/:sessionId', (c) => {
+    const id = c.req.param('sessionId')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    return c.json({ entries: host.store.journalForSession(id) })
+  })
+
+  app.get('/api/diff/:sessionId/:callId', (c) => {
+    const id = c.req.param('sessionId')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    const d = host.diff(id, c.req.param('callId'))
+    return d ? c.json(d) : c.json({ error: '无 journal 记录' }, 404)
+  })
+
+  app.get('/api/blob/:ref', (c) => {
+    const ref = c.req.param('ref')
+    if (!host.store.blobExists(ref)) return c.json({ error: '无此 blob' }, 404)
+    const content = host.store.blobGet(ref)
+    const offset = Number(c.req.query('offset') ?? 1)
+    const limit = Number(c.req.query('limit') ?? 2000)
+    const lines = content.split('\n')
+    return c.json({ content: lines.slice(offset - 1, offset - 1 + limit).join('\n'), size: content.length, offset })
+  })
+
+  app.get('/api/jobs/:id', (c) => {
+    const job = host.jobs.get(c.req.param('id'))
+    if (!job) return c.json({ error: '无此 job' }, 404)
+    return c.json({ command: job.command, output: job.output.slice(-30000), done: job.done })
+  })
+
+  // ---------- 上下文编辑 / 报价 / 回放 / 分叉 ----------
+  const renderFor = (sessionId: string) => {
+    const profile = host.profileFor(sessionId)
+    const provider = host.config.provider(profile.providerId)
+    const events = host.store.sessionEvents(sessionId)
+    const rt = host.runtime(sessionId)
+    return renderContext(events, {
+      systemPrompt: host.systemPromptFor(sessionId, profile),
+      capability: {
+        thinking: (provider?.thinking ?? 'off') !== 'off',
+        reasoningPassback: provider?.reasoningPassback ?? 'always',
+        supportsTools: provider?.supportsTools ?? true,
+      },
+      toolVersions: rt.pinnedToolVersions ?? {},
+      modelParams: { model: provider?.model ?? '', ...profile.params },
+    })
+  }
+
+  app.get('/api/context/:sessionId', (c) => {
+    const id = c.req.param('sessionId')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    const r = renderFor(id)
+    const events = host.store.sessionEvents(id)
+    const history = events
+      .filter((e) => ['user.msg', 'llm.response', 'tool.finished'].includes(e.t))
+      .map((e) => ({
+        seq: e.seq, t: e.t,
+        summary: e.t === 'user.msg' ? (e.payload as any).text.slice(0, 120)
+          : e.t === 'llm.response' ? `assistant ${(e.payload as any).raw?.content?.slice(0, 100) || '(tools)'}`
+            : `tool ${(e.payload as any).callId} ${(e.payload as any).outcome}`,
+      }))
+    return c.json({ messages: r.anchored, ctxHash: r.ctxHash, estimateTokens: r.estimateTokens, history })
+  })
+
+  app.post('/api/ctxedit', async (c) => {
+    const body = CtxEditRequest.parse(await c.req.json())
+    if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
+    const rt = host.runtime(body.sessionId)
+    const [ev] = host.commit([{
+      t: 'ctx.edit', projectId: rt.header.projectId, sessionId: body.sessionId,
+      payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, message: body.message, order: body.order },
+    }])
+    return c.json({ ok: true, seq: ev.seq })
+  })
+
+  app.post('/api/ctx/quote', async (c) => {
+    const { sessionId, ops } = await c.req.json()
+    if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
+    const current = renderFor(sessionId)
+    const events = host.store.sessionEvents(sessionId)
+    const profile = host.profileFor(sessionId)
+    const provider = host.config.provider(profile.providerId)
+    const calib = provider ? host.config.calibration(provider.id) : 1
+    const baseTokens = Math.round(current.estimateTokens * calib)
+    // 虚拟应用 ops（不落盘）
+    let anchored = current.anchored.map((m) => ({ ...m, _seq: m._seq ?? 0 }))
+    const pseudo = (ops ?? []).map((op: any, i: number) => ({
+      t: 'ctx.edit', seq: 1e9 + i, ts: 0, projectId: '', sessionId, runId: null, branchId: '', schemaVersion: 1,
+      payload: op,
+    })) as Extract<Event, { t: 'ctx.edit' }>[]
+    const edits = [...host.projection(sessionId).ctxEdits, ...pseudo]
+    anchored = applyCtxEdits(baseMessages(events), edits) as any
+    const est = Math.round(estimateTokens(anchored) * calib)
+    return c.json({ baseTokens, estimateTokens: est, deltaTokens: est - baseTokens })
+  })
+
+  app.post('/api/fork', async (c) => {
+    const { sessionId, fromSeq } = await c.req.json()
+    if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
+    const r = host.fork(sessionId, Number(fromSeq))
+    host.store.grant((c as any).get('device').id, r.newSessionId)
+    return c.json(r)
+  })
+
+  app.get('/api/replay/:sessionId', (c) => {
+    const id = c.req.param('sessionId')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    return c.json(host.replay(id))
+  })
+
+  // ---------- settings / providers / profiles ----------
+  app.get('/api/settings', (c) => c.json({ settings: host.config.settings }))
+  app.put('/api/settings', async (c) => {
+    try {
+      const s = Settings.parse(await c.req.json())
+      host.saveSettingsSafe(s)
+      return c.json({ settings: host.config.settings })
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  app.get('/api/providers', (c) => c.json({ providers: maskProviders(host.config.providers) }))
+  app.put('/api/providers', async (c) => {
+    try {
+      const list = ProviderProfile.array().parse(await c.req.json())
+      const old = host.config.providers
+      // 掩码回填：****xxxx 未变则保留旧 key
+      for (const p of list) {
+        if (/^\*\*\*\*/.test(p.apiKey)) {
+          const prev = old.find((o) => o.id === p.id)
+          if (prev && p.apiKey === `****${prev.apiKey.slice(-4)}`) p.apiKey = prev.apiKey
+        }
+      }
+      host.config.saveProviders(list)
+      return c.json({ providers: maskProviders(list) })
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+  app.post('/api/providers/probe', async (c) => {
+    const profile = ProviderProfile.parse(await c.req.json())
+    if (/^\*\*\*\*/.test(profile.apiKey)) {
+      const prev = host.config.provider(profile.id)
+      if (prev) profile.apiKey = prev.apiKey
+    }
+    return c.json(await probeProvider(profile))
+  })
+
+  app.get('/api/profiles', (c) => c.json({ profiles: host.config.profiles }))
+  app.put('/api/profiles', async (c) => {
+    try {
+      const list = WorkProfile.array().parse(await c.req.json())
+      host.config.saveProfiles(list)
+      return c.json({ profiles: list })
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  // ---------- devices ----------
+  app.get('/api/devices', (c) => c.json({ devices: host.store.deviceList() }))
+  const revokeDevice = (id: string) => {
+    host.store.deviceRevoke(id)
+    for (const s of sockets) {
+      if (s.deviceId === id) {
+        try { s.ws?.send(JSON.stringify({ type: 'revoked' })); s.ws?.close(4001, 'revoked') } catch {}
+        sockets.delete(s)
+      }
+    }
+  }
+  const revokeAll = () => {
+    const ids = host.store.deviceList().map((d) => d.id)
+    for (const id of ids) revokeDevice(id)
+    return { ok: true }
+  }
+  app.delete('/api/devices/all', (c) => c.json(revokeAll()))
+  app.delete('/api/devices', (c) => c.json(revokeAll()))
+  app.delete('/api/devices/:id', (c) => { revokeDevice(c.req.param('id')); return c.json({ ok: true }) })
+
+  app.get('/api/link', (c) => {
+    const token = auth.newBootstrapToken()
+    return c.json({ url: `http://${opts.bind}:${opts.port}/?token=${token}` })
+  })
+
+  // ---------- plugins ----------
+  app.get('/api/plugins', (c) => c.json({ plugins: host.supervisor.list() }))
+  app.put('/api/plugins', async (c) => {
+    try {
+      const list = PluginManifest.array().parse(await c.req.json())
+      host.config.savePlugins(list)
+      return c.json({ plugins: host.supervisor.list() })
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+  app.post('/api/plugins/:id/reload', async (c) => {
+    try {
+      const tools = await host.supervisor.reload(c.req.param('id'))
+      return c.json({ ok: true, tools: tools.map((t) => t.name) })
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  // ---------- agents / message ----------
+  app.get('/api/agents/:sessionId', (c) => {
+    const id = c.req.param('sessionId')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    const scope = (c.req.query('scope') ?? 'children') as 'children' | 'descendants'
+    return c.json({ agents: host.agentList(id, scope) })
+  })
+
+  app.post('/api/message', async (c) => {
+    const { toSessionId, text } = await c.req.json()
+    if (!requireGrant(c, toSessionId)) return c.json({ error: '未授权' }, 403)
+    const messageId = newId('msg')
+    const target = host.store.getSession(toSessionId)
+    if (!target) return c.json({ error: '未知 session' }, 404)
+    host.commit([{ t: 'message.accepted', projectId: target.projectId, sessionId: toSessionId, payload: { messageId, from: 'user', to: toSessionId, text: String(text) } }])
+    host.deliver(toSessionId, String(text), 'agent-message', 'user', messageId)
+    return c.json({ messageId })
+  })
+
+  // ---------- usage ----------
+  app.get('/api/usage', (c) => {
+    const projectId = c.req.query('projectId')
+    const sessions = host.store.listSessions(projectId || undefined)
+    const total = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cost: 0 }
+    const byModel: Record<string, { inputTokens: number; outputTokens: number; cost: number }> = {}
+    for (const s of sessions) {
+      const proj = host.projection(s.id)
+      total.inputTokens += proj.usage.inputTokens
+      total.outputTokens += proj.usage.outputTokens
+      total.cacheHitTokens += proj.usage.cacheHitTokens
+      total.cost += proj.usage.cost
+      for (const step of proj.steps) {
+        if (!step.usage) continue
+        const m = byModel[step.model] ?? (byModel[step.model] = { inputTokens: 0, outputTokens: 0, cost: 0 })
+        m.inputTokens += step.usage.inputTokens
+        m.outputTokens += step.usage.outputTokens
+        m.cost += step.usage.cost ?? 0
+      }
+    }
+    return c.json({ ...total, byModel })
+  })
+
+  // ---------- WS ----------
+  app.get('/ws', upgradeWebSocket((c) => {
+    const device = auth.deviceFromCookie(auth.parseCookie(c.req.header('cookie'), COOKIE_NAME))
+    let state: SocketState | null = null
+    let listener: ((msg: any) => void) | null = null
+    return {
+      onOpen(_evt, ws) {
+        if (!device) { ws.close(4001, 'unauthorized'); return }
+        state = { deviceId: device.id, sessions: new Set(), cursor: 0, ws: ws.raw as ServerWebSocket<any> }
+        sockets.add(state)
+        ws.send(JSON.stringify({ type: 'hello', time: Date.now() }))
+        listener = (msg: any) => {
+          if (!state) return
+          try {
+            if (msg.type === 'events') {
+              const filtered = msg.events.filter((e: any) => state!.sessions.has(e.sessionId) && host.store.hasGrant(state!.deviceId, e.sessionId))
+              if (!filtered.length) return
+              state.cursor = Math.max(state.cursor, ...filtered.map((e: any) => e.seq))
+              ws.send(JSON.stringify({ type: 'events', events: filtered }))
+            } else if (msg.type === 'delta' || msg.type === 'run') {
+              if (state.sessions.has(msg.sessionId)) ws.send(JSON.stringify(msg))
+            } else if (msg.type === 'queue') {
+              ws.send(JSON.stringify(msg))
+            }
+          } catch {}
+        }
+        host.listeners.add(listener)
+      },
+      onMessage(evt, ws) {
+        if (!state) return
+        let msg: any
+        try { msg = WsClient.parse(JSON.parse(String(evt.data))) } catch { return }
+        if (msg.type === 'ping') { ws.send(JSON.stringify({ type: 'pong' })); return }
+        if (msg.type === 'subscribe') {
+          const granted = msg.sessionIds.filter((id: string) => host.store.hasGrant(state!.deviceId, id))
+          state.sessions = new Set(granted)
+          // 断线补齐：cursor 之后全部（分页防大块）
+          let cursor = msg.cursor
+          for (let i = 0; i < 100; i++) {
+            const batch = host.store.eventsSince(cursor, granted, 5000)
+            if (!batch.length) break
+            ws.send(JSON.stringify({ type: 'events', events: batch }))
+            cursor = batch[batch.length - 1].seq
+            if (batch.length < 5000) break
+          }
+          state.cursor = cursor
+        }
+      },
+      onClose() {
+        if (state) sockets.delete(state)
+        if (listener) host.listeners.delete(listener)
+        state = null
+      },
+    }
+  }))
+
+  // ---------- 静态 UI ----------
+  const mime: Record<string, string> = {
+    '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
+    '.svg': 'image/svg+xml', '.json': 'application/json', '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon',
+  }
+  const serveStatic = async (reqPath: string): Promise<Response | null> => {
+    const clean = reqPath === '/' ? '/index.html' : reqPath
+    if (clean.includes('..')) return null
+    const embedded = opts.embedMap?.[clean]
+    if (embedded) {
+      const f = Bun.file(embedded)
+      if (await f.exists()) return new Response(f, { headers: { 'content-type': mime[path.extname(clean)] ?? 'application/octet-stream' } })
+    }
+    const disk = path.join(opts.uiDist, clean)
+    if (fs.existsSync(disk) && fs.statSync(disk).isFile()) {
+      return new Response(Bun.file(disk), { headers: { 'content-type': mime[path.extname(clean)] ?? 'application/octet-stream' } })
+    }
+    return null
+  }
+  app.get('*', async (c) => {
+    const r = await serveStatic(c.req.path)
+    if (r) return r
+    const index = await serveStatic('/')
+    if (index) return index
+    return c.text('Agento UI 未构建：先 bun run build:ui', 404)
+  })
+
+  return { app, websocket, auth }
+}

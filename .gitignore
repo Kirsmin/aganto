@@ -1,0 +1,8 @@
+node_modules/
+packages/ui/dist/
+aganto
+_ref/
+docs/
+README.md
+*.log
+bun.lock.bak

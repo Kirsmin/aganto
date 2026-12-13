@@ -1,0 +1,223 @@
+import { z } from 'zod'
+import type { PluginManifest, UndoCapability } from '@aganto/schema'
+import { newId } from '@aganto/schema'
+
+// 插件契约：JSON-RPC 2.0 over stdio（NDJSON 帧）
+// initialize → {tools: PluginToolMeta[]}；tools/call {name, argv} → {content, isError?}
+// 插件不持有持久状态 ⇒ 热重载 = 崩溃恢复 = 杀进程重启
+
+export const PluginToolMeta = z.object({
+  name: z.string(),
+  description: z.string().default(''),
+  parameters: z.any().default({ type: 'object', properties: {} }),
+  readonly: z.boolean().default(false),
+  undo: z.any().optional(), // UndoCapability；缺省 none
+  resourceKeys: z.array(z.string()).default(['unknown']),
+})
+export type PluginToolMeta = z.infer<typeof PluginToolMeta>
+
+const CallResult = z.object({ content: z.string(), isError: z.boolean().optional() })
+
+interface Child {
+  manifest: PluginManifest
+  proc: ReturnType<typeof Bun.spawn> | null
+  pending: Map<string, { resolve: (v: any) => void; reject: (e: any) => void }>
+  tools: PluginToolMeta[]
+  status: 'stopped' | 'starting' | 'ready' | 'crashed'
+  restarts: number
+  idleTimer: Timer | null
+  stderrTail: string
+  starting: Promise<void> | null
+}
+
+export class PluginSupervisor {
+  private children = new Map<string, Child>()
+  onCrash: (pluginId: string, error: string, restarts: number) => void = () => {}
+
+  constructor(
+    private getManifests: () => PluginManifest[],
+    private opts: { idleKillSec: number; maxHeapMB: number },
+  ) {}
+
+  list(): { id: string; status: string; restarts: number; tools: string[] }[] {
+    const out: { id: string; status: string; restarts: number; tools: string[] }[] = []
+    for (const m of this.getManifests()) {
+      const c = this.children.get(m.id)
+      out.push({ id: m.id, status: c?.status ?? 'stopped', restarts: c?.restarts ?? 0, tools: c?.tools.map((t) => t.name) ?? [] })
+    }
+    return out
+  }
+
+  /** 懒启动；返回工具清单（含前缀名 pluginId_toolName） */
+  async ensureStarted(id: string): Promise<PluginToolMeta[]> {
+    const m = this.getManifests().find((x) => x.id === id)
+    if (!m) throw new Error(`未知插件 ${id}`)
+    let c = this.children.get(id)
+    if (!c) {
+      c = { manifest: m, proc: null, pending: new Map(), tools: [], status: 'stopped', restarts: 0, idleTimer: null, stderrTail: '', starting: null }
+      this.children.set(id, c)
+    }
+    if (c.status === 'ready' && c.proc) { this.touchIdle(c); return c.tools }
+    if (c.starting) { await c.starting; return c.tools }
+    c.starting = this.spawn(c)
+    try { await c.starting } finally { c.starting = null }
+    return c.tools
+  }
+
+  private async spawn(c: Child) {
+    c.status = 'starting'
+    const m = c.manifest
+    const env: Record<string, string> = {
+      ...process.env as any, ...m.env,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=${this.opts.maxHeapMB}`.trim(),
+    }
+    const proc = Bun.spawn([m.command, ...m.args], {
+      cwd: m.cwd ?? process.cwd(), env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+    })
+    c.proc = proc
+    c.stderrTail = ''
+    this.readLoop(c, proc)
+    this.collectStderr(c, proc)
+    proc.exited.then((code) => {
+      if (c.proc !== proc) return // 已被 reload 替换
+      c.status = 'crashed'
+      c.restarts++
+      const err = `exit ${code}: ${c.stderrTail.slice(-500)}`
+      for (const [, p] of c.pending) p.reject(Object.assign(new Error(err), { indeterminate: true }))
+      c.pending.clear()
+      this.onCrash(m.id, err, c.restarts)
+      c.proc = null
+    })
+    const init = await this.rpc(c, 'initialize', { protocol: 'aganto-plugin/1' }, 15000)
+    c.tools = PluginToolMeta.array().parse(init?.tools ?? [])
+    c.status = 'ready'
+    this.touchIdle(c)
+  }
+
+  private async readLoop(c: Child, proc: ReturnType<typeof Bun.spawn>) {
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
+    const dec = new TextDecoder()
+    let buf = ''
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        let nl: number
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (!line) continue
+          try {
+            const msg = JSON.parse(line)
+            const p = c.pending.get(msg.id)
+            if (p) {
+              c.pending.delete(msg.id)
+              if (msg.error) p.reject(new Error(msg.error.message ?? 'plugin error'))
+              else p.resolve(msg.result)
+            }
+          } catch { /* 非 JSON 行忽略 */ }
+        }
+      }
+    } catch { /* 流关闭 */ }
+  }
+
+  private async collectStderr(c: Child, proc: ReturnType<typeof Bun.spawn>) {
+    const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader()
+    const dec = new TextDecoder()
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        c.stderrTail = (c.stderrTail + dec.decode(value, { stream: true })).slice(-2000)
+      }
+    } catch {}
+  }
+
+  private rpc(c: Child, method: string, params: any, timeoutMs: number): Promise<any> {
+    const id = newId('rpc')
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        c.pending.delete(id)
+        reject(Object.assign(new Error(`plugin ${method} 超时`), { indeterminate: method === 'tools/call' }))
+      }, timeoutMs)
+      c.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v) },
+        reject: (e) => { clearTimeout(timer); reject(e) },
+      })
+      try {
+        const sink = c.proc!.stdin as { write: (s: string) => number; flush: () => void }
+        sink.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+        sink.flush()
+      } catch (e) {
+        c.pending.delete(id)
+        clearTimeout(timer)
+        reject(e)
+      }
+    })
+  }
+
+  private touchIdle(c: Child) {
+    if (c.idleTimer) clearTimeout(c.idleTimer)
+    c.idleTimer = setTimeout(() => this.kill(c.manifest.id), this.opts.idleKillSec * 1000)
+  }
+
+  async call(pluginId: string, toolName: string, argv: any, signal: AbortSignal, deadlineMs: number): Promise<{ content: string; isError?: boolean }> {
+    const tools = await this.ensureStarted(pluginId)
+    const meta = tools.find((t) => t.name === toolName)
+    if (!meta) throw new Error(`插件 ${pluginId} 无工具 ${toolName}`)
+    const c = this.children.get(pluginId)!
+    this.touchIdle(c)
+    const p = this.rpc(c, 'tools/call', { name: toolName, argv }, deadlineMs)
+    const onAbort = () => { /* 调用中 abort：杀进程 = indeterminate */ this.kill(pluginId) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return CallResult.parse(await p)
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  /** 热重载 = 杀进程；下次调用懒重启 */
+  kill(id: string) {
+    const c = this.children.get(id)
+    if (!c) return
+    if (c.idleTimer) { clearTimeout(c.idleTimer); c.idleTimer = null }
+    const proc = c.proc
+    c.proc = null
+    c.status = 'stopped'
+    for (const [, p] of c.pending) p.reject(Object.assign(new Error('插件重载/被杀'), { indeterminate: true }))
+    c.pending.clear()
+    try { proc?.kill('SIGKILL') } catch {}
+  }
+
+  async reload(id: string): Promise<PluginToolMeta[]> {
+    this.kill(id)
+    return this.ensureStarted(id)
+  }
+
+  killAll() { for (const id of this.children.keys()) this.kill(id) }
+
+  /** 全部已就绪插件的工具（不唤醒冷插件；autoStart 的由 host 启动时预热） */
+  readyTools(): { pluginId: string; meta: PluginToolMeta }[] {
+    const out: { pluginId: string; meta: PluginToolMeta }[] = []
+    for (const [id, c] of this.children) {
+      if (c.status === 'ready') for (const meta of c.tools) out.push({ pluginId: id, meta })
+    }
+    return out
+  }
+
+  async warmAutoStart(): Promise<void> {
+    for (const m of this.getManifests()) {
+      if (m.autoStart) await this.ensureStarted(m.id).catch(() => {})
+    }
+  }
+
+  defaultUndo(meta: PluginToolMeta): UndoCapability {
+    if (meta.undo) {
+      const parsed = z.any().safeParse(meta.undo)
+      if (parsed.success && ['restore', 'compensate', 'none'].includes(meta.undo.kind)) return meta.undo
+    }
+    return { kind: 'none', reason: '插件未声明可逆性' }
+  }
+}

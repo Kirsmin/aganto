@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN" data-color-scheme="system">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Aganto</title>
+    <script>
+      // 首屏前应用已保存的主题，避免闪烁
+      try {
+        var s = localStorage.getItem('aganto.colorScheme')
+        if (s === 'light' || s === 'dark' || s === 'system') document.documentElement.dataset.colorScheme = s
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
