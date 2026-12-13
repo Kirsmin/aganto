@@ -1,0 +1,19 @@
+{
+  "name": "@aganto/host",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aganto/core": "workspace:*",
+    "@aganto/schema": "workspace:*",
+    "@aganto/store": "workspace:*",
+    "@aganto/tools": "workspace:*",
+    "@noble/hashes": "^2.5.0",
+    "hono": "^4.6.0",
+    "zod": "^3.24.0",
+    "zod-to-json-schema": "^3.25.2"
+  }
+}

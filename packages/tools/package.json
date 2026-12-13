@@ -1,0 +1,9 @@
+{
+  "name": "@aganto/tools",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": { "@aganto/schema": "workspace:*", "@vscode/ripgrep": "^1.15.9", "zod": "^3.24.0" },
+  "trustedDependencies": ["@vscode/ripgrep"]
+}

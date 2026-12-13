@@ -1,0 +1,141 @@
+// 测试共享辅助：真实临时目录 + mock services
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { createHash } from 'node:crypto'
+import type { ToolContext, FsJournalService, FileOpMeta, SubagentService, JobService } from './types.js'
+
+export const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16)
+
+export async function makeTmpDir(prefix = 'aganto-tools-test-'): Promise<string> {
+  return fs.mkdtemp(path.join(os.tmpdir(), prefix))
+}
+
+/** 简单原子写实现（temp + rename），返回 fake meta */
+export function makeFsJournal(blobs: Map<string, string>): FsJournalService {
+  const readPre = async (p: string): Promise<{ existed: boolean; pre: string | null }> => {
+    try {
+      const pre = await fs.readFile(p, 'utf8')
+      return { existed: true, pre }
+    } catch {
+      return { existed: false, pre: null }
+    }
+  }
+  const meta = (p: string, existed: boolean, pre: string | null, post: string | null): FileOpMeta => ({
+    path: p,
+    existed,
+    preHash: pre == null ? null : sha(pre),
+    postHash: post == null ? null : sha(post),
+    preBlobRef: pre == null ? null : putBlob(blobs, pre),
+  })
+  return {
+    async writeFile(p: string, content: string): Promise<FileOpMeta> {
+      const { existed, pre } = await readPre(p)
+      await fs.mkdir(path.dirname(p), { recursive: true })
+      const tmp = `${p}.tmp-${Math.random().toString(36).slice(2)}`
+      await fs.writeFile(tmp, content)
+      await fs.rename(tmp, p)
+      return meta(p, existed, pre, content)
+    },
+    async deleteFile(p: string): Promise<FileOpMeta> {
+      const { existed, pre } = await readPre(p)
+      if (existed) await fs.unlink(p)
+      return meta(p, existed, pre, null)
+    },
+    async moveFile(src: string, dst: string): Promise<FileOpMeta> {
+      const { existed, pre } = await readPre(src)
+      if (!existed) throw new Error(`source not found: ${src}`)
+      await fs.mkdir(path.dirname(dst), { recursive: true })
+      await fs.rename(src, dst)
+      return meta(dst, existed, pre, pre)
+    },
+  }
+}
+
+export function putBlob(blobs: Map<string, string>, data: string): string {
+  const ref = `blob_${sha(data)}`
+  blobs.set(ref, data)
+  return ref
+}
+
+export interface StubState {
+  blobs: Map<string, string>
+  readSet: Set<string>
+  jobs: Array<{ command: string; cwd: string; timeoutSec: number }>
+  created: Array<{ description: string; prompt: string; name?: string; mode: string; background: boolean }>
+  sent: Array<{ to: string; text: string }>
+  agentRows: ReturnType<SubagentService['list']>
+  settleResult: { stopReason: string; finalText: string }
+}
+
+export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ctx: ToolContext; stub: StubState } {
+  const stub: StubState = {
+    blobs: new Map(),
+    readSet: new Set(),
+    jobs: [],
+    created: [],
+    sent: [],
+    agentRows: [],
+    settleResult: { stopReason: 'stop', finalText: 'child final text' },
+  }
+  const subagents: SubagentService = {
+    async create(req) {
+      stub.created.push(req)
+      return { childId: `child_${stub.created.length}`, name: req.name ?? `agent-${stub.created.length}` }
+    },
+    async awaitSettled(_childId, _signal) {
+      return stub.settleResult
+    },
+    async send(to, text) {
+      stub.sent.push({ to, text })
+      return { messageId: `msg_${stub.sent.length}` }
+    },
+    list(_scope) {
+      return stub.agentRows
+    },
+  }
+  const jobs: JobService = {
+    async start(command, jobCwd, timeoutSec) {
+      stub.jobs.push({ command, cwd: jobCwd, timeoutSec })
+      return { jobId: `job_${stub.jobs.length}`, preview: `(running) ${command}` }
+    },
+  }
+  const ctx: ToolContext = {
+    sessionId: 'sess_test',
+    projectId: 'proj_test',
+    cwd,
+    workspaceRoot: cwd,
+    signal: new AbortController().signal,
+    deadlineMs: 120_000,
+    services: {
+      fs: makeFsJournal(stub.blobs),
+      blobPut: async (data) => putBlob(stub.blobs, data),
+      blobGet: async (ref) => {
+        const d = stub.blobs.get(ref)
+        if (d == null) throw new Error(`blob not found: ${ref}`)
+        return d
+      },
+      markRead: (p) => void stub.readSet.add(p),
+      hasRead: (p) => stub.readSet.has(p),
+      subagents,
+      jobs,
+    },
+    ...overrides,
+  }
+  return { ctx, stub }
+}
+
+export function gitSync(args: string[], cwd: string): { exitCode: number; stdout: string; stderr: string } {
+  const p = Bun.spawnSync(['git', ...args], { cwd, stdout: 'pipe', stderr: 'pipe' })
+  return {
+    exitCode: p.exitCode,
+    stdout: (p.stdout as Buffer).toString(),
+    stderr: (p.stderr as Buffer).toString(),
+  }
+}
+
+export async function initGitRepo(dir: string): Promise<void> {
+  gitSync(['init', '-b', 'main'], dir)
+  gitSync(['config', 'user.email', 'test@aganto.local'], dir)
+  gitSync(['config', 'user.name', 'Aganto Test'], dir)
+}

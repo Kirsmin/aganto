@@ -1,0 +1,96 @@
+import { store, toast } from './store'
+import type { PermissionMode } from '@aganto/schema'
+
+// 同源 fetch 封装：cookie 认证，401 → 提示用启动链接打开
+async function req<T = any>(method: string, path: string, body?: any): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+  } catch (e: any) {
+    throw new Error('网络错误：' + (e?.message || e))
+  }
+  if (res.status === 401) {
+    store.authFailed = true
+    toast('未认证：请用启动时打印的链接打开', true)
+    throw new Error('未认证（401）')
+  }
+  if (!res.ok) {
+    let detail = ''
+    try { detail = await res.text() } catch { /* ignore */ }
+    try { const j = JSON.parse(detail); detail = j.error || j.message || detail } catch { /* not json */ }
+    throw new Error(`${res.status} ${detail}`.slice(0, 300))
+  }
+  if (res.status === 204) return undefined as T
+  const text = await res.text()
+  if (!text) return undefined as T
+  try { return JSON.parse(text) as T } catch { return text as any }
+}
+
+export const api = {
+  bootstrapState: () => req('GET', '/api/bootstrap-state'),
+
+  createProject: (path: string) => req('POST', '/api/projects', { path }),
+  createSession: (projectId: string, profileId: string, name?: string) =>
+    req('POST', '/api/sessions', { projectId, profileId, name }),
+  sessions: (projectId: string) => req('GET', `/api/sessions?projectId=${encodeURIComponent(projectId)}`),
+  sessionState: (id: string, cursor = 0) => req('GET', `/api/session/${encodeURIComponent(id)}?cursor=${cursor}`),
+  grant: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/grant`),
+  retire: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/retire`),
+
+  run: (body: { sessionId: string; text: string; mode: 'queue' | 'insert' | 'abort-insert'; providerIdOverride?: string }) =>
+    req('POST', '/api/run', body),
+  interrupt: (body: { sessionId: string; level: 'soft' | 'hard' | 'rewind'; text?: string }) =>
+    req('POST', '/api/interrupt', body),
+  patchQueue: (id: string, text: string) => req('PATCH', `/api/queue/${encodeURIComponent(id)}`, { text }),
+  deleteQueue: (id: string) => req('DELETE', `/api/queue/${encodeURIComponent(id)}`),
+  sendQueue: (id: string) => req('POST', `/api/queue/${encodeURIComponent(id)}/send`),
+  approval: (body: { approvalId: string; decision: 'approve' | 'reject'; remember?: boolean }) =>
+    req('POST', '/api/approval', body),
+  permission: (projectId: string, mode: PermissionMode) => req('POST', '/api/permission', { projectId, mode }),
+  undo: (body: { sessionId: string; callIds?: string[]; lastN?: number; confirmCompensate?: boolean }) =>
+    req('POST', '/api/undo', body),
+
+  journal: (sessionId: string) => req('GET', `/api/journal/${encodeURIComponent(sessionId)}`),
+  diff: (sessionId: string, callId: string) =>
+    req('GET', `/api/diff/${encodeURIComponent(sessionId)}/${encodeURIComponent(callId)}`),
+  blob: (ref: string, offset?: number, limit?: number) => {
+    const q = new URLSearchParams()
+    if (offset != null) q.set('offset', String(offset))
+    if (limit != null) q.set('limit', String(limit))
+    const s = q.toString()
+    return req('GET', `/api/blob/${encodeURIComponent(ref)}${s ? '?' + s : ''}`)
+  },
+
+  ctxEdit: (body: any) => req('POST', '/api/ctxedit', body),
+  context: (sessionId: string) => req('GET', `/api/context/${encodeURIComponent(sessionId)}`),
+  ctxQuote: (body: { sessionId: string; ops: any[] }) => req('POST', '/api/ctx/quote', body),
+  fork: (sessionId: string, fromSeq: number) => req('POST', '/api/fork', { sessionId, fromSeq }),
+  replay: (sessionId: string) => req('GET', `/api/replay/${encodeURIComponent(sessionId)}`),
+
+  getSettings: () => req('GET', '/api/settings'),
+  putSettings: (settings: any) => req('PUT', '/api/settings', settings),
+  getProviders: () => req('GET', '/api/providers'),
+  putProviders: (providers: any[]) => req('PUT', '/api/providers', providers),
+  probeProvider: (provider: any) => req('POST', '/api/providers/probe', provider),
+  getProfiles: () => req('GET', '/api/profiles'),
+  putProfiles: (profiles: any[]) => req('PUT', '/api/profiles', profiles),
+
+  devices: () => req('GET', '/api/devices'),
+  revokeDevice: (id: string) => req('DELETE', `/api/devices/${encodeURIComponent(id)}`),
+  revokeAllDevices: () => req('DELETE', '/api/devices'),
+
+  plugins: () => req('GET', '/api/plugins'),
+  reloadPlugin: (id: string) => req('POST', `/api/plugins/${encodeURIComponent(id)}/reload`),
+  putPlugins: (plugins: any[]) => req('PUT', '/api/plugins', plugins),
+
+  agents: (sessionId: string, scope: 'children' | 'descendants' = 'children') =>
+    req('GET', `/api/agents/${encodeURIComponent(sessionId)}?scope=${scope}`),
+  message: (toSessionId: string, text: string) => req('POST', '/api/message', { toSessionId, text }),
+  link: () => req('GET', '/api/link'),
+  usage: (projectId?: string) => req('GET', `/api/usage${projectId ? '?projectId=' + encodeURIComponent(projectId) : ''}`),
+}

@@ -1,0 +1,227 @@
+import type {
+  Event, PlanItem, PermissionMode, Usage, ToolResult, UndoCapability, ToolIntent,
+} from '@aganto/schema'
+
+export interface ToolCallView {
+  callId: string
+  tool: string
+  toolVersion: string
+  argv: any
+  resourceKeys: string[]
+  undo: UndoCapability
+  intent: ToolIntent
+  startedSeq: number
+  finishedSeq?: number
+  outcome?: 'ok' | 'error' | 'aborted' | 'indeterminate'
+  result?: ToolResult
+  error?: string
+  durationMs?: number
+}
+
+export interface StepView {
+  requestSeq: number
+  responseSeq?: number
+  model: string
+  ctxHash: string
+  usage?: Usage
+  stopReason?: string
+  callIds: string[]
+}
+
+export interface RunView {
+  runId: string
+  userSeq?: number
+  startedSeq: number
+  finishedSeq?: number
+  stopReason?: string
+  finalText?: string
+  error?: string
+  steps: StepView[]
+}
+
+export interface AgentRow {
+  childId: string
+  name: string
+  label: string
+  mode: 'fork' | 'spawn'
+  retired?: string
+}
+
+export interface PendingApproval {
+  approvalId: string
+  planId: string
+  items: PlanItem[]
+  reasons: string[]
+  seq: number
+}
+
+export interface InboxItem { messageId: string; from: string; text: string; seq: number }
+
+export interface SessionProjection {
+  events: Event[]
+  runs: RunView[]
+  steps: StepView[]
+  toolCalls: Map<string, ToolCallView>
+  todos: { content: string; status: string; activeForm: string }[]
+  agents: Map<string, AgentRow>
+  plans: Map<string, PlanItem[]>
+  pendingApprovals: PendingApproval[]
+  permission: PermissionMode | null
+  inboxPending: InboxItem[]
+  ctxEdits: Extract<Event, { t: 'ctx.edit' }>[]
+  lastCompletedRunSeq: number // 种子截断点：最后一个已完成 Run 的 run.finished seq
+  reads: Set<string>          // Edit 前置 Read 记录（崩溃恢复可重建）
+  usage: { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number; cost: number }
+  paused: boolean
+  forks: { fromSeq: number; newBranchId: string; fromSessionId: string; seq: number }[]
+}
+
+export function emptyProjection(): SessionProjection {
+  return {
+    events: [], runs: [], steps: [], toolCalls: new Map(), todos: [], agents: new Map(),
+    plans: new Map(), pendingApprovals: [], permission: null, inboxPending: [], ctxEdits: [],
+    lastCompletedRunSeq: 0, reads: new Set(),
+    usage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, cost: 0 },
+    paused: false, forks: [],
+  }
+}
+
+/** 纯函数投影。幂等：fold(events) 两次结果深相等。events 须已按 seq 升序。 */
+export function fold(events: Event[]): SessionProjection {
+  const p = emptyProjection()
+  const runById = new Map<string, RunView>()
+  const decided = new Set<string>()
+  const consumedMsgs = new Set<string>()
+
+  for (const e of events) {
+    p.events.push(e)
+    const runId = e.runId ?? ''
+    let run = runById.get(runId)
+    const ensureRun = (): RunView => {
+      if (!run) {
+        run = { runId, startedSeq: e.seq, steps: [] }
+        runById.set(runId, run)
+        p.runs.push(run)
+      }
+      return run
+    }
+    switch (e.t) {
+      case 'user.msg': {
+        const r = ensureRun()
+        r.userSeq = e.seq
+        if (e.causationId) consumedMsgs.add(e.causationId)
+        break
+      }
+      case 'run.started': ensureRun().startedSeq = e.seq; break
+      case 'run.finished': {
+        const r = ensureRun()
+        r.finishedSeq = e.seq
+        r.stopReason = e.payload.stopReason
+        r.finalText = e.payload.finalText
+        r.error = e.payload.error
+        p.lastCompletedRunSeq = e.seq
+        break
+      }
+      case 'llm.request': {
+        const r = ensureRun()
+        const s: StepView = { requestSeq: e.seq, model: e.payload.model, ctxHash: e.payload.ctxHash, callIds: [] }
+        r.steps.push(s)
+        p.steps.push(s)
+        break
+      }
+      case 'llm.response': {
+        const r = ensureRun()
+        const s = r.steps[r.steps.length - 1]
+        if (s && s.responseSeq === undefined) {
+          s.responseSeq = e.seq
+          s.usage = e.payload.usage
+          s.stopReason = e.payload.stopReason
+          const tcs = e.payload.raw?.tool_calls
+          if (Array.isArray(tcs)) s.callIds = tcs.map((tc: any) => tc.id)
+        }
+        const u = e.payload.usage
+        p.usage.inputTokens += u.inputTokens ?? 0
+        p.usage.outputTokens += u.outputTokens ?? 0
+        p.usage.cacheHitTokens += u.cacheHitTokens ?? 0
+        p.usage.cacheMissTokens += u.cacheMissTokens ?? 0
+        p.usage.cost += u.cost ?? 0
+        break
+      }
+      case 'ctx.edit': p.ctxEdits.push(e); break
+      case 'plan.proposed': p.plans.set(e.payload.planId, e.payload.items); break
+      case 'approval.requested':
+        p.pendingApprovals.push({
+          approvalId: e.payload.approvalId, planId: e.payload.planId,
+          items: p.plans.get(e.payload.planId) ?? [], reasons: e.payload.reasons, seq: e.seq,
+        })
+        break
+      case 'approval.decided':
+        decided.add(e.payload.approvalId)
+        if (e.payload.modifiedPlan) {
+          const pa = p.pendingApprovals.find((a) => a.approvalId === e.payload.approvalId)
+          if (pa) pa.items = e.payload.modifiedPlan
+        }
+        break
+      case 'permission.change': p.permission = e.payload.to; break
+      case 'tool.started': {
+        ensureRun()
+        const tc: ToolCallView = {
+          callId: e.payload.callId, tool: e.payload.tool, toolVersion: e.payload.toolVersion,
+          argv: e.payload.argv, resourceKeys: e.payload.resourceKeys, undo: e.payload.undo,
+          intent: e.payload.intent, startedSeq: e.seq,
+        }
+        p.toolCalls.set(tc.callId, tc)
+        const s = run!.steps[run!.steps.length - 1]
+        if (s && !s.callIds.includes(tc.callId)) s.callIds.push(tc.callId)
+        break
+      }
+      case 'tool.finished': {
+        const tc = p.toolCalls.get(e.payload.callId)
+        if (tc) {
+          tc.finishedSeq = e.seq
+          tc.outcome = e.payload.outcome
+          tc.result = e.payload.result
+          tc.error = e.payload.error
+          tc.durationMs = e.payload.durationMs
+          if (tc.tool === 'Read' && e.payload.outcome === 'ok' && tc.argv?.file_path) p.reads.add(tc.argv.file_path)
+        }
+        break
+      }
+      case 'subagent/catalog':
+        p.agents.set(e.payload.childId, {
+          childId: e.payload.childId, name: e.payload.name, label: e.payload.label, mode: e.payload.mode,
+        })
+        break
+      case 'subagent/retired': {
+        const a = p.agents.get(e.payload.childId)
+        if (a) a.retired = e.payload.reason
+        break
+      }
+      case 'message.accepted':
+        if (e.payload.to === e.sessionId) {
+          p.inboxPending.push({ messageId: e.payload.messageId, from: e.payload.from, text: e.payload.text, seq: e.seq })
+        }
+        break
+      case 'run.pause': p.paused = true; break
+      case 'run.resume': p.paused = false; break
+      case 'session.fork':
+        p.forks.push({ ...e.payload, seq: e.seq })
+        break
+      default: break // TodoWrite 从 toolCalls 取；descriptor/plugin.crash 不影响投影主体
+    }
+    // TodoWrite 投影
+    if (e.t === 'tool.started' && e.payload.tool === 'TodoWrite' && Array.isArray(e.payload.argv?.todos)) {
+      p.todos = e.payload.argv.todos
+    }
+  }
+  p.pendingApprovals = p.pendingApprovals.filter((a) => !decided.has(a.approvalId))
+  p.inboxPending = p.inboxPending.filter((m) => !consumedMsgs.has(m.messageId))
+  return p
+}
+
+/** 种子：截到最后一个已完成 Run，绝不截半截。 */
+export function seedEvents(events: Event[]): Event[] {
+  const p = fold(events)
+  if (!p.lastCompletedRunSeq) return []
+  return events.filter((e) => e.seq <= p.lastCompletedRunSeq)
+}
