@@ -1,14 +1,16 @@
 <!doctype html>
-<html lang="zh-CN" data-color-scheme="system">
+<html lang="zh-CN" data-color-scheme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Aganto</title>
     <script>
-      // 首屏前应用已保存的主题，避免闪烁
+      // 首屏前把「跟随系统」解析成具体主题，避免闪烁（与 src/theme.ts 的规则一致）
       try {
         var s = localStorage.getItem('aganto.colorScheme')
-        if (s === 'light' || s === 'dark' || s === 'system') document.documentElement.dataset.colorScheme = s
+        var dark = s === 'dark' || ((!s || s === 'system') && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.colorScheme = dark ? 'dark' : 'light'
+        document.documentElement.dataset.colorSchemePref = s || 'system'
       } catch (e) {}
     </script>
   </head>

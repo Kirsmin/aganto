@@ -32,7 +32,18 @@ function ok(name, cond) {
   ok('project chip', (await page.locator('.proj-chip .pc-name').textContent()).includes('ws'))
   ok('draft new session shown', (await page.locator('.ch-ses').textContent()).includes('新会话'))
   ok('composer', await page.locator('.composer-card').isVisible())
+  ok('slash hint overlay', await page.locator('.ph-hint').isVisible())
   await shot(page, '01-initial')
+
+  // 斜杠命令面板
+  await page.fill('.ph', '/')
+  await page.waitForTimeout(200)
+  ok('slash menu', await page.locator('.slash-menu .slash-item').count() >= 5)
+  ok('slash hints', await page.locator('.slash-menu .composer-menu-hints').isVisible())
+  await shot(page, '01b-slash')
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(150)
+  ok('slash closed', await page.locator('.slash-menu').count() === 0)
 
   // 发送简单消息
   await page.fill('.ph', '你好')
@@ -114,12 +125,18 @@ function ok(name, cond) {
   await page.waitForTimeout(1500)
   ok('stopped', await page.locator('.stop').count() === 0)
 
-  // 信息面板
+  // 上下文读数（常显在 composer 工具条）
+  ok('context meter', (await page.locator('.ctx-meter').textContent()).includes('≈'))
+
+  // 信息面板（右侧抽屉，不再挤占消息流）
   await page.locator('.chat-header .icon-btn[title*="会话信息"]').click()
   await page.waitForTimeout(400)
   ok('info panel', await page.locator('.info-panel').isVisible())
+  ok('info drawer', await page.locator('.panel-right').isVisible())
   await shot(page, '09-info')
   await page.locator('.chat-header .icon-btn[title*="会话信息"]').click()
+  await page.waitForTimeout(200)
+  ok('info drawer closed', await page.locator('.panel-right').count() === 0)
 
   // 上下文页
   await page.locator('.chat-header .icon-btn[title="上下文管理"]').click()
@@ -134,16 +151,30 @@ function ok(name, cond) {
   await page.locator('.side-footer .icon-btn[title="设置"]').click()
   await page.waitForTimeout(800)
   ok('settings nav', await page.locator('.settings-nav button').count() === 7)
-  await page.locator('text=编辑配置').first().click()
+  await page.locator('.sg-head .lnk', { hasText: '编辑' }).first().click()
+  await page.waitForTimeout(200)
+  ok('provider id readonly', (await page.locator('.sg-edit input[placeholder="例如 deepseek"]').getAttribute('readonly')) !== null)
   await page.waitForTimeout(300)
   await page.locator('text=测试连接').first().click()
   await page.waitForTimeout(1500)
   await shot(page, '11-settings')
   ok('probe ok', await page.locator('.tag.ok', { hasText: '连接正常' }).count() >= 1)
+  ok('save bar clean', (await page.locator('.save-bar').textContent()).includes('已保存'))
+
+  // 脏状态：改动后保存条亮起，可保存
+  await page.locator('.sg-edit input[placeholder="例如 deepseek-chat"]').fill('mock-model-2')
+  await page.waitForTimeout(200)
+  ok('save bar dirty', (await page.locator('.save-bar.on').count()) === 1)
+  await shot(page, '11b-settings-dirty')
+  await page.locator('.save-bar .btn.pri').click()
+  await page.waitForTimeout(600)
+  ok('save bar clean again', (await page.locator('.save-bar.on').count()) === 0)
 
   // 深色模式
-  await page.locator('.side-footer .icon-btn[title*="外观"]').click() // system -> light
-  await page.locator('.side-footer .icon-btn[title*="外观"]').click() // light -> dark
+  await page.locator('.side-footer .icon-btn[title*="外观"]').click()
+  await page.waitForTimeout(200)
+  ok('theme menu 3 options', await page.locator('.side-footer .menu .menu-item').count() === 3)
+  await page.locator('.side-footer .menu .menu-item', { hasText: '深色' }).click()
   await page.waitForTimeout(300)
   await shot(page, '12-settings-dark')
   await page.locator('.page-head .icon-btn[title="返回会话"]').click()

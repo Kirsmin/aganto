@@ -1,20 +1,22 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import {
-  store, timeline, todos, pendingApproval, sessionUsage, sessionTree,
+  store, timeline, todos, pendingApproval, sessionUsage, sessionTree, currentProject,
   toast, clearDelta, type StepRow, type ToolPair,
 } from '../store'
 import { api } from '../api'
-import { openSession, createSession, retireSession, refreshProjectUsage, setPermission } from '../actions'
+import { openSession, createSession, retireSession, refreshProjectUsage, refreshContextEstimate, setPermission, startNewSession } from '../actions'
 import {
-  fmtTok, fmtDur, fmtCost, fmtTime, pct, oneLine, argSummary, respText, respReasoning,
-  sysText, showTip, hideTip, diffLines, isBlob,
+  fmtTok, fmtDur, fmtCost, fmtTime, fmtDate, pct, oneLine, argSummary, respText, respReasoning,
+  sysText, sysKind, showTip, hideTip, diffLines, isBlob,
   toolLabel, stopReasonLabel, TOOL_OUTCOME_LABELS, undoLabel, QUEUE_MODE_LABELS,
   PERMISSION_OPTIONS, permissionLabel, translateGateReason,
 } from '../utils'
+import { slashQuery, matchCommands, type SlashCommand } from '../commands'
 import Icon from '../components/Icon.vue'
 import Spinner from '../components/Spinner.vue'
 import Markdown from '../components/Markdown.vue'
+import Dialog from '../components/Dialog.vue'
 
 const props = defineProps<{ sideCollapsed?: boolean }>()
 const emit = defineEmits<{ 'expand-side': [] }>()
@@ -26,9 +28,9 @@ const diffs = reactive<Record<string, string>>({})
 const diffPath = reactive<Record<string, string>>({})
 const blobs = reactive<Record<string, string>>({})
 const loading = reactive<Record<string, boolean>>({})
+const streamThinkOpen = ref(false)
 
 function toggleThink(k: string) { expThink[k] = !expThink[k] }
-function toggleTool(c: string) { expTools[c] = !expTools[c] }
 
 // ---------- 步骤展示辅助 ----------
 function stepModel(s: StepRow): string {
@@ -45,6 +47,18 @@ function stepSpeed(s: StepRow): number | null {
   if (u && d && d > 0) return Math.round(u.outputTokens / (d / 1000))
   return null
 }
+function stepThink(s: StepRow): string { return respReasoning(s.resp?.payload?.raw) }
+function stepText(s: StepRow): string { return respText(s.resp?.payload?.raw) }
+// 只在「停得不对劲」时把步骤元信息常显，其余靠 hover 揭示
+function metaAlways(s: StepRow): boolean {
+  const sr = stepStop(s)
+  return !!sr && sr !== 'stop' && sr !== 'tool_calls'
+}
+function tailLine(text: string, n = 64): string {
+  const lines = String(text || '').split('\n').map(l => l.trim()).filter(Boolean)
+  return oneLine(lines[lines.length - 1] || '', n)
+}
+
 function toolOutcome(t: ToolPair): string { return t.finished?.payload?.outcome || (t.finished ? 'ok' : 'running') }
 function toolOutcomeLabel(t: ToolPair): string { return TOOL_OUTCOME_LABELS[toolOutcome(t)] || toolOutcome(t) }
 function toolOk(t: ToolPair): boolean { return toolOutcome(t) === 'ok' }
@@ -91,12 +105,15 @@ async function loadBlob(refStr: string) {
   } catch (e: any) { toast('读取完整结果失败：' + e.message, true) }
   finally { loading['b' + refStr] = false }
 }
+// 展开即加载变更对比（少一次点击）；有变更的工具把 diff 放在最前面
+function toggleTool(t: ToolPair) {
+  const id = t.callId
+  expTools[id] = !expTools[id]
+  if (expTools[id] && canDiff(t) && diffs[id] == null) loadDiff(id)
+}
 
-// ---------- 信息面板（用量 / 耗时 / 回放）----------
+// ---------- 信息抽屉（用量 / 耗时 / 回放 / 会话信息）----------
 const showInfo = ref(false)
-watch(showInfo, async (v) => {
-  if (v) { await nextTick(); if (scrollEl.value) scrollEl.value.scrollTop = 0; userScrolled = true }
-})
 const useg = computed(() => {
   const u = sessionUsage.value
   const miss = Math.max(0, u.inputTokens - u.cacheHitTokens)
@@ -158,9 +175,16 @@ async function toggleReplay() {
 function replayText(resp: any): string { return respText(resp?.raw ?? resp) }
 function replayReason(resp: any): string { return respReasoning(resp?.raw ?? resp) }
 
+const projName = computed(() => currentProject()?.name || '')
+const sessionProfileName = computed(() => {
+  const id = store.session?.profileId || ''
+  return store.profiles.find(p => p.id === id)?.name || id || '—'
+})
+
 // ---------- 审批 ----------
 const remember = ref(false)
 const deciding = ref(false)
+watch(() => pendingApproval.value?.approvalId, () => { remember.value = false })
 async function decide(decision: 'approve' | 'reject') {
   const pa = pendingApproval.value
   if (!pa || deciding.value) return
@@ -174,13 +198,26 @@ async function decide(decision: 'approve' | 'reject') {
   finally { deciding.value = false }
 }
 
+// ---------- 确认对话框 ----------
+const dlg = reactive({ show: false, title: '', desc: '', confirmText: '确认', danger: false })
+let dlgAction: (() => void) | null = null
+function ask(opts: { title: string; desc?: string; confirmText?: string; danger?: boolean }, action: () => void) {
+  dlg.title = opts.title
+  dlg.desc = opts.desc || ''
+  dlg.confirmText = opts.confirmText || '确认'
+  dlg.danger = !!opts.danger
+  dlg.show = true
+  dlgAction = action
+}
+function dlgConfirm() { const a = dlgAction; dlgAction = null; dlg.show = false; a?.() }
+function dlgCancel() { dlgAction = null; dlg.show = false }
+
 // ---------- 输入区 ----------
 const draft = ref('')
 const sending = ref(false)
 const mode = ref<'queue' | 'insert' | 'abort-insert'>(store.settings?.messaging?.defaultMode || 'queue')
 watch(() => store.settings?.messaging?.defaultMode, (m) => { if (m) mode.value = m })
 const overrideProvider = ref('')
-const rewindArm = ref(false)
 const running = computed(() => store.run?.status === 'running')
 const paused = computed(() => store.run?.status === 'paused')
 const phRef = ref<HTMLTextAreaElement | null>(null)
@@ -198,6 +235,35 @@ const modelLabel = computed(() => {
   const p = store.providers.find(x => x.id === prof?.providerId)
   return p?.model || '跟随模式'
 })
+
+// ---------- 斜杠命令 ----------
+const slashOpen = computed(() => slashQuery(draft.value) !== null)
+const slashItems = computed<SlashCommand[]>(() => slashOpen.value
+  ? matchCommands(slashQuery(draft.value) || '', { session: !!store.sessionId, running: running.value })
+  : [])
+const slashIdx = ref(0)
+watch(slashItems, () => { if (slashIdx.value >= slashItems.value.length) slashIdx.value = 0 })
+function moveSlash(d: number) {
+  const n = slashItems.value.length
+  if (!n) return
+  slashIdx.value = (slashIdx.value + d + n) % n
+}
+function runSlash(c: SlashCommand) {
+  draft.value = ''
+  slashIdx.value = 0
+  nextTick(autosize)
+  switch (c.id) {
+    case 'new': startNewSession(); toast('已进入新会话草稿'); break
+    case 'stop': doInterrupt('hard'); break
+    case 'usage': showInfo.value = true; break
+    case 'context': store.tab = 'context'; break
+    case 'permission': permMenu.value = true; break
+    case 'model': modelMenu.value = true; break
+    case 'settings': store.tab = 'settings'; break
+    case 'archive': askArchive(); break
+    case 'clear': break
+  }
+}
 
 async function send() {
   const t = draft.value.trim()
@@ -222,6 +288,13 @@ async function send() {
 }
 function onKeydown(e: KeyboardEvent) {
   if (e.isComposing) return
+  // 命令面板优先
+  if (slashOpen.value && slashItems.value.length) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveSlash(1); return }
+    if (e.key === 'ArrowUp') { e.preventDefault(); moveSlash(-1); return }
+    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); runSlash(slashItems.value[slashIdx.value]); return }
+    if (e.key === 'Escape') { e.preventDefault(); draft.value = ''; nextTick(autosize); return }
+  }
   // 审批优先：输入框为空时 Enter 允许 / Esc 拒绝
   if (pendingApproval.value && !draft.value.trim()) {
     if (e.key === 'Enter') { e.preventDefault(); decide('approve'); return }
@@ -237,14 +310,20 @@ function autosize() {
 }
 watch(draft, () => nextTick(autosize))
 
-async function interrupt(level: 'soft' | 'hard' | 'rewind') {
-  if (level === 'rewind' && !rewindArm.value) { rewindArm.value = true; setTimeout(() => rewindArm.value = false, 3000); return }
+async function doInterrupt(level: 'soft' | 'hard' | 'rewind') {
   stopMenu.value = false
-  rewindArm.value = false
   try {
     await api.interrupt({ sessionId: store.sessionId, level })
     toast(level === 'soft' ? '将在当前步骤完成后停止' : (level === 'hard' ? '已立即停止' : '已停止并尝试撤销修改'))
   } catch (e: any) { toast('停止失败：' + e.message, true) }
+}
+function interrupt(level: 'soft' | 'hard' | 'rewind') {
+  if (level === 'rewind') {
+    stopMenu.value = false
+    ask({ title: '停止并撤销本轮修改？', desc: '立即中止当前任务，并尝试撤销本轮已经执行的文件修改。', confirmText: '停止并撤销', danger: true }, () => doInterrupt('rewind'))
+    return
+  }
+  doInterrupt(level)
 }
 async function undo() {
   kebab.value = false
@@ -258,11 +337,16 @@ async function undo() {
 // ---------- 队列 ----------
 const sessionQueue = computed(() => store.queue.filter(q => q.sessionId === store.sessionId))
 const editingQueueId = ref('')
+const editingQueueText = ref('')
 const sendingQueueId = ref('')
-function onQueueEdit(id: string, e: any) {
-  const v = e?.target?.value
+function startEditQueue(q: any) { editingQueueId.value = q.id; editingQueueText.value = q.text }
+function cancelEditQueue() { editingQueueId.value = ''; editingQueueText.value = '' }
+function commitEditQueue() {
+  const id = editingQueueId.value
+  const t = editingQueueText.value.trim()
   editingQueueId.value = ''
-  if (typeof v === 'string') patchQueue(id, v)
+  if (!id || !t) return
+  patchQueue(id, t)
 }
 async function patchQueue(id: string, text: string) {
   try { await api.patchQueue(id, text) } catch (e: any) { toast('修改队列内容失败：' + e.message, true) }
@@ -288,12 +372,18 @@ async function fork(fromSeq: number) {
     if (r?.newSessionId) { toast('已创建分支会话'); await openSession(r.newSessionId) }
   } catch (e: any) { toast('创建分支失败：' + e.message, true) }
 }
-const retireArm = ref(false)
-async function retireCurrent() {
+function askArchive() {
   kebab.value = false
-  if (!retireArm.value) { retireArm.value = true; setTimeout(() => retireArm.value = false, 3000); toast('再次点击确认归档当前会话'); return }
-  retireArm.value = false
-  await retireSession(store.sessionId)
+  ask({ title: '归档当前会话？', desc: '归档后不再出现在会话列表，且无法继续发送消息。', confirmText: '归档会话', danger: true }, async () => {
+    await retireSession(store.sessionId)
+  })
+}
+async function copyStep(s: StepRow) { await copyText(stepText(s)) }
+async function copyText(text: string) {
+  const t = String(text || '')
+  if (!t) return
+  try { await navigator.clipboard.writeText(t); toast('已复制到剪贴板') }
+  catch { toast('复制失败：浏览器不允许访问剪贴板', true) }
 }
 async function copyLink() {
   kebab.value = false
@@ -323,7 +413,6 @@ async function pickPermission(m: 'manual' | 'auto' | 'full') { permMenu.value = 
 const streamLabel = computed(() => {
   if (store.delta.text) return '正在生成'
   if (Object.keys(store.delta.toolArgs).length) return '正在调用工具'
-  if (store.delta.reasoning) return '正在思考'
   return '正在思考'
 })
 
@@ -342,7 +431,7 @@ watch([() => store.events.length, () => store.delta.text, () => store.delta.reas
   if (el) el.scrollTop = el.scrollHeight
 })
 watch(() => store.run?.status, (n, o) => {
-  if (o === 'running' && n !== 'running') { clearDelta(); refreshProjectUsage() }
+  if (o === 'running' && n !== 'running') { clearDelta(); refreshProjectUsage(); refreshContextEstimate() }
 })
 watch(() => store.sessionId, () => {
   showReplay.value = false; replay.value = null; showInfo.value = false; dockPanel.value = ''; editingQueueId.value = ''
@@ -353,6 +442,7 @@ watch(() => store.sessionId, () => {
 
 // 审批快捷键：Enter 允许 / Esc 拒绝（输入框聚焦时除外）
 function onGlobalKey(e: KeyboardEvent) {
+  if (dlg.show) return
   const tag = (e.target as HTMLElement)?.tagName
   const inField = tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT'
   if (pendingApproval.value && !inField) {
@@ -364,7 +454,7 @@ function onGlobalKey(e: KeyboardEvent) {
     if (dockPanel.value || permMenu.value || modelMenu.value || stopMenu.value || kebab.value) {
       closeMenus(); dockPanel.value = ''; return
     }
-    if (running.value && !inField) interrupt('soft')
+    if (running.value && !inField) doInterrupt('hard')
   }
 }
 
@@ -382,433 +472,508 @@ onUnmounted(() => {
 const statusText = computed(() => ({
   running: '运行中', idle: '空闲', 'waiting-approval': '等待确认', paused: '已暂停',
 } as Record<string, string>)[store.run?.status || 'idle'] || '空闲')
+const runDot = computed(() => store.run?.status === 'running' ? 'run' : store.run?.status === 'waiting-approval' ? 'warn' : store.run?.status === 'paused' ? 'warn' : 'idle')
 
 function sourceLabel(src: string): string {
   if (src === 'agent-message') return '代理消息'
   if (src === 'subagent-settled') return '子代理结果'
   return src
 }
+function sysVisible(ev: any): boolean {
+  return sysKind(ev.t) !== 'hidden' && !!sysText(ev)
+}
 </script>
 
 <template>
   <section class="chat-view">
-    <!-- ===== 头部 ===== -->
-    <header class="chat-header" @click.stop>
-      <button v-if="props.sideCollapsed" class="icon-btn" title="展开侧边栏" @click="emit('expand-side')">
-        <Icon name="panel-left" size="sm" />
-      </button>
-      <div class="ch-id">
-        <span class="ch-ses">{{ store.session?.name || (store.projectId ? '新会话' : '未选择项目') }}</span>
-        <span v-if="store.sessionId" class="tag" :class="store.run?.status === 'waiting-approval' ? 'warn' : (running ? 'blue' : '')">
-          <i v-if="running" class="dot run" style="width:5px;height:5px"></i>{{ statusText }}
-        </span>
-      </div>
-      <template v-if="store.sessionId">
-        <button class="icon-btn" :class="{ on: showInfo }" title="会话信息（用量 / 耗时 / 回放）" @click="showInfo = !showInfo">
-          <Icon name="activity" size="sm" />
+    <div class="chat-main">
+      <!-- ===== 头部 ===== -->
+      <header class="chat-header" @click.stop>
+        <button v-if="props.sideCollapsed" class="icon-btn" title="展开侧边栏" @click="emit('expand-side')">
+          <Icon name="panel-left" size="sm" />
         </button>
-        <button class="icon-btn" title="上下文管理" @click="store.tab = 'context'">
-          <Icon name="layers" size="sm" />
-        </button>
-        <div style="position:relative">
-          <button class="icon-btn" :class="{ on: kebab }" title="更多操作" @click="kebab = !kebab">
-            <Icon name="dots" size="sm" />
-          </button>
-          <div v-if="kebab" class="menu down right" @click.stop>
-            <button class="menu-item" @click="toggleReplay(); kebab = false"><Icon class="mi-icon" name="history" size="sm" />{{ showReplay ? '关闭运行回放' : '运行回放' }}</button>
-            <button class="menu-item" :disabled="running" @click="undo"><Icon class="mi-icon" name="undo" size="sm" />撤销上次修改</button>
-            <button class="menu-item" @click="copyLink"><Icon class="mi-icon" name="link" size="sm" />复制新设备登录链接</button>
-            <div class="menu-sep"></div>
-            <button class="menu-item" style="color:var(--color-danger)" @click="retireCurrent"><Icon class="mi-icon" name="archive" size="sm" />{{ retireArm ? '确认归档当前会话？' : '归档会话' }}</button>
-          </div>
+        <div class="ch-id">
+          <span v-if="projName" class="ch-ws">{{ projName }}</span>
+          <span v-if="projName" class="ch-sep">/</span>
+          <span class="ch-ses">{{ store.session?.name || (store.projectId ? '新会话' : '未选择项目') }}</span>
+          <span v-if="store.sessionId" class="tag" :class="store.run?.status === 'waiting-approval' ? 'warn' : (running ? 'blue' : '')">
+            <i v-if="running" class="dot run" style="width:5px;height:5px"></i>{{ statusText }}
+          </span>
         </div>
-      </template>
-    </header>
-
-    <!-- ===== 消息流 ===== -->
-    <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll">
-      <div class="content-wrap">
-        <!-- 信息面板 -->
-        <div v-if="showInfo && store.sessionId" class="card info-panel">
-          <div class="info-sect-title"><Icon name="activity" size="sm" />会话用量</div>
-          <div class="info-grid">
-            <div class="info-cell"><span class="k">输入</span><span class="v">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
-            <div class="info-cell"><span class="k">输出</span><span class="v">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
-            <div class="info-cell"><span class="k">缓存命中率</span><span class="v">{{ pct(sessionUsage.cacheHitTokens, sessionUsage.inputTokens, 1) }}</span></div>
-            <div class="info-cell"><span class="k">费用</span><span class="v">¥{{ fmtCost(sessionUsage.cost) }}</span></div>
-          </div>
-          <template v-if="sessionUsage.inputTokens || sessionUsage.outputTokens">
-            <div class="usage-bar">
-              <i v-for="(s, i) in useg" :key="i" :class="s.cls" :style="{ width: s.w + '%' }"
-                 @mousemove="showTip($event, segTip(s))" @mouseleave="hideTip"></i>
-            </div>
-            <div class="usage-legend">
-              <span v-for="(s, i) in useg" :key="'l' + i"><i class="swatch" :class="s.cls"></i>{{ s.name }} <b class="mono">{{ fmtTok(s.tk) }}</b></span>
-            </div>
-          </template>
-          <template v-if="traj.model.length || traj.tool.length || traj.input.length">
-            <div class="info-sect-title"><Icon name="clock" size="sm" />本轮耗时分布 <span v-if="traj.active" class="bluec" style="font-weight:400;font-size:12px">正在运行…</span></div>
-            <div class="traj-lane"><label>准备输入</label><div class="traj-track">
-              <i v-for="(b, i) in traj.input" :key="'i' + i" class="traj-blk b-in" :style="{ left: b.left + '%', width: b.width + '%' }"
-                 @mousemove="showTip($event, b.tip)" @mouseleave="hideTip"></i></div></div>
-            <div class="traj-lane"><label>模型生成</label><div class="traj-track">
-              <i v-for="(b, i) in traj.model" :key="'m' + i" class="traj-blk b-model" :style="{ left: b.left + '%', width: b.width + '%' }"
-                 @mousemove="showTip($event, b.tip)" @mouseleave="hideTip"></i></div></div>
-            <div class="traj-lane"><label>工具执行</label><div class="traj-track">
-              <i v-for="(b, i) in traj.tool" :key="'t' + i" class="traj-blk b-tool" :style="{ left: b.left + '%', width: b.width + '%' }"
-                 @mousemove="showTip($event, b.tip)" @mouseleave="hideTip"></i></div></div>
-          </template>
-          <template v-if="showReplay && replay">
-            <div class="info-sect-title"><Icon name="history" size="sm" />运行回放 <span class="dim" style="font-weight:400;font-size:12px">共 {{ replay.length }} 步 · 仅查看历史，不会重新调用模型</span></div>
-            <div v-for="(st, i) in replay" :key="i" class="replay-step">
-              <div class="row" style="align-items:baseline">
-                <span class="dim">第 {{ i + 1 }} 步</span>
-                <span class="mono" style="font-size:12px">{{ st.request?.model || '—' }}</span>
-                <span class="sp" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ oneLine(replayText(st.response), 100) || '（工具调用）' }}</span>
-              </div>
-              <details v-if="replayReason(st.response)">
-                <summary class="lnk muted" style="display:inline-block;cursor:pointer">思考过程</summary>
-                <div class="think-body">{{ replayReason(st.response) }}</div>
-              </details>
-              <div v-if="st.tools?.length" class="row" style="flex-wrap:wrap;font-size:12px">
-                <span v-for="(t, j) in st.tools" :key="j" class="dim">
-                  {{ toolLabel(t.started?.payload?.tool || t.tool) }} ·
-                  <span :class="t.finished?.payload?.outcome === 'ok' ? 'okc' : 'errc'">{{ TOOL_OUTCOME_LABELS[t.finished?.payload?.outcome] || '未完成' }}</span>
-                </span>
-              </div>
-            </div>
-            <div v-if="!replay.length" class="empty-state">暂无可回放的内容</div>
-          </template>
-        </div>
-
         <template v-if="store.sessionId">
-          <!-- 时间线 -->
-          <template v-for="row in timeline" :key="row.key">
-            <!-- 用户消息 -->
-            <div v-if="row.kind === 'user'" class="u-turn">
-              <div class="u-bub">{{ row.ev.payload.text }}</div>
-              <div class="u-meta">
-                <span v-if="row.ev.payload.source !== 'user'">{{ sourceLabel(row.ev.payload.source) }} ·</span>
-                <span>{{ fmtTime(row.ev.ts) }}</span>
-                <button class="lnk muted" title="以这条消息为起点，创建独立的新会话分支" @click="fork(row.ev.seq)">从此处分支</button>
-              </div>
+          <button class="icon-btn" :class="{ on: showInfo }" title="会话信息（用量 / 耗时 / 回放）" @click="showInfo = !showInfo">
+            <Icon name="activity" size="sm" />
+          </button>
+          <button class="icon-btn" title="上下文管理" @click="store.tab = 'context'">
+            <Icon name="layers" size="sm" />
+          </button>
+          <div class="pop-pos">
+            <button class="icon-btn" :class="{ on: kebab }" title="更多操作" @click="kebab = !kebab">
+              <Icon name="dots" size="sm" />
+            </button>
+            <div v-if="kebab" class="menu down right" @click.stop>
+              <button class="menu-item" @click="toggleReplay(); kebab = false"><Icon class="mi-icon" name="history" size="sm" />{{ showReplay ? '关闭运行回放' : '运行回放' }}</button>
+              <button class="menu-item" :disabled="running" @click="undo"><Icon class="mi-icon" name="undo" size="sm" />撤销上次修改</button>
+              <button class="menu-item" @click="copyLink"><Icon class="mi-icon" name="link" size="sm" />复制新设备登录链接</button>
+              <div class="menu-sep"></div>
+              <button class="menu-item danger" @click="askArchive"><Icon class="mi-icon" name="archive" size="sm" />归档会话</button>
             </div>
+          </div>
+        </template>
+      </header>
 
-            <!-- 系统事件 -->
-            <div v-else-if="row.kind === 'sys' && sysText(row.ev)" class="sys-line" :class="{ err: row.ev.t === 'run.finished' && row.ev.payload?.error }">
-              <time>{{ fmtTime(row.ev.ts) }}</time>
-              <span>{{ sysText(row.ev) }}</span>
-            </div>
-
-            <!-- 模型步骤 -->
-            <div v-else-if="row.kind === 'step'" class="a-msg">
-              <div v-if="respReasoning(row.resp?.payload?.raw)" class="think" :class="{ open: expThink[row.key] }">
-                <button class="think-head" @click="toggleThink(row.key)">
-                  <Icon name="brain" size="sm" />
-                  <span>已深度思考</span>
-                  <Icon class="chev" name="chevron-right" size="sm" />
-                </button>
-                <div v-if="expThink[row.key]" class="think-body">{{ respReasoning(row.resp?.payload?.raw) }}</div>
+      <!-- ===== 消息流 ===== -->
+      <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll">
+        <div class="content-wrap">
+          <template v-if="store.sessionId">
+            <!-- 时间线 -->
+            <template v-for="row in timeline" :key="row.key">
+              <!-- 用户消息 -->
+              <div v-if="row.kind === 'user'" class="u-turn">
+                <div class="u-bub">{{ row.ev.payload.text }}</div>
+                <div class="u-meta">
+                  <span v-if="row.ev.payload.source !== 'user'">{{ sourceLabel(row.ev.payload.source) }} ·</span>
+                  <span>{{ fmtTime(row.ev.ts) }}</span>
+                  <button class="lnk muted" @click="copyText(row.ev.payload.text)">复制</button>
+                  <button class="lnk muted" title="以这条消息为起点，创建独立的新会话分支" @click="fork(row.ev.seq)">从此处分支</button>
+                </div>
               </div>
 
-              <Markdown v-if="respText(row.resp?.payload?.raw)" :text="respText(row.resp?.payload?.raw)" />
+              <!-- 系统事件：分隔线内嵌标签 -->
+              <div v-else-if="row.kind === 'sys'" v-show="sysVisible(row.ev)" class="compact-divider" :class="{ err: row.ev.t === 'run.finished' && row.ev.payload?.error }">
+                <span class="cd-line"></span>
+                <span class="cd-label"><time>{{ fmtTime(row.ev.ts) }}</time><span>{{ sysText(row.ev) }}</span></span>
+                <span class="cd-line"></span>
+              </div>
 
-              <template v-for="t in row.tools" :key="t.callId">
-                <div class="tool-line" :class="{ open: expTools[t.callId], expandable: true, err: t.finished && !toolOk(t) }">
-                  <div class="tl-head clickable" @click="toggleTool(t.callId)">
-                    <span class="tl-ic"><Icon :name="toolIcon(t.started?.payload?.tool || '')" size="md" /></span>
-                    <span class="tl-main">
+              <!-- 模型步骤 -->
+              <div v-else-if="row.kind === 'step'" class="a-msg">
+                <div v-if="stepThink(row)" class="think" :class="{ open: expThink[row.key] }">
+                  <button class="think-head" :aria-expanded="!!expThink[row.key]" @click="toggleThink(row.key)">
+                    <span class="think-ic"><Icon name="brain" size="md" /></span>
+                    <span class="think-title">深度思考</span>
+                    <span class="think-sum">{{ tailLine(stepThink(row)) }}</span>
+                    <Icon class="think-car" name="chevron-right" size="sm" />
+                  </button>
+                  <div class="think-body" :class="{ open: expThink[row.key] }">
+                    <div class="think-body-inner"><div class="think-text">{{ stepThink(row) }}</div></div>
+                  </div>
+                </div>
+
+                <Markdown v-if="stepText(row)" :text="stepText(row)" />
+
+                <template v-for="t in row.tools" :key="t.callId">
+                  <div class="tool-line" :class="{ open: expTools[t.callId], err: t.finished && !toolOk(t) }">
+                    <button class="tl-head" :aria-expanded="!!expTools[t.callId]" @click="toggleTool(t)">
+                      <span class="tl-ic"><Icon :name="toolIcon(t.started?.payload?.tool || '')" size="md" /></span>
                       <span class="tl-lead">
                         <span class="tl-name">{{ toolLabel(t.started?.payload?.tool || '') }}</span>
                         <span class="tl-dim">{{ argSummary(t.started?.payload?.tool, t.started?.payload?.argv) }}</span>
-                        <button class="tl-car" :aria-expanded="!!expTools[t.callId]" @click.stop="toggleTool(t.callId)">
-                          <Icon name="chevron-right" size="sm" />
-                        </button>
                       </span>
                       <span class="tl-tail">
                         <span v-if="t.finished?.payload?.durationMs != null" class="tl-chip mono">{{ fmtDur(t.finished.payload.durationMs) }}</span>
-                        <span v-if="canDiff(t)" class="tl-chip"><button class="lnk" style="font-size:12px" @click.stop="loadDiff(t.callId)">查看变更</button></span>
                         <span class="tl-status" :class="toolOutcome(t)">
                           <Spinner v-if="!t.finished" size="xs" />
                           <Icon v-else-if="!toolOk(t)" name="close" size="sm" />
+                          <Icon v-else name="check" size="sm" />
                         </span>
+                        <Icon class="tl-car" name="chevron-right" size="sm" />
                       </span>
-                    </span>
-                  </div>
-                  <div class="tl-body" :class="{ open: expTools[t.callId] }">
-                    <div class="tl-body-inner">
-                      <div class="tl-body-content">
-                        <div class="tool-panel">
-                          <div class="tool-panel-head"><span>调用参数</span></div>
-                          <pre>{{ JSON.stringify(t.started?.payload?.argv ?? {}, null, 2) }}</pre>
-                        </div>
-                        <div v-if="t.finished" class="tool-panel">
-                          <div class="tool-panel-head">
-                            <span>执行结果 · {{ toolOutcomeLabel(t) }}</span>
-                            <span class="sp"></span>
-                            <button v-if="toolBlobRef(t) && blobs[toolBlobRef(t)] == null" class="lnk" style="font-size:12px" @click="loadBlob(toolBlobRef(t))">
-                              {{ loading['b' + toolBlobRef(t)] ? '加载中…' : '加载完整结果' }}
-                            </button>
+                    </button>
+                    <div class="tl-body" :class="{ open: expTools[t.callId] }">
+                      <div class="tl-body-inner">
+                        <div class="tl-body-content">
+                          <div v-if="canDiff(t)" class="tool-panel">
+                            <div class="tool-panel-head">
+                              <span class="mono">{{ diffPath[t.callId] || '文件变更对比' }}</span>
+                              <span class="sp"></span>
+                              <button class="lnk" @click.stop="loadDiff(t.callId)">查看变更</button>
+                            </div>
+                            <div v-if="diffs[t.callId]" class="diff-view"><span v-for="(ln, i) in diffLines(diffs[t.callId])" :key="i" :class="ln.c">{{ ln.l }}</span></div>
+                            <div v-else-if="loading['d' + t.callId]" class="tool-panel-empty">正在加载变更对比…</div>
+                            <div v-else class="tool-panel-empty">无文本差异</div>
                           </div>
-                          <pre v-if="toolResultText(t)">{{ toolResultText(t) }}</pre>
-                          <pre v-if="t.finished?.payload?.error" class="err">{{ t.finished.payload.error }}</pre>
+                          <div v-if="t.finished" class="tool-panel">
+                            <div class="tool-panel-head">
+                              <span>执行结果 · {{ toolOutcomeLabel(t) }}</span>
+                              <span class="sp"></span>
+                              <button v-if="toolBlobRef(t) && blobs[toolBlobRef(t)] == null" class="lnk" @click.stop="loadBlob(toolBlobRef(t))">
+                                {{ loading['b' + toolBlobRef(t)] ? '加载中…' : '加载完整结果' }}
+                              </button>
+                            </div>
+                            <pre v-if="toolResultText(t)">{{ toolResultText(t) }}</pre>
+                            <pre v-if="t.finished?.payload?.error" class="err">{{ t.finished.payload.error }}</pre>
+                            <div v-if="!toolResultText(t) && !t.finished?.payload?.error" class="tool-panel-empty">无输出</div>
+                          </div>
+                          <details class="tool-params">
+                            <summary>调用参数</summary>
+                            <pre>{{ JSON.stringify(t.started?.payload?.argv ?? {}, null, 2) }}</pre>
+                          </details>
                         </div>
-                        <div v-if="diffs[t.callId] != null" class="tool-panel">
-                          <div class="tool-panel-head"><span class="mono">{{ diffPath[t.callId] || '文件变更对比' }}</span></div>
-                          <div v-if="diffs[t.callId]" class="diff-view"><span v-for="(ln, i) in diffLines(diffs[t.callId])" :key="i" :class="ln.c">{{ ln.l }}</span></div>
-                          <div v-else class="menu-empty">无文本差异</div>
-                        </div>
-                        <div v-else-if="canDiff(t) && loading['d' + t.callId]" class="dim" style="font-size:13px">正在加载变更对比…</div>
                       </div>
                     </div>
                   </div>
-                </div>
-              </template>
+                </template>
 
-              <div v-if="row.resp" class="a-meta">
-                <span class="mono">{{ stepModel(row) }}</span>
-                <span v-if="stepStop(row) && stepStop(row) !== 'stop' && stepStop(row) !== 'tool_calls'" :class="stepStop(row) === 'error' ? 'errc' : ''">{{ stopReasonLabel(stepStop(row)) }}</span>
-                <span v-if="stepUsage(row)" class="mono">输入 {{ fmtTok(stepUsage(row).inputTokens) }} · 输出 {{ fmtTok(stepUsage(row).outputTokens) }}</span>
-                <span v-if="stepSpeed(row) != null" class="mono">{{ stepSpeed(row) }} tok/s</span>
-                <span v-if="stepDur(row) != null" class="mono">{{ fmtDur(stepDur(row)) }}</span>
+                <div v-if="row.resp" class="a-meta" :class="{ always: metaAlways(row) }">
+                  <span class="mono">{{ stepModel(row) }}</span>
+                  <span v-if="stepStop(row) && stepStop(row) !== 'stop' && stepStop(row) !== 'tool_calls'" :class="stepStop(row) === 'error' ? 'errc' : ''">{{ stopReasonLabel(stepStop(row)) }}</span>
+                  <span v-if="stepUsage(row)" class="mono">↑{{ fmtTok(stepUsage(row).inputTokens) }} ↓{{ fmtTok(stepUsage(row).outputTokens) }}</span>
+                  <span v-if="stepSpeed(row) != null" class="mono">{{ stepSpeed(row) }} tok/s</span>
+                  <span v-if="stepDur(row) != null" class="mono">{{ fmtDur(stepDur(row)) }}</span>
+                  <span class="sp"></span>
+                  <button class="lnk muted" @click="copyStep(row)">复制</button>
+                </div>
+              </div>
+            </template>
+
+            <!-- 流式输出 -->
+            <div v-if="running" class="a-msg">
+              <div v-if="store.delta.reasoning" class="think streaming" :class="{ open: streamThinkOpen }">
+                <button class="think-head" :aria-expanded="streamThinkOpen" @click="streamThinkOpen = !streamThinkOpen">
+                  <span class="think-ic"><Icon name="brain" size="md" /></span>
+                  <span class="think-title shimmer">正在思考…</span>
+                  <span class="think-sum">{{ tailLine(store.delta.reasoning) }}</span>
+                  <Icon class="think-car" name="chevron-right" size="sm" />
+                </button>
+                <div class="think-body" :class="{ open: streamThinkOpen }">
+                  <div class="think-body-inner"><div class="think-text">{{ store.delta.reasoning }}</div></div>
+                </div>
+              </div>
+              <template v-if="store.delta.text">
+                <Markdown :text="store.delta.text" />
+                <div><i class="caret"></i></div>
+              </template>
+              <div v-if="!store.delta.text && !store.delta.reasoning" class="stream-status">
+                <Spinner size="sm" />
+                <span class="shimmer">{{ streamLabel }}…</span>
+              </div>
+            </div>
+
+            <!-- 空会话 hero -->
+            <div v-if="!timeline.length && !running" class="empty-hero">
+              <div class="wordmark">Aganto</div>
+              <div class="hint">{{ store.projectId ? '在下方输入需求开始任务，或输入 / 使用命令。' : '请先在左侧添加一个项目工作目录。' }}</div>
+              <div v-if="store.projectId" class="hero-keys">
+                <span class="kbd">/</span>命令 <span class="kbd">Enter</span>发送 <span class="kbd">Shift</span><span class="kbd">Enter</span>换行
               </div>
             </div>
           </template>
 
-          <!-- 流式输出 -->
-          <div v-if="running" class="a-msg">
-            <div v-if="store.delta.reasoning" class="think open">
-              <span class="think-head" style="cursor:default">
-                <Icon name="brain" size="sm" />
-                <span class="shimmer">正在思考…</span>
-              </span>
-              <div class="think-body">{{ store.delta.reasoning }}</div>
-            </div>
-            <template v-if="store.delta.text">
-              <Markdown :text="store.delta.text" />
-              <div><i class="caret"></i></div>
-            </template>
-            <div v-if="!store.delta.text && !store.delta.reasoning" class="stream-status">
-              <Spinner size="sm" />
-              <span class="shimmer">{{ streamLabel }}…</span>
-            </div>
-          </div>
-
-          <!-- 空会话 hero -->
-          <div v-if="!timeline.length && !running" class="empty-hero">
+          <div v-else class="empty-hero">
             <div class="wordmark">Aganto</div>
-            <div class="hint">在下方输入你的需求，开始新的任务。</div>
+            <div class="hint">{{ store.projectId ? '在下方输入你的需求，开始新的任务。' : '请先在左侧添加一个项目工作目录。' }}</div>
+            <div v-if="store.projectId" class="hero-keys">
+              <span class="kbd">/</span>命令 <span class="kbd">Enter</span>发送 <span class="kbd">Shift</span><span class="kbd">Enter</span>换行
+            </div>
           </div>
-        </template>
-
-        <div v-else class="empty-hero">
-          <div class="wordmark">Aganto</div>
-          <div class="hint">{{ store.projectId ? '在下方输入你的需求，开始新的任务。' : '请先在左侧添加一个项目工作目录。' }}</div>
         </div>
       </div>
-    </div>
 
-    <!-- ===== dock ===== -->
-    <div class="dock" v-if="store.projectId" @click.stop>
-      <div class="dock-inner">
-        <!-- 上弹面板 -->
-        <div v-if="dockPanel" class="dock-panel">
-          <div class="dock-panel-head">
-            <Icon :name="dockPanel === 'todos' ? 'check-list' : 'sparkles'" size="md" />
-            <span class="t">{{ dockPanel === 'todos' ? '任务进度' : '子代理' }}</span>
-            <span class="meta">{{ dockPanel === 'todos' ? `${todoDone}/${todos.length}` : `${runningAgents} 运行中` }}</span>
-            <span class="sp"></span>
-            <button class="icon-btn" @click="dockPanel = ''"><Icon name="close" size="sm" /></button>
-          </div>
-          <div class="dock-panel-body">
-            <div v-if="dockPanel === 'todos'" class="todo-card">
-              <div v-for="(td, i) in todos" :key="i" class="tc-row" :class="`s-${td.status}`">
-                <span class="tc-glyph" :class="`g-${td.status}`">
-                  <Spinner v-if="td.status === 'in_progress'" size="xs" />
-                  <Icon v-else-if="td.status === 'completed'" name="circle-check" size="md" />
-                </span>
-                <span class="tc-name">{{ td.content }}</span>
-              </div>
-              <div v-if="!todos.length" class="empty-state"><Icon name="check-list" />暂无任务</div>
+      <!-- ===== dock ===== -->
+      <div class="dock" v-if="store.projectId" @click.stop>
+        <div class="dock-inner">
+          <!-- 上弹面板 -->
+          <div v-if="dockPanel" class="dock-panel">
+            <div class="dock-panel-head">
+              <Icon :name="dockPanel === 'todos' ? 'check-list' : 'sparkles'" size="md" />
+              <span class="t">{{ dockPanel === 'todos' ? '任务进度' : '子代理' }}</span>
+              <span class="meta">{{ dockPanel === 'todos' ? `${todoDone}/${todos.length}` : `${runningAgents} 运行中` }}</span>
+              <span class="sp"></span>
+              <button class="icon-btn" @click="dockPanel = ''"><Icon name="close" size="sm" /></button>
             </div>
-            <template v-else>
-              <div v-for="n in childAgents" :key="n.id" class="agent-row">
-                <i class="dot" :class="n.retired ? 'off' : n.status === 'running' ? 'run' : 'idle'"></i>
-                <span class="a-name">{{ n.name }}</span>
-                <span class="a-sub">{{ n.label }}</span>
-                <button class="lnk muted" @click="openSession(n.id); dockPanel = ''">查看</button>
-              </div>
-              <div v-if="!childAgents.length" class="empty-state"><Icon name="sparkles" />暂无子代理</div>
-            </template>
-          </div>
-        </div>
-
-        <!-- workbar pills -->
-        <div v-if="todos.length || store.queue.length || childAgents.length" class="workbar">
-          <button v-if="todos.length" class="pill" :class="{ 'is-active': dockPanel === 'todos' }" @click="toggleDockPanel('todos')">
-            <Icon :name="todoDone === todos.length ? 'check-list' : 'list'" size="md" />
-            <span>任务</span>
-            <span class="dw-count">{{ todoDone }}/{{ todos.length }}</span>
-          </button>
-          <button v-if="childAgents.length" class="pill" :class="{ 'is-active': dockPanel === 'agents' }" @click="toggleDockPanel('agents')">
-            <Icon name="sparkles" size="md" />
-            <span>子代理</span>
-            <span v-if="runningAgents" class="dw-running"><i class="dot run" style="width:5px;height:5px"></i>{{ runningAgents }}</span>
-            <span v-else class="dw-count">{{ childAgents.length }}</span>
-          </button>
-        </div>
-
-        <!-- 审批卡 -->
-        <div v-if="pendingApproval" class="appr">
-          <div class="appr-head">
-            <span class="appr-dot"></span>
-            <span class="appr-title">需要你的确认</span>
-            <span class="tag warn">等待授权</span>
-            <span class="sp"></span>
-            <span class="dim" style="font-size:12px"><span class="kbd">Enter</span> 允许 · <span class="kbd">Esc</span> 拒绝</span>
-          </div>
-          <div class="appr-body">
-            <div v-if="pendingApproval.reasons?.length" class="appr-reasons">
-              <span v-for="(r, i) in pendingApproval.reasons" :key="i">{{ translateGateReason(r) }}</span>
-            </div>
-            <div v-for="(it, i) in pendingApproval.items" :key="i" class="appr-item">
-              <div class="appr-item-head">
-                <Icon :name="toolIcon(it.tool)" size="sm" />
-                <b>{{ toolLabel(it.tool) }}</b>
-                <span class="tag">{{ undoLabel(it.undo) }}</span>
-              </div>
-              <span class="mono">{{ argSummary(it.tool, it.argv) }}</span>
-              <span v-if="(it.resourceKeys || []).length" class="res mono">{{ it.resourceKeys.join(', ') }}</span>
-              <div v-if="it.preview" class="diff-view appr-preview"><span v-for="(ln, i) in diffLines(it.preview)" :key="i" :class="ln.c">{{ ln.l }}</span></div>
-            </div>
-          </div>
-          <div class="appr-foot">
-            <label class="chk" @click.prevent="remember = !remember">
-              <i class="sq" :class="{ f: remember }"></i>记住此类授权（30 分钟）
-            </label>
-            <span class="sp"></span>
-            <button class="btn sec" :disabled="deciding" @click="decide('reject')">拒绝</button>
-            <button class="btn pri" :disabled="deciding" @click="decide('approve')">允许执行</button>
-          </div>
-        </div>
-
-        <!-- 待发送队列：显示在输入框上方，可编辑 / 立即发送 / 移除 -->
-        <div v-if="sessionQueue.length" class="queue-inline">
-          <div class="queue-inline-head">
-            <Icon name="list" size="sm" />
-            <span class="t">待发送队列</span>
-            <span class="meta">{{ sessionQueue.length }} 条</span>
-            <span class="sp"></span>
-            <span class="queue-inline-hint">默认排队，运行结束后按顺序发送</span>
-          </div>
-          <div class="queue-inline-list">
-            <div v-for="(q, idx) in sessionQueue" :key="q.id" class="queue-item">
-              <span class="q-idx">{{ idx + 1 }}</span>
-              <input v-if="editingQueueId === q.id" type="text" :value="q.text"
-                     @blur="onQueueEdit(q.id, $event)" @keydown.enter.prevent="($event.target as HTMLInputElement)?.blur?.()"
-                     @keydown.esc.stop="editingQueueId = ''" />
-              <span v-else class="q-text" :title="q.text" @click="editingQueueId = q.id">{{ q.text }}</span>
-              <span v-if="q.mode !== 'queue'" class="tag blue">{{ QUEUE_MODE_LABELS[q.mode] || q.mode }}</span>
-              <div class="q-ops">
-                <button class="btn sm sec q-send-now" :disabled="!!sendingQueueId" @click="sendQueueNow(q.id)">
-                  <Icon name="arrow-up" size="sm" />{{ sendingQueueId === q.id ? '发送中…' : '立即发送' }}
-                </button>
-                <button class="icon-btn" title="编辑" @click="editingQueueId = q.id"><Icon name="pencil" size="sm" /></button>
-                <button class="icon-btn danger" title="移除" @click="delQueue(q.id)"><Icon name="trash" size="sm" /></button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- composer -->
-        <div class="composer-card">
-          <div class="cin-wrap">
-            <textarea
-              ref="phRef"
-              v-model="draft"
-              class="ph"
-              rows="1"
-              :placeholder="isNarrow ? '输入你的需求…' : '输入你的需求…（Enter 发送，Shift + Enter 换行）'"
-              @keydown="onKeydown"
-            ></textarea>
-          </div>
-          <div class="toolbar">
-            <div class="toolbar-left">
-              <!-- 权限 -->
-              <div style="position:relative">
-                <button class="ctl-pill" :class="['perm-' + store.permission, { open: permMenu }]" @click="permMenu = !permMenu; modelMenu = false">
-                  <Icon class="pi" :name="permIcon" size="md" />
-                  <span>{{ permissionLabel(store.permission) }}</span>
-                  <Icon class="chev" name="chevron-down" size="sm" />
-                </button>
-                <div v-if="permMenu" class="menu up left" style="min-width:320px" @click.stop>
-                  <div class="menu-title">本项目执行操作时如何确认</div>
-                  <button v-for="m in PERMISSION_OPTIONS" :key="m.id" class="menu-item" :class="{ sel: m.id === store.permission }" @click="pickPermission(m.id)">
-                    <Icon class="mi-check" name="check" size="sm" />
-                    <span class="mi-icon"><Icon :name="m.id === 'manual' ? 'shield' : m.id === 'full' ? 'zap' : 'shield-check'" size="md" /></span>
-                    <span class="mi-main">
-                      <span class="mi-name">{{ m.label }}</span>
-                      <span class="mi-desc">{{ m.desc }}</span>
-                    </span>
-                  </button>
+            <div class="dock-panel-body">
+              <div v-if="dockPanel === 'todos'" class="todo-card">
+                <div v-for="(td, i) in todos" :key="i" class="tc-row" :class="`s-${td.status}`">
+                  <span class="tc-glyph" :class="`g-${td.status}`">
+                    <Spinner v-if="td.status === 'in_progress'" size="xs" />
+                    <Icon v-else-if="td.status === 'completed'" name="circle-check" size="md" />
+                  </span>
+                  <span class="tc-name">{{ td.content }}</span>
                 </div>
+                <div v-if="!todos.length" class="empty-state"><Icon name="check-list" />暂无任务</div>
               </div>
-              <!-- 模型 -->
-              <div style="position:relative">
-                <button class="ctl-pill" :class="{ open: modelMenu }" title="本次发送使用的模型服务" @click="modelMenu = !modelMenu; permMenu = false">
-                  <Icon name="cpu" size="sm" />
-                  <span>{{ modelLabel }}</span>
-                  <Icon class="chev" name="chevron-down" size="sm" />
-                </button>
-                <div v-if="modelMenu" class="menu up left" style="min-width:280px" @click.stop>
-                  <div class="menu-title">本次发送使用的模型服务</div>
-                  <button class="menu-item" :class="{ sel: !overrideProvider }" @click="overrideProvider = ''; modelMenu = false">
-                    <Icon class="mi-check" name="check" size="sm" />
-                    <span class="mi-main"><span class="mi-name">跟随工作模式</span><span class="mi-desc">使用会话模式配置的服务</span></span>
+              <template v-else>
+                <div v-for="n in childAgents" :key="n.id" class="agent-row">
+                  <i class="dot" :class="n.retired ? 'off' : n.status === 'running' ? 'run' : 'idle'"></i>
+                  <span class="a-name">{{ n.name }}</span>
+                  <span class="a-sub">{{ n.label }}</span>
+                  <button class="lnk muted" @click="openSession(n.id); dockPanel = ''">查看</button>
+                </div>
+                <div v-if="!childAgents.length" class="empty-state"><Icon name="sparkles" />暂无子代理</div>
+              </template>
+            </div>
+          </div>
+
+          <!-- workbar pills -->
+          <div v-if="todos.length || store.queue.length || childAgents.length" class="workbar">
+            <button v-if="todos.length" class="pill" :class="{ 'is-active': dockPanel === 'todos' }" @click="toggleDockPanel('todos')">
+              <Icon :name="todoDone === todos.length ? 'check-list' : 'list'" size="md" />
+              <span>任务</span>
+              <span class="dw-count">{{ todoDone }}/{{ todos.length }}</span>
+            </button>
+            <button v-if="childAgents.length" class="pill" :class="{ 'is-active': dockPanel === 'agents' }" @click="toggleDockPanel('agents')">
+              <Icon name="sparkles" size="md" />
+              <span>子代理</span>
+              <span v-if="runningAgents" class="dw-running"><i class="dot run" style="width:5px;height:5px"></i>{{ runningAgents }}</span>
+              <span v-else class="dw-count">{{ childAgents.length }}</span>
+            </button>
+          </div>
+
+          <!-- 审批卡 -->
+          <div v-if="pendingApproval" class="appr">
+            <div class="appr-head">
+              <span class="appr-dot"></span>
+              <span class="appr-title">需要你的确认</span>
+              <span class="tag warn">等待授权</span>
+              <span class="sp"></span>
+              <span class="appr-keys"><span class="kbd">Enter</span>允许 <span class="kbd">Esc</span>拒绝</span>
+            </div>
+            <div class="appr-body">
+              <div v-if="pendingApproval.reasons?.length" class="appr-reasons">
+                <span v-for="(r, i) in pendingApproval.reasons" :key="i">{{ translateGateReason(r) }}</span>
+              </div>
+              <div v-for="(it, i) in pendingApproval.items" :key="i" class="appr-item">
+                <div class="appr-item-head">
+                  <Icon :name="toolIcon(it.tool)" size="sm" />
+                  <b>{{ toolLabel(it.tool) }}</b>
+                  <span class="tag">{{ undoLabel(it.undo) }}</span>
+                </div>
+                <span class="mono">{{ argSummary(it.tool, it.argv) }}</span>
+                <span v-if="(it.resourceKeys || []).length" class="res mono">{{ it.resourceKeys.join(', ') }}</span>
+                <div v-if="it.preview" class="diff-view appr-preview"><span v-for="(ln, i) in diffLines(it.preview)" :key="i" :class="ln.c">{{ ln.l }}</span></div>
+              </div>
+            </div>
+            <div class="appr-foot">
+              <label class="chk">
+                <input type="checkbox" v-model="remember" />
+                <span>记住此类授权（30 分钟）</span>
+              </label>
+              <span class="sp"></span>
+              <button class="btn sec" :disabled="deciding" @click="decide('reject')">拒绝</button>
+              <button class="btn pri" :disabled="deciding" @click="decide('approve')">允许执行</button>
+            </div>
+          </div>
+
+          <!-- 待发送队列：显示在输入框上方，可编辑 / 立即发送 / 移除 -->
+          <div v-if="sessionQueue.length" class="queue-inline">
+            <div class="queue-inline-head">
+              <Icon name="list" size="sm" />
+              <span class="t">待发送队列</span>
+              <span class="meta">{{ sessionQueue.length }} 条</span>
+              <span class="sp"></span>
+              <span class="queue-inline-hint">默认排队，运行结束后按顺序发送</span>
+            </div>
+            <div class="queue-inline-list">
+              <div v-for="(q, idx) in sessionQueue" :key="q.id" class="queue-item">
+                <span class="q-idx">{{ idx + 1 }}</span>
+                <input v-if="editingQueueId === q.id" type="text" v-model="editingQueueText"
+                       @blur="commitEditQueue" @keydown.enter.prevent="commitEditQueue" @keydown.esc.stop="cancelEditQueue" />
+                <span v-else class="q-text" :title="q.text" @click="startEditQueue(q)">{{ q.text }}</span>
+                <span v-if="q.mode !== 'queue'" class="tag blue">{{ QUEUE_MODE_LABELS[q.mode] || q.mode }}</span>
+                <div class="q-ops">
+                  <button class="btn sm sec q-send-now" :disabled="!!sendingQueueId" @click="sendQueueNow(q.id)">
+                    <Icon name="arrow-up" size="sm" />{{ sendingQueueId === q.id ? '发送中…' : '立即发送' }}
                   </button>
-                  <button v-for="p in store.providers" :key="p.id" class="menu-item" :class="{ sel: overrideProvider === p.id }" @click="overrideProvider = p.id; modelMenu = false">
-                    <Icon class="mi-check" name="check" size="sm" />
-                    <span class="mi-main"><span class="mi-name">{{ p.id }}</span><span class="mi-sub mono">{{ p.model }}</span></span>
-                  </button>
+                  <button class="icon-btn" title="编辑" @click="startEditQueue(q)"><Icon name="pencil" size="sm" /></button>
+                  <button class="icon-btn danger" title="移除" @click="delQueue(q.id)"><Icon name="trash" size="sm" /></button>
                 </div>
               </div>
             </div>
-            <div class="toolbar-right">
-              <span class="ctx-ring" title="本会话累计费用">
-                <span class="mono">¥{{ fmtCost(sessionUsage.cost) }}</span>
-              </span>
-              <template v-if="running || paused">
-                <div style="position:relative;display:flex;align-items:center">
-                  <button class="stop" title="完成后停止（Esc）" @click="interrupt('soft')">
-                    <Icon name="stop" size="md" />
+          </div>
+
+          <!-- composer -->
+          <div class="composer-card">
+            <div v-if="slashOpen && slashItems.length" class="slash-menu" role="listbox" @click.stop>
+              <div class="slash-scroll">
+                <button v-for="(c, i) in slashItems" :key="c.id" class="slash-item" :class="{ active: i === slashIdx }" role="option"
+                        :aria-selected="i === slashIdx" @mousedown.prevent="runSlash(c)" @mouseenter="slashIdx = i">
+                  <span class="slash-icon"><Icon :name="c.icon" size="sm" /></span>
+                  <span class="slash-name">/{{ c.id }}</span>
+                  <span class="slash-desc">{{ c.title }} · {{ c.hint }}</span>
+                  <span v-if="c.kbd" class="slash-kbd">{{ c.kbd }}</span>
+                </button>
+              </div>
+              <div class="composer-menu-hints">
+                <span class="cmh-hint"><span class="kbd">↑</span><span class="kbd">↓</span>切换</span>
+                <span class="cmh-hint"><span class="kbd">⏎</span>执行</span>
+                <span class="cmh-hint"><span class="kbd">Esc</span>取消</span>
+              </div>
+            </div>
+            <div class="cin-wrap">
+              <textarea
+                ref="phRef"
+                v-model="draft"
+                class="ph"
+                rows="1"
+                aria-label="输入消息"
+                @keydown="onKeydown"
+              ></textarea>
+              <div v-if="!draft" class="ph-hint" aria-hidden="true">
+                <span>输入消息，或输入 <span class="kbd">/</span> 使用命令</span>
+                <span class="ph-hint-keys"><span class="kbd">Enter</span>发送 <span class="kbd">Shift</span><span class="kbd">Enter</span>换行</span>
+              </div>
+            </div>
+            <div class="toolbar">
+              <div class="toolbar-left">
+                <!-- 权限 -->
+                <div class="pop-pos">
+                  <button class="ctl-pill" :class="['perm-' + store.permission, { open: permMenu }]" @click="permMenu = !permMenu; modelMenu = false">
+                    <Icon class="pi" :name="permIcon" size="md" />
+                    <span>{{ permissionLabel(store.permission) }}</span>
+                    <Icon class="chev" name="chevron-down" size="sm" />
                   </button>
-                  <button class="stop-caret" title="更多停止方式" @click="stopMenu = !stopMenu">
-                    <Icon name="chevron-up" size="sm" />
-                  </button>
-                  <div v-if="stopMenu" class="menu up right" style="min-width:260px" @click.stop>
-                    <button class="menu-item" @click="interrupt('soft')">
-                      <span class="mi-icon"><Icon name="pause" size="sm" /></span>
-                      <span class="mi-main"><span class="mi-name">完成后停止</span><span class="mi-desc">等待当前工具调用完成后停止</span></span>
-                    </button>
-                    <button class="menu-item" @click="interrupt('hard')">
-                      <span class="mi-icon"><Icon name="power" size="sm" /></span>
-                      <span class="mi-main"><span class="mi-name">立即停止</span><span class="mi-desc">立即中止请求并结束进程</span></span>
-                    </button>
-                    <button class="menu-item" style="color:var(--color-danger)" @click="interrupt('rewind')">
-                      <span class="mi-icon"><Icon name="undo" size="sm" /></span>
-                      <span class="mi-main"><span class="mi-name">{{ rewindArm ? '确认停止并撤销？' : '停止并撤销' }}</span><span class="mi-desc">停止运行并撤销本轮已执行的文件修改</span></span>
+                  <div v-if="permMenu" class="menu up left" style="min-width:320px" @click.stop>
+                    <div class="menu-title">本项目执行操作时如何确认</div>
+                    <button v-for="m in PERMISSION_OPTIONS" :key="m.id" class="menu-item" :class="{ sel: m.id === store.permission }" @click="pickPermission(m.id)">
+                      <Icon class="mi-check" name="check" size="sm" />
+                      <span class="mi-icon"><Icon :name="m.id === 'manual' ? 'shield' : m.id === 'full' ? 'zap' : 'shield-check'" size="md" /></span>
+                      <span class="mi-main">
+                        <span class="mi-name">{{ m.label }}</span>
+                        <span class="mi-desc">{{ m.desc }}</span>
+                      </span>
                     </button>
                   </div>
                 </div>
-              </template>
-              <button class="send" :disabled="!draft.trim() || !store.projectId || sending" :title="running ? '加入待发送队列（Enter）' : '发送（Enter）'" @click="send">
-                <Icon name="arrow-up" size="md" />
-              </button>
+                <!-- 模型 -->
+                <div class="pop-pos">
+                  <button class="ctl-pill" :class="{ open: modelMenu }" title="本次发送使用的模型服务" @click="modelMenu = !modelMenu; permMenu = false">
+                    <Icon name="cpu" size="sm" />
+                    <span>{{ modelLabel }}</span>
+                    <Icon class="chev" name="chevron-down" size="sm" />
+                  </button>
+                  <div v-if="modelMenu" class="menu up left" style="min-width:280px" @click.stop>
+                    <div class="menu-title">本次发送使用的模型服务</div>
+                    <button class="menu-item" :class="{ sel: !overrideProvider }" @click="overrideProvider = ''; modelMenu = false">
+                      <Icon class="mi-check" name="check" size="sm" />
+                      <span class="mi-main"><span class="mi-name">跟随工作模式</span><span class="mi-desc">使用会话模式配置的服务</span></span>
+                    </button>
+                    <button v-for="p in store.providers" :key="p.id" class="menu-item" :class="{ sel: overrideProvider === p.id }" @click="overrideProvider = p.id; modelMenu = false">
+                      <Icon class="mi-check" name="check" size="sm" />
+                      <span class="mi-main"><span class="mi-name">{{ p.id }}</span><span class="mi-sub mono">{{ p.model }}</span></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="toolbar-right">
+                <button v-if="store.sessionId" class="ctx-meter" :title="'上下文估算 ' + fmtTok(store.ctxTokens) + ' Token · 点击查看会话信息'" @click="showInfo = !showInfo">
+                  <Icon name="layers" size="sm" />
+                  <span class="mono">≈{{ fmtTok(store.ctxTokens) }}</span>
+                  <span class="ctx-meter-cost mono">¥{{ fmtCost(sessionUsage.cost) }}</span>
+                </button>
+                <template v-if="running || paused">
+                  <div class="stop-wrap">
+                    <button class="stop" title="立即停止（Esc）" @click="interrupt('hard')">
+                      <Icon name="stop" size="md" />
+                    </button>
+                    <button class="stop-caret" title="更多停止方式" @click="stopMenu = !stopMenu">
+                      <Icon name="chevron-up" size="sm" />
+                    </button>
+                    <div v-if="stopMenu" class="menu up right" style="min-width:260px" @click.stop>
+                      <button class="menu-item" @click="interrupt('soft')">
+                        <span class="mi-icon"><Icon name="pause" size="sm" /></span>
+                        <span class="mi-main"><span class="mi-name">完成后停止</span><span class="mi-desc">等待当前工具调用完成后停止</span></span>
+                      </button>
+                      <button class="menu-item" @click="interrupt('hard')">
+                        <span class="mi-icon"><Icon name="power" size="sm" /></span>
+                        <span class="mi-main"><span class="mi-name">立即停止</span><span class="mi-desc">立即中止请求并结束进程</span></span>
+                      </button>
+                      <button class="menu-item danger" @click="interrupt('rewind')">
+                        <span class="mi-icon"><Icon name="undo" size="sm" /></span>
+                        <span class="mi-main"><span class="mi-name">停止并撤销</span><span class="mi-desc">停止运行并撤销本轮已执行的文件修改</span></span>
+                      </button>
+                    </div>
+                  </div>
+                </template>
+                <button class="send" :disabled="!draft.trim() || !store.projectId || sending" :title="running ? '加入待发送队列（Enter）' : '发送（Enter）'" @click="send">
+                  <Icon name="arrow-up" size="md" />
+                </button>
+              </div>
             </div>
           </div>
+
+          <!-- 状态条：当前状态 + 快捷键提示 -->
+          <div class="dock-bar">
+            <span class="db-left"><i class="dot" :class="runDot"></i>{{ statusText }}<template v-if="overrideProvider"> · 模型覆盖：{{ overrideProvider }}</template></span>
+            <span class="sp"></span>
+            <span class="db-right">
+              <template v-if="running"><span class="kbd">Esc</span>立即停止</template>
+              <template v-else><span class="kbd">Enter</span>发送 <span class="kbd">Shift</span><span class="kbd">Enter</span>换行 <span class="kbd">/</span>命令</template>
+            </span>
+          </div>
         </div>
-        <div v-if="!isNarrow" class="dock-hint">Enter 发送 · Shift + Enter 换行 · Esc 停止</div>
       </div>
     </div>
+
+    <!-- ===== 右侧信息抽屉 ===== -->
+    <aside v-if="showInfo && store.sessionId" class="panel-right" @click.stop>
+      <div class="pr-head">
+        <Icon name="activity" size="sm" />
+        <span class="pr-title">会话信息</span>
+        <span class="sp"></span>
+        <button class="icon-btn" title="关闭" @click="showInfo = false"><Icon name="close" size="sm" /></button>
+      </div>
+      <div class="pr-body info-panel">
+        <div class="info-meta">
+          <div class="im-row"><span class="k">会话 ID</span><span class="v mono">{{ store.sessionId }}</span></div>
+          <div class="im-row"><span class="k">工作模式</span><span class="v">{{ sessionProfileName }}</span></div>
+          <div class="im-row"><span class="k">创建时间</span><span class="v mono">{{ fmtDate(store.session?.createdAt || 0) }}</span></div>
+        </div>
+
+        <div class="info-sect-title"><Icon name="activity" size="sm" />会话用量</div>
+        <div class="info-grid">
+          <div class="info-cell"><span class="k">输入</span><span class="v">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
+          <div class="info-cell"><span class="k">输出</span><span class="v">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
+          <div class="info-cell"><span class="k">缓存命中率</span><span class="v">{{ pct(sessionUsage.cacheHitTokens, sessionUsage.inputTokens, 1) }}</span></div>
+          <div class="info-cell"><span class="k">费用</span><span class="v">¥{{ fmtCost(sessionUsage.cost) }}</span></div>
+        </div>
+        <template v-if="sessionUsage.inputTokens || sessionUsage.outputTokens">
+          <div class="usage-bar">
+            <i v-for="(s, i) in useg" :key="i" :class="s.cls" :style="{ width: s.w + '%' }"
+               @mousemove="showTip($event, segTip(s))" @mouseleave="hideTip"></i>
+          </div>
+          <div class="usage-legend">
+            <span v-for="(s, i) in useg" :key="'l' + i"><i class="swatch" :class="s.cls"></i>{{ s.name }} <b class="mono">{{ fmtTok(s.tk) }}</b></span>
+          </div>
+        </template>
+
+        <template v-if="traj.model.length || traj.tool.length || traj.input.length">
+          <div class="info-sect-title"><Icon name="clock" size="sm" />本轮耗时分布 <span v-if="traj.active" class="bluec" style="font-weight:400;font-size:12px">正在运行…</span></div>
+          <div class="traj-lane"><label>准备输入</label><div class="traj-track">
+            <i v-for="(b, i) in traj.input" :key="'i' + i" class="traj-blk b-in" :style="{ left: b.left + '%', width: b.width + '%' }"
+               @mousemove="showTip($event, b.tip)" @mouseleave="hideTip"></i></div></div>
+          <div class="traj-lane"><label>模型生成</label><div class="traj-track">
+            <i v-for="(b, i) in traj.model" :key="'m' + i" class="traj-blk b-model" :style="{ left: b.left + '%', width: b.width + '%' }"
+               @mousemove="showTip($event, b.tip)" @mouseleave="hideTip"></i></div></div>
+          <div class="traj-lane"><label>工具执行</label><div class="traj-track">
+            <i v-for="(b, i) in traj.tool" :key="'t' + i" class="traj-blk b-tool" :style="{ left: b.left + '%', width: b.width + '%' }"
+               @mousemove="showTip($event, b.tip)" @mouseleave="hideTip"></i></div></div>
+        </template>
+
+        <template v-if="showReplay && replay">
+          <div class="info-sect-title"><Icon name="history" size="sm" />运行回放 <span class="dim" style="font-weight:400;font-size:12px">共 {{ replay.length }} 步 · 仅查看历史</span></div>
+          <div v-for="(st, i) in replay" :key="i" class="replay-step">
+            <div class="row" style="align-items:baseline">
+              <span class="dim">第 {{ i + 1 }} 步</span>
+              <span class="mono" style="font-size:12px">{{ st.request?.model || '—' }}</span>
+              <span class="sp" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ oneLine(replayText(st.response), 100) || '（工具调用）' }}</span>
+            </div>
+            <details v-if="replayReason(st.response)">
+              <summary class="lnk muted" style="display:inline-block;cursor:pointer">思考过程</summary>
+              <div class="think-text">{{ replayReason(st.response) }}</div>
+            </details>
+            <div v-if="st.tools?.length" class="row" style="flex-wrap:wrap;font-size:12px">
+              <span v-for="(t, j) in st.tools" :key="j" class="dim">
+                {{ toolLabel(t.started?.payload?.tool || t.tool) }} ·
+                <span :class="t.finished?.payload?.outcome === 'ok' ? 'okc' : 'errc'">{{ TOOL_OUTCOME_LABELS[t.finished?.payload?.outcome] || '未完成' }}</span>
+              </span>
+            </div>
+          </div>
+          <div v-if="!replay.length" class="empty-state">暂无可回放的内容</div>
+        </template>
+      </div>
+    </aside>
+
+    <Dialog v-if="dlg.show" :title="dlg.title" :desc="dlg.desc" :confirm-text="dlg.confirmText" :danger="dlg.danger" @confirm="dlgConfirm" @cancel="dlgCancel" />
   </section>
 </template>

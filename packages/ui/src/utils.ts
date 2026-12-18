@@ -249,3 +249,56 @@ export function diffLines(diffText: string): Array<{ l: string; c: string }> {
 export function stopClass(sr: string): string {
   return 's-' + String(sr || '').replace(/[^a-z_]/gi, '')
 }
+
+// ---------- 会话列表：相对时间 ----------
+export function fmtRelative(ts: number | undefined | null, now = Date.now()): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  const diff = now - ts
+  if (diff < 60_000) return '刚刚'
+  if (diff < 3_600_000) return Math.floor(diff / 60_000) + ' 分钟前'
+  const today = new Date(now)
+  const sameDay = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate()
+  if (sameDay) return p2(d.getHours()) + ':' + p2(d.getMinutes())
+  if (diff < 2 * 86_400_000) return '昨天'
+  if (d.getFullYear() === today.getFullYear()) return `${d.getMonth() + 1}-${p2(d.getDate())}`
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
+}
+
+// ---------- 系统事件：哪些进对话流、以什么形式进 ----------
+// hidden：完全不在消息流里出现（信息已在附近组件里）
+// divider：以「分隔线内嵌标签」出现（回合/结构性边界）
+export type SysKind = 'hidden' | 'divider'
+
+const SYS_HIDDEN = new Set([
+  'run.started', 'approval.requested', 'subagent/descriptor',
+])
+
+export function sysKind(t: string): SysKind {
+  return SYS_HIDDEN.has(t) ? 'hidden' : 'divider'
+}
+
+// ---------- 工具说明（设置页工具开关用） ----------
+export const TOOL_HINTS: Record<string, string> = {
+  Read: '读取文件内容（可按行区间）',
+  Edit: '精确匹配替换文件内容',
+  Write: '写入或覆盖文件',
+  Glob: '按通配符查找文件',
+  Grep: '按正则搜索文件内容',
+  Bash: '执行 shell 命令',
+  git: 'git 操作（status/diff/commit 等）',
+  Delete: '删除文件',
+  Move: '移动或重命名文件',
+  TodoWrite: '维护任务清单',
+  expand: '读取被截断的完整结果',
+  subagent: '派生子代理执行子任务',
+  send_message: '给子代理发送消息',
+  list_agents: '查看子代理列表',
+}
+
+export const TOOL_GROUPS: Array<{ label: string; tools: string[] }> = [
+  { label: '文件', tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Delete', 'Move'] },
+  { label: '执行', tools: ['Bash', 'git'] },
+  { label: '协作', tools: ['TodoWrite', 'subagent', 'send_message', 'list_agents'] },
+  { label: '其他', tools: ['expand'] },
+]

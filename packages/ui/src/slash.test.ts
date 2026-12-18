@@ -1,0 +1,73 @@
+import { describe, expect, test } from 'bun:test'
+import { SLASH_COMMANDS, matchCommands, slashQuery, commandById } from './commands'
+import { sysKind, fmtRelative, TOOL_GROUPS, TOOL_HINTS, TOOL_LABELS } from './utils'
+import { BUILTIN_TOOL_NAMES } from '@aganto/schema'
+
+describe('斜杠命令', () => {
+  test('只有以 / 开头且未输入空格时才算命令态', () => {
+    expect(slashQuery('/')).toBe('')
+    expect(slashQuery('/con')).toBe('con')
+    expect(slashQuery('/context 请帮我')).toBeNull() // 已进入正文
+    expect(slashQuery('普通文本 / 不是命令')).toBeNull()
+    expect(slashQuery('')).toBeNull()
+    expect(slashQuery('/new\n第二行')).toBe('new')
+  })
+
+  test('按 scope 过滤：无会话时不给会话级命令，未运行时不给停止命令', () => {
+    const idle = matchCommands('', { session: false, running: false }).map(c => c.id)
+    expect(idle).not.toContain('usage')
+    expect(idle).not.toContain('stop')
+    expect(idle).toContain('new')
+    const running = matchCommands('', { session: true, running: true }).map(c => c.id)
+    expect(running).toContain('stop')
+    expect(running).toContain('archive')
+  })
+
+  test('按 id / 标题 / 说明匹配', () => {
+    expect(matchCommands('sto', { session: true, running: true }).map(c => c.id)).toContain('stop')
+    expect(matchCommands('停止', { session: true, running: true }).map(c => c.id)).toContain('stop')
+    expect(matchCommands('上下文', { session: true, running: false }).map(c => c.id)).toEqual(['context'])
+    expect(matchCommands('__nope__', { session: true, running: true })).toEqual([])
+  })
+
+  test('命令表无重复 id 且都能查到', () => {
+    const ids = SLASH_COMMANDS.map(c => c.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    for (const c of SLASH_COMMANDS) expect(commandById(c.id)?.title).toBeTruthy()
+  })
+})
+
+describe('系统事件分类', () => {
+  test('低价值事件不进对话流，结构性事件走分隔线', () => {
+    expect(sysKind('run.started')).toBe('hidden')
+    expect(sysKind('approval.requested')).toBe('hidden')
+    expect(sysKind('approval.decided')).toBe('divider')
+    expect(sysKind('run.finished')).toBe('divider')
+    expect(sysKind('ctx.edit')).toBe('divider')
+  })
+})
+
+describe('侧栏相对时间', () => {
+  const now = new Date(2025, 5, 10, 15, 30).getTime()
+  test('刚刚 / 分钟 / 当天时刻 / 昨天 / 更早', () => {
+    expect(fmtRelative(now - 10_000, now)).toBe('刚刚')
+    expect(fmtRelative(now - 5 * 60_000, now)).toBe('5 分钟前')
+    expect(fmtRelative(new Date(2025, 5, 10, 9, 5).getTime(), now)).toBe('09:05')
+    expect(fmtRelative(new Date(2025, 5, 9, 9, 5).getTime(), now)).toBe('昨天')
+    expect(fmtRelative(new Date(2025, 5, 1, 9, 5).getTime(), now)).toBe('6-01')
+    expect(fmtRelative(new Date(2024, 11, 31, 9, 5).getTime(), now)).toBe('2024-12-31')
+    expect(fmtRelative(0, now)).toBe('')
+  })
+})
+
+describe('工具说明', () => {
+  test('分组覆盖全部内置工具且每个工具都有中文说明', () => {
+    const grouped = TOOL_GROUPS.flatMap(g => g.tools)
+    expect(new Set(grouped).size).toBe(grouped.length)
+    for (const t of BUILTIN_TOOL_NAMES) {
+      expect(grouped).toContain(t)
+      expect(TOOL_HINTS[t]).toBeTruthy()
+      expect(TOOL_LABELS[t]).toBeTruthy()
+    }
+  })
+})

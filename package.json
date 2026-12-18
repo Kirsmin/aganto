@@ -5,7 +5,7 @@
   "workspaces": ["packages/*"],
   "scripts": {
     "dev": "bun run packages/host/src/main.ts",
-    "test": "bun test packages/core/src packages/store/src packages/tools/src packages/host/src",
+    "test": "bun test packages/core/src packages/store/src packages/tools/src packages/host/src packages/ui/src",
     "build:ui": "cd packages/ui && bunx vite build",
     "build": "bun run build:ui && bun scripts/embed-ui.ts && bun build --compile --minify --outfile aganto packages/host/src/main.ts",
     "typecheck": "tsc --noEmit"
