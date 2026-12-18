@@ -47,6 +47,7 @@ export const store = reactive({
 
   // usage
   projectUsage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cost: 0, byModel: [] as any[] },
+  ctxTokens: 0,
 
   // streaming deltas
   delta: { text: '', reasoning: '', toolArgs: {}, active: false } as DeltaState,
@@ -58,6 +59,7 @@ export const store = reactive({
 
   // ui
   tab: 'chat' as TabId,
+  unsaved: false, // 设置页有未保存改动（离开时用于守卫）
   toast: { show: false, text: '', err: false, seq: 0 },
 })
 
@@ -154,7 +156,11 @@ export function buildTimeline(evs: any[]): TimelineRow[] {
       }
       default:
         if (SYS_TYPES.has(ev.t)) {
-          rows.push({ kind: 'sys', key: '', ev })
+          // 同一 plan 会随每个审批请求重复发 plan.proposed —— 连续重复只保留一条
+          const last = rows[rows.length - 1]
+          const dupPlan = ev.t === 'plan.proposed' && last?.kind === 'sys'
+            && last.ev.t === 'plan.proposed' && last.ev.payload?.planId === ev.payload?.planId
+          if (!dupPlan) rows.push({ kind: 'sys', key: '', ev })
           if (ev.t === 'run.finished') cur = null
         }
     }

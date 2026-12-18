@@ -100,12 +100,14 @@ async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name
   await page.locator('.queue-item .icon-btn.danger').last().click()
   await page.waitForTimeout(400)
   ok('queue item removed', await page.locator('.queue-inline .queue-item').count() === 1)
-  // 停止并撤销（rewind 双臂）
+  // 停止并撤销（菜单 → 确认对话框）
   await page.locator('.stop-caret').click()
   await page.waitForTimeout(200)
   await page.locator('.menu-item', { hasText: '停止并撤销' }).click()
-  await page.waitForTimeout(200)
-  await page.locator('.menu-item', { hasText: '确认停止并撤销' }).click()
+  await page.waitForTimeout(250)
+  ok('rewind dialog', await page.locator('.ui-dialog').isVisible())
+  await shot(page, '23c-rewind-dialog')
+  await page.locator('.ui-dialog .btn.pri').click()
   await page.waitForTimeout(1500)
   ok('rewind stopped', await page.locator('.stop').count() === 0)
 

@@ -115,6 +115,7 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     store.agents = st.agents || []
     store.serverTodos = st.todos || []
     store.serverApproval = st.pendingApproval || null
+    refreshContextEstimate()
     if (st.session?.profileId) store.profileId = st.session.profileId
     if (st.session && !store.projectSessions.some(s => s.id === st.session!.id)) store.projectSessions.push(st.session)
     localStorage.setItem(LS.session(store.projectId), id)
@@ -187,6 +188,16 @@ export async function setPermission(mode: 'manual' | 'auto' | 'full') {
     if (p) p.permission = mode
     toast('已切换为「' + permissionLabel(mode) + '」')
   } catch (e: any) { toast('切换权限失败：' + e.message, true) }
+}
+
+// ---------- 上下文估算（常显在 composer 工具条） ----------
+export async function refreshContextEstimate() {
+  if (!store.sessionId) { store.ctxTokens = 0; return }
+  const sid = store.sessionId
+  try {
+    const r = await api.context(sid)
+    if (store.sessionId === sid) store.ctxTokens = r?.estimateTokens || 0
+  } catch { /* 估算失败不影响主流程 */ }
 }
 
 // ---------- 用量 ----------

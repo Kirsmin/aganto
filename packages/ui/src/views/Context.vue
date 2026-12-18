@@ -203,6 +203,8 @@ watch(() => selectedSeqs.value.length, () => { doQuote() })
           <button class="btn sm sec" :disabled="busy || !selectedSeqs.length" @click="doReorder(-1)">上移</button>
           <button class="btn sm sec" :disabled="busy || !selectedSeqs.length" @click="doReorder(1)">下移</button>
           <button class="btn sm sec" :disabled="quoting || !selectedSeqs.length" @click="doQuote">{{ quoting ? '计算中…' : '预估影响' }}</button>
+          <span class="sp"></span>
+          <span class="sec-count">{{ selectedSeqs.length ? `已选 ${selectedSeqs.length} 条` : '勾选条目后可操作' }}</span>
         </div>
 
         <div v-if="showInsert" class="inline-editor">
@@ -239,7 +241,7 @@ watch(() => selectedSeqs.value.length, () => { doQuote() })
 
         <div class="ctx-list">
           <div v-for="h in history" :key="h.seq" class="ctx-row" :class="{ sel: sel[h.seq] }" @click="toggleSel(h.seq)">
-            <i class="sq" :class="{ f: sel[h.seq] }"></i>
+            <input type="checkbox" class="ctx-check" :checked="!!sel[h.seq]" @click.stop="toggleSel(h.seq)" aria-label="选择该条历史" />
             <span class="seq">#{{ h.seq }}</span>
             <span class="type">{{ h.t }}</span>
             <span class="sum" :title="h.summary">{{ h.summary }}</span>

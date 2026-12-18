@@ -1,53 +1,118 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
-import { PROVIDER_PRESETS, BUILTIN_TOOL_NAMES } from '@aganto/schema'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import { PROVIDER_PRESETS, BUILTIN_TOOL_NAMES, DEFAULT_SYSTEM_PROMPT } from '@aganto/schema'
 import { store, toast } from '../store'
 import { api } from '../api'
 import {
   fmtDate, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, PASSBACK_OPTIONS,
-  CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS,
+  CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS,
 } from '../utils'
 import Icon from '../components/Icon.vue'
+import Dialog from '../components/Dialog.vue'
 
 const props = defineProps<{ sideCollapsed?: boolean }>()
-const emit = defineEmits<{ 'expand-side': [] }>()
+const emit = defineEmits<{ 'expand-side': []; back: [] }>()
 
-const providers = ref<any[]>([])
-const profiles = ref<any[]>([])
-const settings = ref<any>(null)
-const devices = ref<any[]>([])
-const plugins = ref<any[]>([])
+// ---------- 分区 ----------
+const SECTIONS = [
+  { id: 'providers', label: '模型服务', icon: 'cpu', desc: '配置兼容 OpenAI Chat Completions 接口的模型提供方' },
+  { id: 'profiles', label: '工作模式', icon: 'settings', desc: '定义新建会话时使用的模型、提示词与工具集' },
+  { id: 'messaging', label: '消息与队列', icon: 'message', desc: '会话运行中发送新消息时的默认处理方式' },
+  { id: 'approval', label: '审批与安全', icon: 'shield-check', desc: '操作确认、授权记忆与系统资源限制' },
+  { id: 'rules', label: '敏感规则', icon: 'alert-triangle', desc: '「敏感操作确认」模式下命中以下规则的操作需要你确认' },
+  { id: 'devices', label: '设备管理', icon: 'monitor', desc: '已授权的浏览器设备，撤销后立即断开连接' },
+  { id: 'plugins', label: '插件', icon: 'box', desc: '独立运行的扩展工具进程' },
+] as const
+type SectionId = typeof SECTIONS[number]['id']
+
+const active = ref<SectionId>('providers')
+const curSection = computed(() => SECTIONS.find(s => s.id === active.value)!)
 const loaded = ref(false)
 const busy = ref('')
 
-const probeReports = reactive<Record<string, { ok: boolean; report: string } | null>>({})
-const editingProvider = ref<number | null>(null)
+// ---------- 数据 ----------
+interface PRow {
+  id: string; baseURL: string; apiKey: string; model: string
+  thinking: string; reasoningPassback: string; supportsTools: boolean
+  cacheUsageFields: string; toolChoiceRestricted: boolean
+  ignored: string
+  price: { input: number; output: number; cacheHit: number }
+  _preset: string
+  _new: boolean
+  _open: boolean
+  _probe: { ok: boolean; report: string } | null
+}
+interface ProfRow {
+  id: string; name: string; systemPrompt: string; tools: string[]; providerId: string
+  params: { temperature?: any; maxTokens?: any }
+  _new: boolean
+}
+const providers = ref<PRow[]>([])
+const profiles = ref<ProfRow[]>([])
+const settings = ref<any>(null)
+const devices = ref<any[]>([])
+const plugins = ref<any[]>([])
 const selProfile = ref('')
 const linkUrl = ref('')
-const revokeAllArm = ref(false)
-const activeSection = ref('providers')
+const sweepArm = ref(false)
+const discardDlg = ref(false)
+let pendingSection: SectionId | null = null
 
-const SECTIONS = [
-  { id: 'providers', label: '模型服务', icon: 'cpu' },
-  { id: 'profiles', label: '工作模式', icon: 'settings' },
-  { id: 'messaging', label: '消息与队列', icon: 'message' },
-  { id: 'approval', label: '审批与安全', icon: 'shield-check' },
-  { id: 'rules', label: '敏感规则', icon: 'alert-triangle' },
-  { id: 'devices', label: '设备管理', icon: 'monitor' },
-  { id: 'plugins', label: '插件', icon: 'box' },
-]
-
-function normProvider(p: any): any {
+// ---------- 规范化与快照（脏状态判定/保存共用同一份序列化） ----------
+function normProvider(p: any): PRow {
   return {
     id: p.id ?? '', baseURL: p.baseURL ?? '', apiKey: p.apiKey ?? '', model: p.model ?? '',
     thinking: p.thinking ?? 'off', reasoningPassback: p.reasoningPassback ?? 'always',
     supportsTools: p.supportsTools ?? true, cacheUsageFields: p.cacheUsageFields ?? 'none',
-    ignoredParams: [...(p.ignoredParams || [])], toolChoiceRestricted: p.toolChoiceRestricted ?? false,
+    toolChoiceRestricted: p.toolChoiceRestricted ?? false,
+    ignored: [...(p.ignoredParams || [])].join(', '),
     price: { input: p.price?.input ?? 0, output: p.price?.output ?? 0, cacheHit: p.price?.cacheHit ?? 0 },
-    _preset: '',
+    _preset: '', _new: false, _open: false, _probe: null,
   }
 }
+function serializeProvider(p: PRow) {
+  return {
+    id: p.id.trim(), baseURL: p.baseURL.trim(), apiKey: p.apiKey, model: p.model.trim(),
+    thinking: p.thinking, reasoningPassback: p.reasoningPassback, supportsTools: p.supportsTools,
+    cacheUsageFields: p.cacheUsageFields, toolChoiceRestricted: p.toolChoiceRestricted,
+    ignoredParams: p.ignored.split(',').map(s => s.trim()).filter(Boolean),
+    price: { input: Number(p.price.input) || 0, output: Number(p.price.output) || 0, cacheHit: Number(p.price.cacheHit) || 0 },
+  }
+}
+function forSaveProvider(p: PRow) {
+  const { ignoredParams, ...rest } = serializeProvider(p)
+  return { ...rest, ignoredParams }
+}
+function serializeProfiles() {
+  return JSON.stringify(profiles.value.map(p => ({
+    id: p.id, name: p.name, systemPrompt: p.systemPrompt, tools: p.tools, providerId: p.providerId,
+    params: {
+      temperature: p.params?.temperature === '' || p.params?.temperature == null ? undefined : Number(p.params.temperature),
+      maxTokens: p.params?.maxTokens === '' || p.params?.maxTokens == null ? undefined : Number(p.params.maxTokens),
+    },
+  })))
+}
+function serializeProviders() { return JSON.stringify(providers.value.map(serializeProvider)) }
+function serializeSettings() { return JSON.stringify(settings.value) }
 
+const snap = reactive({ providers: '', profiles: '', settings: '' })
+function takeSnap() {
+  snap.providers = serializeProviders()
+  snap.profiles = serializeProfiles()
+  snap.settings = serializeSettings()
+}
+
+const dirty = computed(() => {
+  if (!loaded.value) return false
+  if (active.value === 'providers') return serializeProviders() !== snap.providers
+  if (active.value === 'profiles') return serializeProfiles() !== snap.profiles
+  if (active.value === 'messaging' || active.value === 'approval' || active.value === 'rules') return serializeSettings() !== snap.settings
+  return false
+})
+watch(dirty, (v) => { store.unsaved = v }, { immediate: true })
+onUnmounted(() => { store.unsaved = false })
+
+// ---------- 加载 ----------
 async function load() {
   busy.value = 'load'
   try {
@@ -59,34 +124,54 @@ async function load() {
       api.plugins().catch(() => ({ plugins: store.plugins })),
     ])
     providers.value = (pv.providers || []).map(normProvider)
-    profiles.value = (pf.profiles || []).map((p: any) => ({ ...p, tools: [...(p.tools || [])], params: { ...(p.params || {}) } }))
+    profiles.value = (pf.profiles || []).map((p: any) => ({ ...p, tools: [...(p.tools || [])], params: { ...(p.params || {}) }, _new: false }))
     settings.value = st.settings ? JSON.parse(JSON.stringify(st.settings)) : null
     if (settings.value && !settings.value.messaging) settings.value.messaging = { defaultMode: 'queue' }
     devices.value = dv.devices || []
     plugins.value = pl.plugins || []
-    if (!selProfile.value && profiles.value.length) selProfile.value = profiles.value[0].id
+    if (!selProfile.value || !profiles.value.some(p => p.id === selProfile.value)) selProfile.value = profiles.value[0]?.id || ''
     loaded.value = true
+    takeSnap()
   } catch (e: any) { toast('加载设置失败：' + e.message, true) }
   finally { busy.value = '' }
 }
 onMounted(load)
 
-function scrollTo(id: string) {
-  activeSection.value = id
-  document.getElementById('sec-' + id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+// ---------- 分区切换 + 未保存守卫 ----------
+function switchSection(id: SectionId) {
+  if (id === active.value) return
+  if (dirty.value) { pendingSection = id; discardDlg.value = true; return }
+  active.value = id
+}
+async function discardAndSwitch() {
+  discardDlg.value = false
+  const target = pendingSection
+  pendingSection = null
+  await load()
+  if (target) active.value = target
+}
+function onBack() {
+  if (dirty.value) { discardDlg.value = true; pendingSection = null; return }
+  emit('back')
+}
+async function discardAndBack() {
+  discardDlg.value = false
+  pendingSection = null
+  await load()
+  emit('back')
 }
 
 // ---------- 模型服务 ----------
+const PRESET_LABELS: Record<string, string> = { deepseek: 'DeepSeek', openai: 'OpenAI', kimi: 'Kimi', qwen: '通义千问' }
+const presetNames = Object.keys(PROVIDER_PRESETS)
 function addProvider() {
-  providers.value.push(normProvider({ id: 'provider-' + (providers.value.length + 1) }))
-  editingProvider.value = providers.value.length - 1
+  providers.value.push({
+    ...normProvider({ id: 'provider-' + (providers.value.length + 1) }),
+    _new: true, _open: true,
+  })
 }
-function delProvider(i: number) {
-  providers.value.splice(i, 1)
-  if (editingProvider.value === i) editingProvider.value = null
-  else if (editingProvider.value != null && editingProvider.value > i) editingProvider.value--
-}
-function applyPreset(row: any, name: string) {
+function delProvider(i: number) { providers.value.splice(i, 1) }
+function applyPreset(row: PRow, name: string) {
   const pre = (PROVIDER_PRESETS as any)[name]
   row._preset = name
   if (!pre) return
@@ -95,22 +180,25 @@ function applyPreset(row: any, name: string) {
   if (pre.cacheUsageFields != null) row.cacheUsageFields = pre.cacheUsageFields
   if (pre.reasoningPassback != null) row.reasoningPassback = pre.reasoningPassback
   if (pre.price != null) row.price = { ...pre.price }
+  if (row._new && /^provider-/.test(row.id)) row.id = name
 }
-function onPreset(row: any, e: any) { applyPreset(row, e?.target?.value || '') }
-function selectTarget(e: any) { try { e?.target?.select?.() } catch { /* ignore */ } }
-async function probe(row: any) {
-  probeReports[row.id] = { ok: true, report: '正在测试连接…' }
+async function probe(row: PRow) {
+  row._probe = { ok: true, report: '正在测试连接…' }
   try {
-    const r = await api.probeProvider(stripPreset(row))
-    probeReports[row.id] = { ok: !!r.ok, report: r.report || (r.ok ? '连接成功，模型可用。' : '连接失败') }
-  } catch (e: any) { probeReports[row.id] = { ok: false, report: e.message } }
+    const r = await api.probeProvider(forSaveProvider(row))
+    row._probe = { ok: !!r.ok, report: r.report || (r.ok ? '连接成功，模型可用。' : '连接失败') }
+  } catch (e: any) { row._probe = { ok: false, report: e.message } }
 }
-function stripPreset(p: any) { const { _preset, ...rest } = p; return rest }
 async function saveProviders() {
   busy.value = 'prov'
   try {
-    const r = await api.putProviders(providers.value.map(stripPreset))
-    store.providers = r.providers || providers.value.map(stripPreset)
+    const list = providers.value.map(forSaveProvider)
+    const r = await api.putProviders(list)
+    const saved = r.providers || list
+    const open = new Set(providers.value.filter(p => p._open).map(p => p.id))
+    providers.value = saved.map((p: any) => ({ ...normProvider(p), _open: open.has(p.id) }))
+    store.providers = saved
+    takeSnap()
     toast('模型服务已保存')
   } catch (e: any) { toast('保存失败：' + e.message, true) }
   finally { busy.value = '' }
@@ -120,7 +208,10 @@ async function saveProviders() {
 const curProfile = computed(() => profiles.value.find(p => p.id === selProfile.value) || null)
 function addProfile() {
   const id = 'profile-' + (profiles.value.length + 1)
-  profiles.value.push({ id, name: '新模式', systemPrompt: '', tools: [...BUILTIN_TOOL_NAMES], providerId: providers.value[0]?.id ?? '', params: {} })
+  profiles.value.push({
+    id, name: '新模式', systemPrompt: '', tools: [...BUILTIN_TOOL_NAMES],
+    providerId: providers.value[0]?.id ?? '', params: {}, _new: true,
+  })
   selProfile.value = id
 }
 function delProfile(i: number) {
@@ -128,34 +219,31 @@ function delProfile(i: number) {
   profiles.value.splice(i, 1)
   if (selProfile.value === id) selProfile.value = profiles.value[0]?.id ?? ''
 }
-function toggleTool(p: any, t: string) {
+function toggleTool(p: ProfRow, t: string) {
   const i = p.tools.indexOf(t)
   if (i >= 0) p.tools.splice(i, 1); else p.tools.push(t)
 }
 async function saveProfiles() {
   busy.value = 'prof'
   try {
-    const body = profiles.value.map(p => ({
-      ...p,
-      params: {
-        temperature: p.params?.temperature === '' || p.params?.temperature == null ? undefined : Number(p.params.temperature),
-        maxTokens: p.params?.maxTokens === '' || p.params?.maxTokens == null ? undefined : Number(p.params.maxTokens),
-      },
-    }))
+    const body = JSON.parse(serializeProfiles())
     const r = await api.putProfiles(body)
     store.profiles = r.profiles || body
+    profiles.value = (r.profiles || body).map((p: any) => ({ ...p, tools: [...(p.tools || [])], params: { ...(p.params || {}) }, _new: false }))
+    takeSnap()
     toast('工作模式已保存')
   } catch (e: any) { toast('保存失败：' + e.message, true) }
   finally { busy.value = '' }
 }
 
-// ---------- 审批与运行参数 ----------
+// ---------- 设置（消息 / 审批 / 规则共用同一份 settings） ----------
 async function saveSettings() {
   busy.value = 'sett'
   try {
     const r = await api.putSettings(settings.value)
     store.settings = r.settings || settings.value
     settings.value = r.settings ? JSON.parse(JSON.stringify(r.settings)) : settings.value
+    takeSnap()
     toast('设置已保存')
   } catch (e: any) { toast('保存失败：' + e.message, true) }
   finally { busy.value = '' }
@@ -166,9 +254,7 @@ function addRule() {
   settings.value.sensitiveRules.push({ id: 'rule-' + Date.now().toString(36), kind: 'path-glob', pattern: '', enabled: true })
 }
 function delRule(i: number) { settings.value.sensitiveRules.splice(i, 1) }
-function ruleHint(kind: string): string {
-  return RULE_KIND_OPTIONS.find(r => r.id === kind)?.hint || ''
-}
+function ruleHint(kind: string): string { return RULE_KIND_OPTIONS.find(r => r.id === kind)?.hint || '' }
 
 // ---------- 设备 ----------
 async function revokeDevice(id: string) {
@@ -176,8 +262,8 @@ async function revokeDevice(id: string) {
   catch (e: any) { toast('撤销失败：' + e.message, true) }
 }
 async function revokeAll() {
-  if (!revokeAllArm.value) { revokeAllArm.value = true; setTimeout(() => revokeAllArm.value = false, 3000); return }
-  revokeAllArm.value = false
+  if (!sweepArm.value) { sweepArm.value = true; setTimeout(() => { sweepArm.value = false }, 3000); return }
+  sweepArm.value = false
   try { await api.revokeAllDevices(); devices.value = []; toast('已撤销全部设备，当前连接将断开', true) }
   catch (e: any) { toast('撤销失败：' + e.message, true) }
 }
@@ -189,6 +275,7 @@ async function copyLink() {
     catch { toast('已生成链接，请手动复制') }
   } catch (e: any) { toast('获取链接失败：' + e.message, true) }
 }
+function selectTarget(e: any) { try { e?.target?.select?.() } catch { /* ignore */ } }
 
 // ---------- 插件 ----------
 async function reloadPlugin(id: string) {
@@ -204,6 +291,15 @@ function pluginStatusLabel(s: string): string {
   return ({ running: '运行中', stopped: '未运行', crashed: '异常退出', starting: '启动中', idle: '空闲' } as Record<string, string>)[s] || s
 }
 function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ?? 0 }
+
+// ---------- 保存条 ----------
+const canSave = computed(() => active.value === 'providers' || active.value === 'profiles' || active.value === 'messaging' || active.value === 'approval' || active.value === 'rules')
+const saving = computed(() => busy.value !== '' && busy.value !== 'load')
+async function saveCurrent() {
+  if (active.value === 'providers') await saveProviders()
+  else if (active.value === 'profiles') await saveProfiles()
+  else if (canSave.value) await saveSettings()
+}
 </script>
 
 <template>
@@ -212,29 +308,29 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
       <button v-if="props.sideCollapsed" class="icon-btn" title="展开侧边栏" @click="emit('expand-side')">
         <Icon name="panel-left" size="sm" />
       </button>
-      <button class="icon-btn" title="返回会话" @click="store.tab = 'chat'"><Icon name="arrow-left" size="sm" /></button>
+      <button class="icon-btn" title="返回会话" @click="onBack"><Icon name="arrow-left" size="sm" /></button>
       <span class="page-title">设置</span>
-      <span class="page-sub dim">配置模型服务、工作模式与安全策略</span>
+      <span class="page-sub dim">{{ curSection.desc }}</span>
     </header>
 
     <div v-if="!loaded" class="empty-state" style="margin-top:80px"><Icon name="settings" />正在加载设置…</div>
 
     <div v-else class="settings-layout">
       <nav class="settings-nav">
-        <button v-for="s in SECTIONS" :key="s.id" :class="{ on: activeSection === s.id }" @click="scrollTo(s.id)">
+        <button v-for="s in SECTIONS" :key="s.id" :class="{ on: active === s.id }" @click="switchSection(s.id)">
           <Icon :name="s.icon" size="sm" />{{ s.label }}
+          <i v-if="active === s.id && dirty" class="dirty-dot" title="未保存"></i>
         </button>
       </nav>
 
       <div class="settings-body">
         <div class="settings-col">
           <!-- ============ 模型服务 ============ -->
-          <section id="sec-providers" class="settings-section">
-            <h3 class="sec-title">模型服务</h3>
-            <div class="sec-sub">配置兼容 OpenAI Chat Completions 接口的模型提供方</div>
+          <section v-if="active === 'providers'" class="settings-section">
             <div class="sec-actions">
               <button class="btn sm sec" @click="addProvider"><Icon name="plus" size="sm" />添加服务</button>
-              <button class="btn sm pri" :disabled="busy === 'prov'" @click="saveProviders">{{ busy === 'prov' ? '保存中…' : '保存模型服务' }}</button>
+              <span class="sp"></span>
+              <span class="sec-count">{{ providers.length }} 个服务</span>
             </div>
 
             <div v-if="!providers.length" class="empty-state card"><Icon name="cpu" />还没有配置模型服务，点击「添加服务」开始。</div>
@@ -243,118 +339,146 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
               <div class="sg-head">
                 <b>{{ p.id || '未命名服务' }}</b>
                 <span class="mono dim" style="font-size:13px">{{ p.model || '未指定模型' }}</span>
-                <span v-if="probeReports[p.id]" class="tag" :class="probeReports[p.id]?.ok ? 'ok' : 'err'">
-                  {{ probeReports[p.id]?.ok ? '✓ 连接正常' : '✗ 连接异常' }}
+                <span v-if="p._probe && p._probe.report !== '正在测试连接…'" class="tag" :class="p._probe.ok ? 'ok' : 'err'">
+                  {{ p._probe.ok ? '✓ 连接正常' : '✗ 连接异常' }}
                 </span>
                 <span class="sp"></span>
                 <button class="lnk" @click="probe(p)">测试连接</button>
-                <button class="lnk" @click="editingProvider = editingProvider === i ? null : i">{{ editingProvider === i ? '收起配置' : '编辑配置' }}</button>
+                <button class="lnk" @click="p._open = !p._open">{{ p._open ? '收起' : '编辑' }}</button>
                 <button class="lnk danger" @click="delProvider(i)">删除</button>
               </div>
-              <pre v-if="probeReports[p.id] && probeReports[p.id]?.report !== '正在测试连接…'" class="probe-out" :class="probeReports[p.id]?.ok ? 'okc' : 'errc'">{{ probeReports[p.id]?.report }}</pre>
+              <p v-if="p._probe && p._probe.report !== '正在测试连接…'" class="probe-out" :class="p._probe.ok ? 'okc' : 'errc'">{{ p._probe.report }}</p>
+              <div v-if="p._probe && p._probe.report === '正在测试连接…'" class="probe-out dim">正在测试连接…</div>
 
-              <div v-if="editingProvider === i" class="sg-edit">
+              <div v-if="p._open" class="sg-edit">
+                <div class="preset-row">
+                  <span class="preset-label">快速填入预设</span>
+                  <button v-for="k in presetNames" :key="k" class="preset-chip" :class="{ on: p._preset === k }" @click="applyPreset(p, k)">
+                    {{ PRESET_LABELS[k] || k }}
+                  </button>
+                </div>
+
                 <div class="form-grid">
-                  <div class="form-row"><label>服务标识</label><input type="text" v-model="p.id" placeholder="例如 deepseek" /></div>
-                  <div class="form-row"><label>快速填入预设</label>
-                    <select :value="p._preset" @change="onPreset(p, $event)">
-                      <option value="">选择常用服务…</option>
-                      <option v-for="k in Object.keys(PROVIDER_PRESETS)" :key="k" :value="k">{{ k }}</option>
-                    </select>
+                  <div class="form-row">
+                    <label>服务标识</label>
+                    <input type="text" v-model="p.id" :readonly="!p._new" :title="p._new ? '用于工作模式引用的唯一标识' : '已保存的服务标识不可修改（避免工作模式引用失效）'" placeholder="例如 deepseek" />
                   </div>
-                  <div class="form-row"><label>接口地址</label><input type="text" v-model="p.baseURL" placeholder="https://api.example.com/v1" /></div>
-                  <div class="form-row"><label>API 密钥</label><input type="password" v-model="p.apiKey" placeholder="sk-…" /></div>
                   <div class="form-row"><label>模型名称</label><input type="text" v-model="p.model" placeholder="例如 deepseek-chat" /></div>
-                  <div class="form-row"><label>思考强度</label>
-                    <select v-model="p.thinking"><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
-                  </div>
-                  <div class="form-row"><label>思考内容回传</label>
-                    <select v-model="p.reasoningPassback"><option v-for="o in PASSBACK_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
-                  </div>
-                  <div class="form-row"><label>缓存用量统计</label>
-                    <select v-model="p.cacheUsageFields"><option v-for="o in CACHE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
-                  </div>
-                  <div class="form-row"><label>支持工具调用</label>
-                    <label class="chk" @click.prevent="p.supportsTools = !p.supportsTools">
-                      <i class="sq" :class="{ f: p.supportsTools }"></i>{{ p.supportsTools ? '已启用' : '未启用' }}
-                    </label>
-                  </div>
+                  <div class="form-row span2"><label>接口地址</label><input type="text" v-model="p.baseURL" placeholder="https://api.example.com/v1" /></div>
+                  <div class="form-row span2"><label>API 密钥</label><input type="password" v-model="p.apiKey" placeholder="sk-…" /></div>
                 </div>
-                <div class="dim" style="font-size:13px;margin-top:6px">计费单价（用于估算费用，单位：¥ / 百万 Token）</div>
-                <div class="form-grid">
-                  <div class="form-row"><label>输入单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.input" /><span class="unit">¥ / 1M</span></div>
-                  <div class="form-row"><label>输出单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.output" /><span class="unit">¥ / 1M</span></div>
-                  <div class="form-row"><label>缓存命中单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.cacheHit" /><span class="unit">¥ / 1M</span></div>
-                </div>
+
+                <details class="adv">
+                  <summary>高级设置（思考、回传、缓存、计价）</summary>
+                  <div class="form-grid">
+                    <div class="form-row"><label>思考强度</label>
+                      <select v-model="p.thinking"><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                    </div>
+                    <div class="form-row"><label>思考内容回传</label>
+                      <select v-model="p.reasoningPassback"><option v-for="o in PASSBACK_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                    </div>
+                    <div class="form-row"><label>缓存用量统计</label>
+                      <select v-model="p.cacheUsageFields"><option v-for="o in CACHE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                    </div>
+                    <div class="form-row"><label>忽略的参数</label><input type="text" v-model="p.ignored" placeholder="逗号分隔，如 temperature, top_p" /></div>
+                    <div class="form-row"><label>输入单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.input" /><span class="unit">¥ / 1M</span></div>
+                    <div class="form-row"><label>输出单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.output" /><span class="unit">¥ / 1M</span></div>
+                    <div class="form-row"><label>缓存命中单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.cacheHit" /><span class="unit">¥ / 1M</span></div>
+                    <div class="form-row"><label>能力开关</label>
+                      <div class="chk-row">
+                        <label class="chk"><input type="checkbox" v-model="p.supportsTools" /><span>支持工具调用</span></label>
+                        <label class="chk"><input type="checkbox" v-model="p.toolChoiceRestricted" /><span>工具选择受限</span></label>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
             </div>
           </section>
 
           <!-- ============ 工作模式 ============ -->
-          <section id="sec-profiles" class="settings-section">
-            <h3 class="sec-title">工作模式</h3>
-            <div class="sec-sub">定义新建会话时使用的模型、提示词与工具集</div>
+          <section v-if="active === 'profiles'" class="settings-section">
             <div class="sec-actions">
               <button class="btn sm sec" @click="addProfile"><Icon name="plus" size="sm" />新建模式</button>
-              <button class="btn sm pri" :disabled="busy === 'prof'" @click="saveProfiles">{{ busy === 'prof' ? '保存中…' : '保存工作模式' }}</button>
+              <span class="sp"></span>
+              <span class="sec-count">{{ profiles.length }} 个模式</span>
             </div>
             <div class="profile-layout">
               <div class="profile-list">
-                <div v-for="(p, i) in profiles" :key="p.id" class="profile-item" :class="{ on: p.id === selProfile }" @click="selProfile = p.id">
-                  <span class="sp" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ p.name || p.id }}</span>
-                  <button class="lnk danger" @click.stop="delProfile(i)">删除</button>
+                <div v-for="(p, i) in profiles" :key="p.id + i" class="profile-item" :class="{ on: p.id === selProfile }" @click="selProfile = p.id">
+                  <span class="pi-main">
+                    <span class="pi-name">{{ p.name || p.id }}</span>
+                    <span class="pi-sub">{{ p.tools.length }} 个工具</span>
+                  </span>
+                  <button class="icon-btn danger" title="删除模式" @click.stop="delProfile(i)"><Icon name="trash" size="sm" /></button>
                 </div>
                 <div v-if="!profiles.length" class="empty-state">暂无模式</div>
               </div>
               <div class="profile-editor settings-group" v-if="curProfile">
                 <div class="form-grid">
                   <div class="form-row"><label>显示名称</label><input type="text" v-model="curProfile.name" /></div>
-                  <div class="form-row"><label>模式标识</label><input type="text" v-model="curProfile.id" /></div>
-                  <div class="form-row" style="grid-column:1 / -1"><label>模型服务</label>
+                  <div class="form-row">
+                    <label>模式标识</label>
+                    <input type="text" v-model="curProfile.id" :readonly="!curProfile._new" :title="curProfile._new ? '模式唯一标识' : '已保存的模式标识不可修改'" />
+                  </div>
+                  <div class="form-row span2"><label>模型服务</label>
                     <select v-model="curProfile.providerId">
                       <option value="">（未指定）</option>
                       <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.id }}（{{ p.model }}）</option>
                     </select>
                   </div>
                 </div>
-                <div class="form-row" style="align-items:flex-start">
-                  <label style="padding-top:6px">系统提示词</label>
+
+                <div class="form-row column">
+                  <div class="fr-head">
+                    <label>系统提示词</label>
+                    <button class="lnk muted" @click="curProfile.systemPrompt = DEFAULT_SYSTEM_PROMPT">恢复默认</button>
+                  </div>
                   <textarea v-model="curProfile.systemPrompt" rows="7"></textarea>
                 </div>
+
                 <div class="row">
-                  <span class="dim" style="font-size:13px">可用工具（已选 {{ curProfile.tools.length }} 个）</span>
+                  <span class="dim" style="font-size:13px">可用工具（已选 {{ curProfile.tools.length }} / {{ BUILTIN_TOOL_NAMES.length }}）</span>
+                  <span class="sp"></span>
                   <button class="lnk" @click="curProfile.tools = [...BUILTIN_TOOL_NAMES]">全选</button>
                   <button class="lnk muted" @click="curProfile.tools = []">清空</button>
                 </div>
-                <div class="tool-checks">
-                  <label v-for="t in BUILTIN_TOOL_NAMES" :key="t" class="chk" @click.prevent="toggleTool(curProfile, t)">
-                    <i class="sq" :class="{ f: curProfile.tools.includes(t) }"></i>
-                    <span class="mono" style="font-size:12.5px">{{ t }}</span>
-                  </label>
+                <div class="tool-groups">
+                  <div v-for="g in TOOL_GROUPS" :key="g.label" class="tool-group">
+                    <div class="tg-label">{{ g.label }}</div>
+                    <div class="tg-items">
+                      <label v-for="t in g.tools" :key="t" class="tool-check" :class="{ on: curProfile.tools.includes(t) }">
+                        <input type="checkbox" :checked="curProfile.tools.includes(t)" @change="toggleTool(curProfile, t)" />
+                        <span class="tc-body">
+                          <span class="mono tc-name">{{ t }}</span>
+                          <span class="tc-hint">{{ TOOL_HINTS[t] || '' }}</span>
+                        </span>
+                      </label>
+                    </div>
+                  </div>
                 </div>
-                <div class="form-grid">
-                  <div class="form-row"><label>随机性（温度）</label><input type="number" step="0.1" min="0" max="2" v-model="curProfile.params.temperature" placeholder="默认" /></div>
-                  <div class="form-row"><label>最大输出 Token</label><input type="number" step="256" min="0" v-model="curProfile.params.maxTokens" placeholder="默认" /></div>
-                </div>
+
+                <details class="adv">
+                  <summary>高级设置（采样参数）</summary>
+                  <div class="form-grid">
+                    <div class="form-row"><label>随机性（温度）</label><input type="number" step="0.1" min="0" max="2" v-model="curProfile.params.temperature" placeholder="默认" /></div>
+                    <div class="form-row"><label>最大输出 Token</label><input type="number" step="256" min="0" v-model="curProfile.params.maxTokens" placeholder="默认" /></div>
+                  </div>
+                </details>
               </div>
               <div v-else class="empty-state card" style="flex:1">请选择或新建一个工作模式</div>
             </div>
           </section>
 
           <!-- ============ 消息与队列 ============ -->
-          <section v-if="settings" id="sec-messaging" class="settings-section">
-            <h3 class="sec-title">消息与队列</h3>
-            <div class="sec-sub">配置会话运行中发送新消息时的默认处理方式</div>
-            <div class="sec-actions">
-              <button class="btn sm pri" :disabled="busy === 'sett'" @click="saveSettings">{{ busy === 'sett' ? '保存中…' : '保存设置' }}</button>
-            </div>
+          <section v-if="active === 'messaging' && settings" class="settings-section">
             <div class="settings-group">
               <div class="sg-row sg-col">
                 <span class="rlabel">运行中发送消息的处理方式<span class="hint">排队消息会显示在输入框上方，可单独点击「立即发送」</span></span>
                 <div class="mode-options">
                   <label v-for="o in MESSAGE_MODE_OPTIONS" :key="o.id" class="mode-option" :class="{ on: (settings.messaging?.defaultMode || 'queue') === o.id }"
                          @click.prevent="settings.messaging = { ...(settings.messaging || {}), defaultMode: o.id }">
-                    <i class="sq" :class="{ f: (settings.messaging?.defaultMode || 'queue') === o.id }"></i>
+                    <input type="radio" name="msgmode" :checked="(settings.messaging?.defaultMode || 'queue') === o.id" @change="settings.messaging = { ...(settings.messaging || {}), defaultMode: o.id }" />
                     <span class="mo-main">
                       <span class="mo-name">{{ o.label }}</span>
                       <span class="mo-desc">{{ o.desc }}</span>
@@ -366,16 +490,21 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
           </section>
 
           <!-- ============ 审批与安全 ============ -->
-          <section v-if="settings" id="sec-approval" class="settings-section">
-            <h3 class="sec-title">审批与运行参数</h3>
-            <div class="sec-sub">控制操作确认、授权记忆与系统资源限制</div>
-            <div class="sec-actions">
-              <button class="btn sm pri" :disabled="busy === 'sett'" @click="saveSettings">{{ busy === 'sett' ? '保存中…' : '保存设置' }}</button>
-            </div>
+          <section v-if="active === 'approval' && settings" class="settings-section">
+            <div class="group-title">确认与超时</div>
             <div class="settings-group">
-              <div class="sg-row">
-                <span class="rlabel">默认确认方式<span class="hint">新项目默认的操作确认策略</span></span>
-                <select v-model="settings.permission.mode"><option v-for="p in PERMISSION_OPTIONS" :key="p.id" :value="p.id">{{ p.label }}</option></select>
+              <div class="sg-row sg-col">
+                <span class="rlabel">新项目的默认确认方式</span>
+                <div class="mode-options">
+                  <label v-for="p in PERMISSION_OPTIONS" :key="p.id" class="mode-option" :class="{ on: settings.permission?.mode === p.id }"
+                         @click.prevent="settings.permission.mode = p.id">
+                    <input type="radio" name="permmode" :checked="settings.permission?.mode === p.id" @change="settings.permission.mode = p.id" />
+                    <span class="mo-main">
+                      <span class="mo-name">{{ p.label }}</span>
+                      <span class="mo-desc">{{ p.desc }}</span>
+                    </span>
+                  </label>
+                </div>
               </div>
               <div class="sg-row">
                 <span class="rlabel">确认超时时间<span class="hint">0 为不超时</span></span>
@@ -386,61 +515,48 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
                 <select v-model="settings.approval.onTimeout"><option v-for="o in TIMEOUT_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
               </div>
               <div class="sg-row">
-                <span class="rlabel">辅助审核服务<span class="hint">超时可交由辅助模型审核</span></span>
+                <span class="rlabel">辅助审核服务<span class="hint">超时后可交由辅助模型审核</span></span>
                 <select v-model="settings.approval.reviewerProviderId">
                   <option value="">不使用辅助审核</option>
                   <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.id }}（{{ p.model }}）</option>
                 </select>
               </div>
+            </div>
+
+            <div class="group-title">授权记忆</div>
+            <div class="settings-group">
               <div class="sg-row">
-                <span class="rlabel">授权记忆有效期</span>
+                <span class="rlabel">有效期</span>
                 <input type="number" min="0" v-model.number="settings.approvalMemory.ttlSec" style="width:120px;min-width:0" /><span class="unit">秒</span>
               </div>
               <div class="sg-row">
-                <span class="rlabel">授权记忆最大次数</span>
+                <span class="rlabel">最大次数</span>
                 <input type="number" min="1" v-model.number="settings.approvalMemory.maxUses" style="width:120px;min-width:0" /><span class="unit">次</span>
               </div>
-              <div class="sg-row">
-                <span class="rlabel">子代理最大层级</span>
-                <input type="number" min="1" v-model.number="settings.subagent.maxDepth" style="width:120px;min-width:0" /><span class="unit">层</span>
-              </div>
-              <div class="sg-row">
-                <span class="rlabel">子代理并发上限</span>
-                <input type="number" min="1" v-model.number="settings.subagent.maxActive" style="width:120px;min-width:0" /><span class="unit">个</span>
-              </div>
-              <div class="sg-row">
-                <span class="rlabel">单文件历史保留</span>
-                <input type="number" min="1" v-model.number="settings.journal.retainPerPath" style="width:120px;min-width:0" /><span class="unit">份</span>
-              </div>
-              <div class="sg-row">
-                <span class="rlabel">修改历史保留时间</span>
-                <input type="number" min="1" v-model.number="settings.journal.ttlDays" style="width:120px;min-width:0" /><span class="unit">天</span>
-              </div>
-              <div class="sg-row">
-                <span class="rlabel">插件闲置关闭时间</span>
-                <input type="number" min="10" v-model.number="settings.plugin.idleKillSec" style="width:120px;min-width:0" /><span class="unit">秒</span>
-              </div>
-              <div class="sg-row">
-                <span class="rlabel">插件内存上限</span>
-                <input type="number" min="64" v-model.number="settings.plugin.maxHeapMB" style="width:120px;min-width:0" /><span class="unit">MB</span>
-              </div>
-              <div class="sg-row">
-                <span class="rlabel">单次工具执行超时</span>
-                <input type="number" min="5" v-model.number="settings.tool.deadlineSec" style="width:120px;min-width:0" /><span class="unit">秒</span>
-              </div>
-              <div class="sg-row">
-                <span class="rlabel">监听地址<span class="hint">由启动参数决定</span></span>
-                <span class="mono dim">{{ settings.bind }}:{{ settings.port }}</span>
-              </div>
             </div>
+
+            <details class="adv card-adv">
+              <summary>高级（子代理、历史保留、插件与工具超时）</summary>
+              <div class="settings-group" style="margin-top:8px">
+                <div class="sg-row"><span class="rlabel">子代理最大层级</span><input type="number" min="1" v-model.number="settings.subagent.maxDepth" style="width:120px;min-width:0" /><span class="unit">层</span></div>
+                <div class="sg-row"><span class="rlabel">子代理并发上限</span><input type="number" min="1" v-model.number="settings.subagent.maxActive" style="width:120px;min-width:0" /><span class="unit">个</span></div>
+                <div class="sg-row"><span class="rlabel">单文件历史保留</span><input type="number" min="1" v-model.number="settings.journal.retainPerPath" style="width:120px;min-width:0" /><span class="unit">份</span></div>
+                <div class="sg-row"><span class="rlabel">修改历史保留时间</span><input type="number" min="1" v-model.number="settings.journal.ttlDays" style="width:120px;min-width:0" /><span class="unit">天</span></div>
+                <div class="sg-row"><span class="rlabel">插件闲置关闭时间</span><input type="number" min="10" v-model.number="settings.plugin.idleKillSec" style="width:120px;min-width:0" /><span class="unit">秒</span></div>
+                <div class="sg-row"><span class="rlabel">插件内存上限</span><input type="number" min="64" v-model.number="settings.plugin.maxHeapMB" style="width:120px;min-width:0" /><span class="unit">MB</span></div>
+                <div class="sg-row"><span class="rlabel">单次工具执行超时</span><input type="number" min="5" v-model.number="settings.tool.deadlineSec" style="width:120px;min-width:0" /><span class="unit">秒</span></div>
+              </div>
+            </details>
+
+            <div class="meta-line">监听地址由启动参数决定：<span class="mono">{{ settings.bind }}:{{ settings.port }}</span>（只读）</div>
           </section>
 
           <!-- ============ 敏感规则 ============ -->
-          <section v-if="settings" id="sec-rules" class="settings-section">
-            <h3 class="sec-title">敏感操作规则</h3>
-            <div class="sec-sub">在「敏感操作确认」模式下，命中以下规则的操作需要你确认</div>
+          <section v-if="active === 'rules' && settings" class="settings-section">
             <div class="sec-actions">
               <button class="btn sm sec" @click="addRule"><Icon name="plus" size="sm" />添加规则</button>
+              <span class="sp"></span>
+              <span class="sec-count">{{ settings.sensitiveRules?.length || 0 }} 条规则</span>
             </div>
             <div class="table-wrap">
               <table>
@@ -454,23 +570,20 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
                     </td>
                     <td><input type="text" class="table-input mono" v-model="r.pattern" :disabled="r.kind !== 'path-glob'" :placeholder="r.kind === 'path-glob' ? '例如 **/.ssh/**' : '无需填写'" /></td>
                     <td class="mut" style="font-size:13px;min-width:200px">{{ ruleHint(r.kind) }}</td>
-                    <td class="c"><i class="sq" :class="{ f: r.enabled }" @click="r.enabled = !r.enabled"></i></td>
-                    <td><button class="lnk danger" @click="delRule(i)">删除</button></td>
+                    <td class="c"><input type="checkbox" v-model="r.enabled" aria-label="启用该规则" /></td>
+                    <td><button class="icon-btn danger" title="删除规则" @click="delRule(i)"><Icon name="trash" size="sm" /></button></td>
                   </tr>
                   <tr v-if="!settings.sensitiveRules?.length" class="empty-row"><td colspan="5">暂无敏感规则</td></tr>
                 </tbody>
               </table>
             </div>
-            <div class="dim" style="font-size:13px">修改规则后，请点击上方「保存设置」统一生效。</div>
           </section>
 
           <!-- ============ 设备管理 ============ -->
-          <section id="sec-devices" class="settings-section">
-            <h3 class="sec-title">设备管理</h3>
-            <div class="sec-sub">已授权的浏览器设备，撤销后将立即断开连接</div>
+          <section v-if="active === 'devices'" class="settings-section">
             <div class="sec-actions">
               <button class="btn sm sec" @click="copyLink"><Icon name="link" size="sm" />复制新设备登录链接</button>
-              <button class="btn sm danger" :class="{ armed: revokeAllArm }" @click="revokeAll">{{ revokeAllArm ? '确认撤销全部设备？' : '全部撤销' }}</button>
+              <button class="btn sm danger" :class="{ armed: sweepArm }" @click="revokeAll">{{ sweepArm ? '确认撤销全部设备？' : '全部撤销' }}</button>
             </div>
             <div v-if="linkUrl" class="form-row">
               <label>新设备登录链接</label>
@@ -493,9 +606,7 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
           </section>
 
           <!-- ============ 插件 ============ -->
-          <section id="sec-plugins" class="settings-section">
-            <h3 class="sec-title">工具插件</h3>
-            <div class="sec-sub">独立运行的扩展工具进程</div>
+          <section v-if="active === 'plugins'" class="settings-section">
             <div class="sec-actions">
               <button class="btn sm sec" @click="load"><Icon name="refresh" size="sm" />刷新状态</button>
             </div>
@@ -517,9 +628,26 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
                 </tbody>
               </table>
             </div>
+            <div class="meta-line">插件目前需要在服务端配置中注册 <span class="mono">{ id, command, args }</span>；这里只列出已注册插件的运行状态。</div>
           </section>
+        </div>
+
+        <!-- 保存条：只在有改动时出现 -->
+        <div v-if="canSave" class="save-bar" :class="{ on: dirty }">
+          <span class="sb-state">
+            <template v-if="dirty"><i class="dirty-dot"></i>当前分区有未保存的修改</template>
+            <template v-else>已保存</template>
+          </span>
+          <span class="sp"></span>
+          <button class="btn sm sec" :disabled="!dirty || saving" @click="load">放弃修改</button>
+          <button class="btn sm pri" :disabled="!dirty || saving" @click="saveCurrent">{{ saving ? '保存中…' : '保存' }}</button>
         </div>
       </div>
     </div>
+
+    <Dialog v-if="discardDlg" title="当前分区有未保存的修改"
+            :desc="pendingSection ? '切换分区会丢弃这些修改。' : '离开设置页会丢弃这些修改。'"
+            confirm-text="放弃修改并继续" cancel-text="继续编辑" danger
+            @confirm="pendingSection ? discardAndSwitch() : discardAndBack()" @cancel="discardDlg = false" />
   </section>
 </template>
