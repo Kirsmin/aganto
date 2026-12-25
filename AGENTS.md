@@ -40,5 +40,6 @@ bun run build       # 构建 UI → 内嵌资产 → bun --compile 生成单二�
 
 - 不提交构建产物与本地文件：`aganto`、`node_modules/`、`packages/ui/dist/`、`_ref/`、`docs/`、`README.md` 均已在 `.gitignore` 中，请勿强制加入版本控制。
 - 不引入任何参考实现或第三方源码快照（`_ref/` 仅本地参考）。
-- 改动须带测试（逻辑层位于各 package 的 `*.test.ts`），提交前跑 `bun run test` 与 `bun run typecheck`。
+- 改动须带必要的行为测试（逻辑层位于各 package 的 `*.test.ts`），提交前跑 `bun run test` 与 `bun run typecheck`。
+- **不要做不必要的测试**：只测真实行为/协议/请求体/事件/磁盘效果；**禁止为界面文案、状态标签、提示语、错误文案写测试断言**（文案可改，测试不应因文案变化而失败）。不为简单改动堆砌测试。
 - 提交信息使用中文或英文均可，保持简短、说明「做了什么」；一次提交只做一件事。
