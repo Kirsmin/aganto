@@ -4,33 +4,55 @@ import {
 } from '@aganto/schema'
 import type { Store } from '@aganto/store'
 
+/** 解析结果缓存：settings/providers/profiles 高频读取，避免每次 zod 全量 parse */
 export class Config {
+  private cache = new Map<string, any>()
+
   constructor(private store: Store) {}
 
-  get settings(): Settings {
-    return Settings.parse(this.store.kvGet('settings', DEFAULT_SETTINGS))
+  private cached<T>(key: string, load: () => T): T {
+    if (!this.cache.has(key)) this.cache.set(key, load())
+    return this.cache.get(key)
   }
-  saveSettings(s: Settings) { this.store.kvSet('settings', Settings.parse(s)) }
+
+  get settings(): Settings {
+    return this.cached('settings', () => Settings.parse(this.store.kvGet('settings', DEFAULT_SETTINGS)))
+  }
+  saveSettings(s: Settings) {
+    this.store.kvSet('settings', Settings.parse(s))
+    this.cache.delete('settings')
+  }
 
   get providers(): ProviderProfile[] {
-    return ProviderProfile.array().parse(this.store.kvGet('providers', []))
+    return this.cached('providers', () => ProviderProfile.array().parse(this.store.kvGet('providers', [])))
   }
-  saveProviders(list: ProviderProfile[]) { this.store.kvSet('providers', ProviderProfile.array().parse(list)) }
+  saveProviders(list: ProviderProfile[]) {
+    this.store.kvSet('providers', ProviderProfile.array().parse(list))
+    this.cache.delete('providers')
+  }
   provider(id: string): ProviderProfile | null { return this.providers.find((p) => p.id === id) ?? null }
 
   get profiles(): WorkProfile[] {
-    const list = WorkProfile.array().parse(this.store.kvGet('profiles', [DEFAULT_PROFILE]))
-    return list.length ? list : [DEFAULT_PROFILE]
+    return this.cached('profiles', () => {
+      const list = WorkProfile.array().parse(this.store.kvGet('profiles', [DEFAULT_PROFILE]))
+      return list.length ? list : [DEFAULT_PROFILE]
+    })
   }
-  saveProfiles(list: WorkProfile[]) { this.store.kvSet('profiles', WorkProfile.array().parse(list)) }
+  saveProfiles(list: WorkProfile[]) {
+    this.store.kvSet('profiles', WorkProfile.array().parse(list))
+    this.cache.delete('profiles')
+  }
   profile(id: string): WorkProfile | null { return this.profiles.find((p) => p.id === id) ?? null }
 
   get plugins(): PluginManifest[] {
-    return PluginManifest.array().parse(this.store.kvGet('plugins', []))
+    return this.cached('plugins', () => PluginManifest.array().parse(this.store.kvGet('plugins', [])))
   }
-  savePlugins(list: PluginManifest[]) { this.store.kvSet('plugins', PluginManifest.array().parse(list)) }
+  savePlugins(list: PluginManifest[]) {
+    this.store.kvSet('plugins', PluginManifest.array().parse(list))
+    this.cache.delete('plugins')
+  }
 
-  // 报价校准系数：providerId → actual/estimate 滑动平均
+  // token 估算校准系数：providerId → actual/estimate 滑动平均
   calibration(providerId: string): number {
     return this.store.kvGet(`calib:${providerId}`, 1)
   }

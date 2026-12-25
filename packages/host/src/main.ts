@@ -47,6 +47,24 @@ try {
   }
 } catch { /* dev 模式包内 rg 可用 */ }
 
+// 实例锁：同 dataDir 已有存活实例 → 拒绝启动第二个（防双写/双队列推进）
+{
+  const instancePath = path.join(dataDir, 'instance.json')
+  if (fs.existsSync(instancePath)) {
+    try {
+      const inst = JSON.parse(fs.readFileSync(instancePath, 'utf8'))
+      if (inst.pid && inst.pid !== process.pid) {
+        let alive = false
+        try { process.kill(inst.pid, 0); alive = true } catch { /* stale */ }
+        if (alive) {
+          console.error(`aganto 已在运行（pid ${inst.pid}，端口 ${inst.port}）。重新获取链接：aganto link`)
+          process.exit(1)
+        }
+      }
+    } catch { /* 损坏的 instance.json → 覆盖 */ }
+  }
+}
+
 const host = new Host({ dataDir })
 const settings = host.config.settings
 const bind = argOf('--bind') ?? settings.bind

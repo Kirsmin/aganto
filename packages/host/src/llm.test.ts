@@ -22,15 +22,64 @@ describe('capability 硬规则', () => {
     expect(body.temperature).toBe(0.3)
     expect(body.stream_options).toBeUndefined()
   })
-  test('usage 解析 deepseek/openai 缓存字段 + 计价', () => {
-    const ds = parseUsage({ ...base, cacheUsageFields: 'deepseek', price: { input: 2, output: 8, cacheHit: 0.5 } },
-      { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 600 })
+  test('usage 三计数：deepseek/openai 缓存字段；无缓存字段 miss=input', () => {
+    const ds = parseUsage({ ...base, cacheUsageFields: 'deepseek' },
+      { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 600, prompt_cache_miss_tokens: 400 })
     expect(ds.cacheHitTokens).toBe(600)
     expect(ds.cacheMissTokens).toBe(400)
-    expect(ds.cost).toBeCloseTo((400 * 2 + 600 * 0.5 + 100 * 8) / 1e6)
+    expect(ds.outputTokens).toBe(100)
     const oa = parseUsage({ ...base, cacheUsageFields: 'openai' },
       { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 40 } })
     expect(oa.cacheHitTokens).toBe(40)
+    expect(oa.cacheMissTokens).toBe(60)
+    const none = parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 50, completion_tokens: 5 })
+    expect(none.cacheHitTokens).toBe(0)
+    expect(none.cacheMissTokens).toBe(50)
+  })
+
+  test('reasoning_effort：gpt-5/o 系列 thinking≠off 发送；max→high；max_completion_tokens', () => {
+    const body = buildRequestBody({ ...base, model: 'gpt-5-mini', thinking: 'max' }, [], undefined, {}, true)
+    expect(body.reasoning_effort).toBe('high')
+    expect(body.temperature).toBeUndefined()
+    const body2 = buildRequestBody({ ...base, model: 'o3', thinking: 'medium', defaultMaxTokens: 9000 }, [], undefined, {}, true)
+    expect(body2.reasoning_effort).toBe('medium')
+    expect(body2.max_completion_tokens).toBe(9000)
+    expect(body2.max_tokens).toBeUndefined()
+    // 非推理模型不发 reasoning_effort；默认输出上限生效
+    const body3 = buildRequestBody({ ...base, model: 'deepseek-chat', thinking: 'high', defaultMaxTokens: 8192 }, [], undefined, {}, true)
+    expect(body3.reasoning_effort).toBeUndefined()
+    expect(body3.max_tokens).toBe(8192)
+  })
+
+  test('Responses API：input 转换 + reasoning.effort + 工具形状', () => {
+    const msgs = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }], responses_items: [{ type: 'reasoning', id: 'rs1', encrypted_content: 'x' }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    ]
+    const body = buildRequestBody({ ...base, apiStyle: 'responses', model: 'gpt-5', thinking: 'high' }, msgs,
+      [{ type: 'function', function: { name: 'Read', description: 'd', parameters: {} } }], {}, true)
+    expect(body.store).toBe(false)
+    expect(body.reasoning).toEqual({ effort: 'high' })
+    expect(body.include).toContain('reasoning.encrypted_content')
+    expect(body.input.some((i: any) => i.type === 'reasoning' && i.id === 'rs1')).toBe(true)
+    expect(body.input.some((i: any) => i.type === 'function_call' && i.call_id === 'c1')).toBe(true)
+    expect(body.input.some((i: any) => i.type === 'function_call_output' && i.call_id === 'c1')).toBe(true)
+    expect(body.tools[0]).toEqual({ type: 'function', name: 'Read', description: 'd', parameters: {}, strict: false })
+  })
+
+  test('重试可视化：onRetry 收到 attempt/delay/error', async () => {
+    let n = 0
+    const mock = mockProvider(() => { n++; return n <= 1 ? { httpError: 503 } : { content: 'ok' } })
+    const retries: any[] = []
+    const r = await streamChat({ ...base, baseURL: mock.url }, { model: 'm', messages: [], stream: true }, new AbortController().signal,
+      { onRetry: (info) => retries.push(info) }, [1, 1, 1, 1, 1])
+    mock.stop()
+    expect(r.message.content).toBe('ok')
+    expect(retries.length).toBe(1)
+    expect(retries[0].attempt).toBe(1)
+    expect(retries[0].error).toContain('503')
   })
 })
 
@@ -78,5 +127,29 @@ describe('SSE 流式', () => {
     setTimeout(() => ctrl.abort(), 50)
     await expect(p).rejects.toThrow()
     mock.stop()
+  })
+})
+
+describe('Responses API 流式', () => {
+  test('output_text/function_call/reasoning items 组装 + usage 三计数', async () => {
+    const { mockResponsesProvider } = await import('./mock-provider.js')
+    const mock = mockResponsesProvider(() => ({
+      reasoning: '想一下',
+      toolCalls: [{ id: 'c1', name: 'Read', args: { file_path: '/a.txt' } }],
+    }))
+    const profile = { ...base, baseURL: mock.url, apiStyle: 'responses' as const, model: 'gpt-5', thinking: 'high' as const }
+    const body = buildRequestBody(profile, [{ role: 'user', content: 'hi' }], undefined, {}, true)
+    const deltas: string[] = []
+    const r = await streamChat(profile, body, new AbortController().signal, { onDelta: (kind) => deltas.push(kind) }, [1, 1, 1, 1, 1])
+    mock.stop()
+    expect(r.message.tool_calls?.[0].id).toBe('c1')
+    expect(r.message.tool_calls?.[0].function.arguments).toBe('{"file_path":"/a.txt"}')
+    expect(r.message.responses_items?.some((i: any) => i.type === 'reasoning')).toBe(true)
+    expect(r.stopReason).toBe('tool_calls')
+    expect(r.usage.inputTokens).toBe(100)
+    expect(r.usage.cacheHitTokens).toBe(40)
+    expect(r.usage.cacheMissTokens).toBe(60)
+    expect(deltas).toContain('reasoning')
+    expect(deltas).toContain('tool-args')
   })
 })

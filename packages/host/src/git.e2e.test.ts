@@ -31,8 +31,8 @@ const done = (host: Host) => {
   return p.runs.length > 0 && p.runs[p.runs.length - 1].finishedSeq !== undefined
 }
 
-describe('git 工具可逆性路由（auto 档）', () => {
-  test('status 只读免审；add/commit restore 免审；undo commit 回退', async () => {
+describe('git 工具审批路由（auto 档）', () => {
+  test('status 只读免审；add/commit 项目内免审', async () => {
     const { host, ws, git } = setup((body) => {
       const tools = body.messages.filter((m: any) => m.role === 'tool').length
       if (tools === 0) return { toolCalls: [{ id: 'g1', name: 'git', args: { op: 'status' } }] }
@@ -50,32 +50,29 @@ describe('git 工具可逆性路由（auto 档）', () => {
     expect(proj.toolCalls.get('g1')?.outcome).toBe('ok')
     expect(proj.toolCalls.get('g3')?.outcome).toBe('ok')
     expect(git(['log', '--oneline']).stdout.toString().trim().split('\n').length).toBe(2)
-    // undo commit → reset --soft HEAD~1
-    const r = host.undo('s1', ['g3'], undefined, false)
-    expect(r.results.find((x) => x.callId === 'g3')?.status).toBe('restored')
-    expect(git(['log', '--oneline']).stdout.toString().trim().split('\n').length).toBe(1)
   })
 
-  test('switch 脏树拒绝；干净树 compensate 需确认后回切', async () => {
+  test('switch：干净树免审切换；脏树拒绝', async () => {
     const { host, ws, git } = setup((body) => {
       const tools = body.messages.filter((m: any) => m.role === 'tool').length
       if (tools === 0) return { toolCalls: [{ id: 'g1', name: 'git', args: { op: 'branch', name: 'feat' } }] }
       if (tools === 1) return { toolCalls: [{ id: 'g2', name: 'git', args: { op: 'switch', name: 'feat' } }] }
+      if (tools === 2) {
+        fs.writeFileSync(path.join(ws, 'f.txt'), 'dirty')
+        return { toolCalls: [{ id: 'g3', name: 'git', args: { op: 'switch', name: 'master' } }] }
+      }
       return { content: 'ok' }
     })
     host.startRun('s1', '切分支')
     await waitFor(() => done(host))
     expect(git(['rev-parse', '--abbrev-ref', 'HEAD']).stdout.toString().trim()).toBe('feat')
-    // compensate 未确认 → skipped
-    const r1 = host.undo('s1', ['g2'], undefined, false)
-    expect(r1.results.find((x) => x.callId === 'g2')?.status).toBe('skipped')
-    // 确认后回切
-    const r2 = host.undo('s1', ['g2'], undefined, true)
-    expect(r2.results.find((x) => x.callId === 'g2')?.status).toBe('compensated')
-    expect(git(['rev-parse', '--abbrev-ref', 'HEAD']).stdout.toString().trim()).toMatch(/^(master|main)$/)
+    expect(host.projection('s1').toolCalls.get('g2')?.outcome).toBe('ok')
+    // 脏树 switch → 工具级拒绝（isError）
+    expect(host.projection('s1').toolCalls.get('g3')?.outcome).toBe('error')
+    expect(host.projection('s1').toolCalls.get('g3')?.error).toContain('uncommitted changes')
   })
 
-  test('restore op = none → auto 档拦截人审', async () => {
+  test('restore = destructive → auto 档拦截人审', async () => {
     const { host, ws } = setup((body) => {
       const hasTool = body.messages.some((m: any) => m.role === 'tool')
       if (!hasTool) {

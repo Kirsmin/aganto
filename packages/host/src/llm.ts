@@ -6,6 +6,8 @@ export interface AssembledMessage {
   content: string
   reasoning_content?: string
   tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]
+  // Responses API：需要回传的原始 output items（reasoning 加密块 / function_call）
+  responses_items?: any[]
 }
 export interface StreamResult {
   message: AssembledMessage
@@ -14,60 +16,194 @@ export interface StreamResult {
   firstTokenMs?: number
   durationMs: number
 }
+export interface RetryInfo { attempt: number; maxAttempts: number; delayMs: number; error: string }
 export interface StreamHooks {
   onDelta?: (kind: 'text' | 'reasoning' | 'tool-args', text: string, callId?: string) => void
+  onRetry?: (info: RetryInfo) => void
 }
 
-const RETRY_DELAYS = [5000, 10000, 30000, 60000, 300000]
+const RETRY_DELAYS = [2000, 5000, 15000, 30000, 60000]
+const STREAM_IDLE_MS = 90_000 // 看门狗：90s 无任何字节视为挂死
 
-/** capability 三条硬规则 + ignoredParams */
+/** OpenAI 推理模型（o 系列 / gpt-5）：接受 reasoning_effort，用 max_completion_tokens，拒绝 temperature */
+export function isOpenAIReasoningModel(model: string): boolean {
+  return /^(o[1-9]|gpt-5)/i.test(model)
+}
+
+/** thinking 档位 → reasoning_effort（max 映射 high） */
+export function effortOf(thinking: ProviderProfile['thinking']): 'low' | 'medium' | 'high' {
+  return thinking === 'max' ? 'high' : thinking === 'off' ? 'low' : thinking
+}
+
+/** chat 消息白名单清洗（防止内部字段泄漏给 provider） */
+function sanitizeChatMessages(messages: any[]): any[] {
+  return messages.map((m) => {
+    const out: any = { role: m.role, content: m.content ?? '' }
+    if (m.reasoning_content !== undefined) out.reasoning_content = m.reasoning_content
+    if (m.tool_calls?.length) out.tool_calls = m.tool_calls
+    if (m.tool_call_id !== undefined) out.tool_call_id = m.tool_call_id
+    if (m.name !== undefined && m.role === 'assistant') out.name = m.name
+    return out
+  })
+}
+
+/** capability 硬规则 + ignoredParams；按 apiStyle 分发 */
 export function buildRequestBody(
   profile: ProviderProfile, messages: any[], tools: ChatTool[] | undefined,
   params: { temperature?: number; maxTokens?: number }, stream: boolean,
 ): any {
-  const body: any = { model: profile.model, messages, stream }
+  if (profile.apiStyle === 'responses') return buildResponsesBody(profile, messages, tools, params, stream)
+  const body: any = { model: profile.model, messages: sanitizeChatMessages(messages), stream }
   if (stream) body.stream_options = { include_usage: true }
   const thinking = profile.thinking !== 'off'
-  if (!thinking && params.temperature !== undefined) body.temperature = params.temperature
-  if (params.maxTokens !== undefined) body.max_tokens = params.maxTokens
+  const reasoningModel = isOpenAIReasoningModel(profile.model)
+  if (!thinking && !reasoningModel && params.temperature !== undefined) body.temperature = params.temperature
+  const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
+  if (maxTokens !== undefined) {
+    if (reasoningModel) body.max_completion_tokens = maxTokens
+    else body.max_tokens = maxTokens
+  }
+  if (thinking && reasoningModel) body.reasoning_effort = effortOf(profile.thinking)
   if (tools?.length && profile.supportsTools) {
     body.tools = tools
-    // thinking 下 tool_choice 禁 required/指定 tool；受限模型同样只用 auto
-    if (!thinking && !profile.toolChoiceRestricted) body.tool_choice = 'auto'
-    else body.tool_choice = 'auto'
+    body.tool_choice = 'auto'
   }
   // thinking 下采样参数静默失效（不发送）；ignoredParams 一律剔除
   for (const k of profile.ignoredParams) delete body[k]
-  if (thinking) {
+  if (thinking || reasoningModel) {
     delete body.temperature; delete body.presence_penalty; delete body.frequency_penalty
   }
   return body
 }
 
-export function parseUsage(profile: ProviderProfile, u: any): Usage {
-  if (!u) return { inputTokens: 0, outputTokens: 0 }
-  const input = u.prompt_tokens ?? 0
-  const output = u.completion_tokens ?? 0
-  let hit: number | undefined
-  if (profile.cacheUsageFields === 'deepseek') hit = u.prompt_cache_hit_tokens
-  else if (profile.cacheUsageFields === 'openai') hit = u.prompt_tokens_details?.cached_tokens
-  const usage: Usage = { inputTokens: input, outputTokens: output }
-  if (hit !== undefined) { usage.cacheHitTokens = hit; usage.cacheMissTokens = Math.max(0, input - hit) }
-  if (profile.price) {
-    const p = profile.price
-    const miss = usage.cacheMissTokens ?? input
-    usage.cost = (miss * p.input + (usage.cacheHitTokens ?? 0) * p.cacheHit + output * p.output) / 1_000_000
+/** chat 消息序列 → Responses API input items */
+export function chatToResponsesInput(messages: any[]): any[] {
+  const input: any[] = []
+  for (const m of messages) {
+    if (m.role === 'tool') {
+      input.push({ type: 'function_call_output', call_id: m.tool_call_id, output: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '') })
+      continue
+    }
+    if (m.role === 'assistant' && m.tool_calls?.length) {
+      // 回传原始 reasoning items（加密块），满足推理模型的 replay 约束
+      const items: any[] = Array.isArray(m.responses_items) ? m.responses_items : []
+      for (const it of items) if (it.type === 'reasoning') input.push(it)
+      if (m.content) input.push({ type: 'message', role: 'assistant', content: m.content })
+      for (const tc of m.tool_calls) {
+        const original = items.find((it) => it.type === 'function_call' && it.call_id === tc.id)
+        input.push(original ?? { type: 'function_call', call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments })
+      }
+      continue
+    }
+    if (m.role === 'assistant' && !m.content) continue
+    input.push({ role: m.role, content: m.content ?? '' })
   }
-  return usage
+  return input
 }
 
-/** 手写 SSE 解析：data: 行 → JSON，[DONE] 结束；partial tool_call 按 index 合并 */
-async function streamOnce(
-  profile: ProviderProfile, body: any, signal: AbortSignal, hooks: StreamHooks,
-): Promise<StreamResult> {
-  const t0 = Date.now()
-  let firstTokenMs: number | undefined
-  const url = profile.baseURL.replace(/\/$/, '') + '/chat/completions'
+export function buildResponsesBody(
+  profile: ProviderProfile, messages: any[], tools: ChatTool[] | undefined,
+  params: { temperature?: number; maxTokens?: number }, stream: boolean,
+): any {
+  const body: any = {
+    model: profile.model,
+    input: chatToResponsesInput(messages),
+    stream,
+    store: false,
+  }
+  const thinking = profile.thinking !== 'off'
+  if (thinking) {
+    body.reasoning = { effort: effortOf(profile.thinking) }
+    body.include = ['reasoning.encrypted_content']
+  } else if (!isOpenAIReasoningModel(profile.model) && params.temperature !== undefined) {
+    body.temperature = params.temperature
+  }
+  const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
+  if (maxTokens !== undefined) body.max_output_tokens = maxTokens
+  if (tools?.length && profile.supportsTools) {
+    body.tools = tools.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters, strict: false }))
+    body.tool_choice = 'auto'
+  }
+  for (const k of profile.ignoredParams) delete body[k]
+  return body
+}
+
+/** usage 三计数：input / output / cacheHit / cacheMiss（费用统计已移除） */
+export function parseUsage(profile: ProviderProfile, u: any): Usage {
+  if (!u) return { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+  const input = u.prompt_tokens ?? 0
+  const output = u.completion_tokens ?? 0
+  let hit = 0
+  let miss: number | undefined
+  if (profile.cacheUsageFields === 'deepseek') {
+    hit = u.prompt_cache_hit_tokens ?? 0
+    miss = u.prompt_cache_miss_tokens
+  } else if (profile.cacheUsageFields === 'openai') {
+    hit = u.prompt_tokens_details?.cached_tokens ?? 0
+  }
+  return { inputTokens: input, outputTokens: output, cacheHitTokens: hit, cacheMissTokens: miss ?? Math.max(0, input - hit) }
+}
+
+export function parseResponsesUsage(u: any): Usage {
+  if (!u) return { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+  const input = u.input_tokens ?? 0
+  const output = u.output_tokens ?? 0
+  const hit = u.input_tokens_details?.cached_tokens ?? 0
+  return { inputTokens: input, outputTokens: output, cacheHitTokens: hit, cacheMissTokens: Math.max(0, input - hit) }
+}
+
+/** SSE 行 reader：data: 行回调；带空闲看门狗与外部 abort 联动 */
+async function readSSE(res: Response, signal: AbortSignal, onData: (data: string) => void): Promise<void> {
+  const reader = res.body!.getReader()
+  const dec = new TextDecoder()
+  let buf = ''
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  const watchdog = new AbortController()
+  const onOuterAbort = () => watchdog.abort()
+  if (signal.aborted) watchdog.abort()
+  else signal.addEventListener('abort', onOuterAbort, { once: true })
+  const arm = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => watchdog.abort(new DOMException('stream idle timeout', 'TimeoutError')), STREAM_IDLE_MS)
+  }
+  arm()
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      arm()
+      buf += dec.decode(value, { stream: true })
+      let nl: number
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (line.startsWith('data:')) {
+          const data = line.slice(5).trim()
+          if (data && data !== '[DONE]') onData(data)
+        }
+      }
+    }
+    if (buf.trim().startsWith('data:')) {
+      const data = buf.trim().slice(5).trim()
+      if (data && data !== '[DONE]') onData(data)
+    }
+  } catch (err: any) {
+    if (signal.aborted) throw err
+    if (watchdog.signal.aborted && !signal.aborted) {
+      const e: any = new Error(`SSE 空闲超过 ${STREAM_IDLE_MS / 1000}s，连接视为挂死`)
+      e.status = undefined // 可重试
+      throw e
+    }
+    throw err
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer)
+    signal.removeEventListener('abort', onOuterAbort)
+    try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
+  }
+}
+
+async function postSSE(profile: ProviderProfile, path: string, body: any, signal: AbortSignal): Promise<Response> {
+  const url = profile.baseURL.replace(/\/$/, '') + path
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${profile.apiKey}` },
@@ -78,21 +214,33 @@ async function streamOnce(
     const text = await res.text().catch(() => '')
     const err: any = new Error(`provider ${res.status}: ${text.slice(0, 500)}`)
     err.status = res.status
+    const ra = Number(res.headers.get('retry-after'))
+    if (Number.isFinite(ra) && ra > 0) err.retryAfter = ra
     throw err
   }
+  return res
+}
+
+/** Chat Completions SSE：partial tool_call 按 index 合并 */
+async function streamOnceChat(
+  profile: ProviderProfile, body: any, signal: AbortSignal, hooks: StreamHooks,
+): Promise<StreamResult> {
+  const t0 = Date.now()
+  let firstTokenMs: number | undefined
+  const res = await postSSE(profile, '/chat/completions', body, signal)
   const msg: AssembledMessage = { role: 'assistant', content: '' }
   const tcFrag = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>()
-  let usage: Usage = { inputTokens: 0, outputTokens: 0 }
+  let usage: Usage = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
   let finish = ''
-  const reader = res.body!.getReader()
-  const dec = new TextDecoder()
-  let buf = ''
-  const handle = (line: string) => {
-    if (!line.startsWith('data:')) return
-    const data = line.slice(5).trim()
-    if (data === '[DONE]') return
+  const handle = (data: string) => {
     let j: any
     try { j = JSON.parse(data) } catch { return }
+    if (j.error) {
+      // 200 流中的错误帧：显式失败（可重试，交给上层退避）
+      const err: any = new Error(`provider stream error: ${j.error.message ?? JSON.stringify(j.error).slice(0, 300)}`)
+      err.status = 502
+      throw err
+    }
     if (j.usage) usage = parseUsage(profile, j.usage)
     const ch = j.choices?.[0]
     if (!ch) return
@@ -131,22 +279,89 @@ async function streamOnce(
       if (ch.message.tool_calls) for (const [i, tc] of ch.message.tool_calls.entries()) tcFrag.set(i, tc)
     }
   }
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += dec.decode(value, { stream: true })
-    let nl: number
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim()
-      buf = buf.slice(nl + 1)
-      handle(line)
-    }
-  }
-  if (buf.trim()) handle(buf.trim())
+  await readSSE(res, signal, handle)
   if (tcFrag.size) msg.tool_calls = [...tcFrag.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc)
   const stopReason = msg.tool_calls?.length ? 'tool_calls'
-    : finish === 'length' ? 'length' : 'stop'
+    : finish === 'length' ? 'length'
+    : finish === 'content_filter' ? 'error' : 'stop'
   return { message: msg, usage, stopReason, firstTokenMs, durationMs: Date.now() - t0 }
+}
+
+/** Responses API SSE */
+async function streamOnceResponses(
+  profile: ProviderProfile, body: any, signal: AbortSignal, hooks: StreamHooks,
+): Promise<StreamResult> {
+  const t0 = Date.now()
+  let firstTokenMs: number | undefined
+  const res = await postSSE(profile, '/responses', body, signal)
+  const msg: AssembledMessage = { role: 'assistant', content: '' }
+  const items: any[] = []
+  const fnArgs = new Map<string, { call_id: string; name: string; arguments: string }>()
+  let usage: Usage = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+  let incomplete = false
+  const handle = (data: string) => {
+    let j: any
+    try { j = JSON.parse(data) } catch { return }
+    switch (j.type) {
+      case 'response.output_text.delta':
+        firstTokenMs ??= Date.now() - t0
+        msg.content += j.delta ?? ''
+        hooks.onDelta?.('text', j.delta ?? '')
+        break
+      case 'response.reasoning_summary_text.delta':
+        firstTokenMs ??= Date.now() - t0
+        msg.reasoning_content = (msg.reasoning_content ?? '') + (j.delta ?? '')
+        hooks.onDelta?.('reasoning', j.delta ?? '')
+        break
+      case 'response.function_call_arguments.delta': {
+        const f = fnArgs.get(j.item_id) ?? { call_id: '', name: '', arguments: '' }
+        f.arguments += j.delta ?? ''
+        fnArgs.set(j.item_id, f)
+        hooks.onDelta?.('tool-args', j.delta ?? '', f.call_id || undefined)
+        break
+      }
+      case 'response.output_item.done': {
+        const it = j.item
+        if (!it) break
+        if (it.type === 'function_call') {
+          const f = fnArgs.get(it.id)
+          const callId = it.call_id ?? it.id
+          fnArgs.set(it.id, { call_id: callId, name: it.name ?? '', arguments: it.arguments ?? f?.arguments ?? '' })
+          items.push({ ...it, call_id: callId, arguments: it.arguments ?? f?.arguments ?? '' })
+        } else if (it.type === 'reasoning') {
+          items.push(it)
+        } else if (it.type === 'message') {
+          const text = (it.content ?? []).filter((c: any) => c.type === 'output_text').map((c: any) => c.text).join('')
+          if (text && !msg.content) msg.content = text
+        }
+        break
+      }
+      case 'response.completed':
+      case 'response.incomplete':
+        if (j.response?.usage) usage = parseResponsesUsage(j.response.usage)
+        if (j.type === 'response.incomplete') incomplete = true
+        break
+      case 'response.failed':
+      case 'error': {
+        const err: any = new Error(`responses stream error: ${j.response?.error?.message ?? j.message ?? 'unknown'}`)
+        err.status = 502
+        throw err
+      }
+      default: break
+    }
+  }
+  await readSSE(res, signal, handle)
+  const calls = [...fnArgs.values()].filter((f) => f.call_id && f.name)
+  if (calls.length) {
+    msg.tool_calls = calls.map((f) => ({ id: f.call_id, type: 'function' as const, function: { name: f.name, arguments: f.arguments } }))
+  }
+  if (items.length) msg.responses_items = items
+  const stopReason = msg.tool_calls?.length ? 'tool_calls' : incomplete ? 'length' : 'stop'
+  return { message: msg, usage, stopReason, firstTokenMs, durationMs: Date.now() - t0 }
+}
+
+async function streamOnce(profile: ProviderProfile, body: any, signal: AbortSignal, hooks: StreamHooks): Promise<StreamResult> {
+  return profile.apiStyle === 'responses' ? streamOnceResponses(profile, body, signal, hooks) : streamOnceChat(profile, body, signal, hooks)
 }
 
 export async function streamChat(
@@ -164,7 +379,14 @@ export async function streamChat(
       const status = err?.status
       const retryable = status === undefined || status === 429 || status >= 500
       if (!retryable || attempt === retryDelays.length) throw err
-      await new Promise((r) => setTimeout(r, retryDelays[attempt]))
+      // 尊重 Retry-After（秒或 HTTP 日期）
+      let delay = retryDelays[attempt]
+      const ra = err?.retryAfter
+      if (typeof ra === 'number' && ra > 0) delay = Math.max(delay, Math.min(ra * 1000, 120_000))
+      // jitter ±20%，避免惊群
+      delay = Math.round(delay * (0.8 + Math.random() * 0.4))
+      hooks.onRetry?.({ attempt: attempt + 1, maxAttempts: retryDelays.length, delayMs: delay, error: String(err?.message ?? err).slice(0, 300) })
+      await new Promise((r) => setTimeout(r, delay))
     }
   }
   throw lastErr
@@ -174,10 +396,11 @@ export async function streamChat(
 export async function probeProvider(profile: ProviderProfile): Promise<{ ok: boolean; report: string }> {
   const t0 = Date.now()
   try {
-    const body = buildRequestBody(profile, [{ role: 'user', content: '回复"ok"两个字母即可' }], undefined, { maxTokens: 8 }, false)
+    const body = buildRequestBody(profile, [{ role: 'user', content: '回复"ok"两个字母即可' }], undefined, { maxTokens: 16 }, false)
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 30000)
-    const res = await fetch(profile.baseURL.replace(/\/$/, '') + '/chat/completions', {
+    const path = profile.apiStyle === 'responses' ? '/responses' : '/chat/completions'
+    const res = await fetch(profile.baseURL.replace(/\/$/, '') + path, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${profile.apiKey}` },
       body: JSON.stringify(body), signal: ctrl.signal,
@@ -185,14 +408,18 @@ export async function probeProvider(profile: ProviderProfile): Promise<{ ok: boo
     clearTimeout(timer)
     const j: any = await res.json()
     if (!res.ok) return { ok: false, report: `HTTP ${res.status}: ${JSON.stringify(j).slice(0, 300)}` }
-    const m = j.choices?.[0]?.message
-    const lines = [
-      `✓ 连通 ${Date.now() - t0}ms`,
-      `模型: ${j.model ?? profile.model}`,
-      `回复: ${JSON.stringify(m?.content ?? '').slice(0, 100)}`,
-      `reasoning_content: ${m?.reasoning_content !== undefined ? '支持' : '无'}`,
-      `usage: ${JSON.stringify(j.usage ?? {})}`,
-    ]
+    const lines: string[] = [`✓ 连通 ${Date.now() - t0}ms`, `模型: ${j.model ?? profile.model}`, `API: ${profile.apiStyle}`]
+    if (profile.apiStyle === 'responses') {
+      const text = (j.output ?? []).flatMap((o: any) => o.content ?? []).map((c: any) => c.text ?? '').join('')
+      lines.push(`回复: ${JSON.stringify(text).slice(0, 100)}`)
+      lines.push(`usage: ${JSON.stringify(j.usage ?? {})}`)
+    } else {
+      const m = j.choices?.[0]?.message
+      lines.push(`回复: ${JSON.stringify(m?.content ?? '').slice(0, 100)}`)
+      lines.push(`reasoning_content: ${m?.reasoning_content !== undefined ? '支持' : '无'}`)
+      lines.push(`usage: ${JSON.stringify(j.usage ?? {})}`)
+    }
+    if (isOpenAIReasoningModel(profile.model)) lines.push(`推理模型：reasoning_effort=${effortOf(profile.thinking === 'off' ? 'low' : profile.thinking)}（thinking≠off 时发送）`)
     return { ok: true, report: lines.join('\n') }
   } catch (err: any) {
     return { ok: false, report: `✗ ${err?.message ?? err}` }

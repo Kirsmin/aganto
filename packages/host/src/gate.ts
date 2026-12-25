@@ -3,52 +3,49 @@ import type { PlanItem, SensitiveRule, PermissionMode } from '@aganto/schema'
 import type { Store } from '@aganto/store'
 
 // 免审白名单：只读 + 纯展示类
-export const APPROVAL_WHITELIST = new Set(['TodoWrite', 'expand', 'list_agents', 'send_message', 'subagent'])
+export const APPROVAL_WHITELIST = new Set(['TodoWrite', 'expand', 'list_agents', 'send_message', 'subagent', 'job_output', 'job_kill'])
 
-const NETWORK_RE = /\b(curl|wget|ssh|scp|sftp|nc|ncat|ftp|telnet|rsync)\b/
+const NETWORK_RE = /\b(curl|wget|ssh|scp|sftp|nc|ncat|ftp|telnet|rsync)\b|\bgit\s+(push|fetch|pull|clone)\b|\b(npm|pnpm|bun|yarn)\s+(install|add|update|publish)\b|\bpip3?\s+install\b/
 
 export interface GateInput {
   items: PlanItem[]
   mode: PermissionMode
   rules: SensitiveRule[]
   projectPath: string
-  isReadonly: (tool: string) => boolean
 }
 
-/** op 级判定，plan 级阻塞 */
+/** op 级判定，仅阻塞命中项（其余项照常执行） */
 export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: string[] } {
   const blocked: PlanItem[] = []
   const reasons: string[] = []
   const enabled = input.rules.filter((r) => r.enabled)
   for (const item of input.items) {
-    if (input.isReadonly(item.tool) || APPROVAL_WHITELIST.has(item.tool)) continue
-    // git 只读 op：ToolDef.readonly 为静态 false，以 undoFor 的 none(只读) 表达
-    if (item.undo.kind === 'none' && item.undo.reason === '只读') continue
+    if (item.readonly || APPROVAL_WHITELIST.has(item.tool)) continue
     if (input.mode === 'manual') {
       blocked.push(item)
-      reasons.push(`${item.tool}: 人工档位，全部计划需人审`)
+      reasons.push(`${item.tool}: 人工档位，全部写操作需人审`)
       continue
     }
     if (input.mode === 'full') continue
-    // auto：敏感清单
+    // auto：敏感清单。Bash 在项目作用域内免审（越界路径/网络仍拦）
     const hits: string[] = []
     for (const rule of enabled) {
       if (rule.kind === 'path-outside-workspace') {
         for (const k of item.resourceKeys) {
-          if (k === 'unknown' || !path.isAbsolute(k)) continue
+          if (k.startsWith('cmd:') || !path.isAbsolute(k)) continue
           const rel = path.relative(input.projectPath, k)
           if (rel.startsWith('..') || path.isAbsolute(rel)) hits.push(`workspace 外路径 ${k}`)
         }
       } else if (rule.kind === 'path-glob' && rule.pattern) {
         const g = new Bun.Glob(rule.pattern)
         for (const k of item.resourceKeys) {
-          if (k === 'unknown') continue
+          if (k.startsWith('cmd:')) continue
           if (g.match(k) || g.match(k.replace(/^\//, ''))) hits.push(`敏感路径 ${k} (${rule.pattern})`)
         }
       } else if (rule.kind === 'exec-bit') {
         if (item.intent.kind === 'exec-bit') hits.push('置可执行位')
-      } else if (rule.kind === 'undo-none') {
-        if (item.undo.kind === 'none') hits.push(`不可逆操作 (${item.undo.reason})`)
+      } else if (rule.kind === 'destructive') {
+        if (item.destructive) hits.push(`不可逆操作（${item.intent.summary}）`)
       } else if (rule.kind === 'network') {
         if (item.intent.kind === 'network' ||
           (item.tool === 'Bash' && NETWORK_RE.test(String(item.argv?.command ?? '')))) {
@@ -64,15 +61,27 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
   return { blocked, reasons: [...new Set(reasons)] }
 }
 
+/** Bash 的记忆键：按命令精确匹配（cmd: 前缀） */
+export function memoryKeysOf(item: PlanItem): string[] {
+  if (item.tool === 'Bash') return [`cmd:${item.argv?.command ?? ''}`]
+  return item.resourceKeys.filter((k) => !k.startsWith('cmd:'))
+}
+
 /** 审批记忆：全部被阻塞项均被记忆覆盖 → 免审 */
 export function memoryCovers(store: Store, projectId: string, blocked: PlanItem[]): boolean {
   if (!blocked.length) return false
-  return blocked.every((b) => store.memoryMatch(projectId, b.tool, b.resourceKeys))
+  return blocked.every((b) => store.memoryMatch(projectId, b.tool, memoryKeysOf(b)))
 }
 
 export function rememberPlan(store: Store, projectId: string, items: PlanItem[], ttlSec: number, maxUses: number) {
   for (const item of items) {
-    const keys = item.resourceKeys.filter((k) => k !== 'unknown' && path.isAbsolute(k))
+    if (item.tool === 'Bash') {
+      // 按命令精确记忆（不含路径推导），避免一次批准放大为任意命令
+      const cmd = String(item.argv?.command ?? '')
+      if (cmd) store.memoryAdd(projectId, 'Bash', `cmd:${cmd}`, ttlSec, maxUses)
+      continue
+    }
+    const keys = item.resourceKeys.filter((k) => !k.startsWith('cmd:') && path.isAbsolute(k))
     if (!keys.length) continue
     const prefix = commonPrefix(keys)
     store.memoryAdd(projectId, item.tool, prefix, ttlSec, maxUses)
