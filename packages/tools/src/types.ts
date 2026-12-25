@@ -37,7 +37,16 @@ export interface SubagentService {
     name?: string
     mode: 'fork' | 'spawn'
     background: boolean
-  }): Promise<{ childId: string; name: string }>
+    profileId?: string
+    providerId?: string
+    cwd?: string
+    isolation?: 'shared' | 'worktree'
+  }): Promise<{
+    childId: string; name: string
+    isolation?: 'shared' | 'worktree'
+    cwd?: string
+    worktree?: { path: string; branch: string; repoRoot: string }
+  }>
   awaitSettled(childId: string, signal: AbortSignal): Promise<{ stopReason: string; finalText: string }>
   send(toNameOrId: string, text: string): Promise<{ messageId: string }> // 相对当前 session 解析相邻血缘
   list(scope: 'children' | 'descendants'): Array<{

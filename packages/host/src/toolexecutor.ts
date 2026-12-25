@@ -29,7 +29,7 @@ export class ToolExecutor {
   makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[], opts: { sandbox?: boolean } = {}): ToolContext {
     const host = this.host
     const rt = host.runtime(sessionId)
-    const workspaceRoot = host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd
+    const workspaceRoot = host.workspaceRootsFor(sessionId)[0]
     return {
       sessionId, projectId: rt.header.projectId, cwd: rt.header.cwd,
       workspaceRoot,
@@ -208,10 +208,12 @@ export class ToolExecutor {
 
     const mode = host.sessionPermission(sessionId)
     const projectId = rt.header.projectId
-    const projectPath = host.store.getProject(projectId)?.path ?? rt.header.cwd
+    const roots = host.workspaceRootsFor(sessionId)
+    const projectPath = roots[0]
+    const workspaceRoots = roots.slice(1)
     const rules = host.config.settings.sensitiveRules
     const sandboxAvail = sandboxAvailable()
-    const { blocked } = evaluatePlan({ items, mode, rules, projectPath, sandboxAvailable: sandboxAvail })
+    const { blocked } = evaluatePlan({ items, mode, rules, projectPath, workspaceRoots, sandboxAvailable: sandboxAvail })
     const blockedIds = new Set(blocked.map((b) => b.callId))
 
     // 严格按模型给的调用顺序推进：连续免审段整体执行；遇阻塞段先审批（作为 barrier），
@@ -239,11 +241,11 @@ export class ToolExecutor {
 
       if (memoryCovers(host.store, projectId, originalSeg)) {
         for (const b of originalSeg) host.store.memoryConsume(projectId, b.tool, memoryKeysOf(b))
-        const g = evaluatePlan({ items: originalSeg, mode, rules, projectPath, sandboxAvailable: sandboxAvail })
+        const g = evaluatePlan({ items: originalSeg, mode, rules, projectPath, workspaceRoots, sandboxAvailable: sandboxAvail })
         host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons: g.reasons, callIds: originalSeg.map((b) => b.callId) } }])
         decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', by: 'memory' } }
       } else {
-        let pendingReasons = evaluatePlan({ items: pending, mode, rules, projectPath, sandboxAvailable: sandboxAvail }).reasons
+        let pendingReasons = evaluatePlan({ items: pending, mode, rules, projectPath, workspaceRoots, sandboxAvailable: sandboxAvail }).reasons
         let approved = false
         for (let round = 0; round < 4; round++) {
           host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons: pendingReasons, callIds: pending.map((b) => b.callId) } }])
@@ -273,7 +275,7 @@ export class ToolExecutor {
               pendingReasons = [...pendingReasons, `审核模型修改计划无效（${re.error}），转人审`]
               continue
             }
-            const g2 = evaluatePlan({ items: re.items, mode, rules, projectPath, sandboxAvailable: sandboxAvail })
+            const g2 = evaluatePlan({ items: re.items, mode, rules, projectPath, workspaceRoots, sandboxAvailable: sandboxAvail })
             if (g2.blocked.length) {
               // 修改后的计划仍触发规则 → 让人类审修改后的计划
               host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: decision.by } }])

@@ -1,7 +1,10 @@
 // AgentTree：子代理创建/结算/消息/退役。从 host.ts 拆出，行为不变。
-import { newId, isUntitledSessionName, type SessionHeader, type NewEvent } from '@aganto/schema'
+import * as path from 'node:path'
+import * as fs from 'node:fs'
+import { newId, isUntitledSessionName, type SessionHeader, type NewEvent, type SessionWorktree } from '@aganto/schema'
 import { seedEvents } from '@aganto/core'
 import type { Host } from './host.js'
+import { createWorktree } from './worktree.js'
 
 export class AgentTree {
   constructor(private host: Host) {}
@@ -23,7 +26,10 @@ export class AgentTree {
     return out
   }
 
-  async subagentCreate(parentId: string, req: { description: string; prompt: string; name?: string; mode: 'fork' | 'spawn'; background: boolean }): Promise<{ childId: string; name: string }> {
+  async subagentCreate(parentId: string, req: {
+    description: string; prompt: string; name?: string; mode: 'fork' | 'spawn'; background: boolean
+    profileId?: string; providerId?: string; cwd?: string; isolation?: 'shared' | 'worktree'
+  }): Promise<{ childId: string; name: string; isolation: 'shared' | 'worktree'; cwd: string; worktree?: SessionWorktree }> {
     const host = this.host
     const parent = host.runtime(parentId)
     const settings = host.config.settings.subagent
@@ -34,6 +40,9 @@ export class AgentTree {
     const runtimeDepth = this.effectiveDepth(parentId)
     if (runtimeDepth + 1 > settings.maxDepth) throw new Error(`超过最大委派深度 ${settings.maxDepth}`)
     if (req.name === 'lead') throw new Error('lead 为根保留名')
+    // 可选 profileId / providerId 覆盖（校验存在性，避免子会话启动后才发现配置错误）
+    if (req.profileId && !host.config.profile(req.profileId)) throw new Error(`未知工作模式 ${req.profileId}`)
+    if (req.providerId && !host.config.provider(req.providerId)) throw new Error(`未知模型服务 ${req.providerId}`)
     const siblings = tree.filter((s) => s.parentSession === parentId)
     let local = req.name
     if (!local) {
@@ -47,11 +56,35 @@ export class AgentTree {
     const fullName = parentName ? `${parentName}/${local}` : local
     const childId = newId('s')
     const mode = req.mode
+    // 可选 cwd：相对父会话 cwd 解析；必须存在且是目录
+    let baseCwd = parent.header.cwd
+    if (req.cwd) {
+      const resolved = path.resolve(parent.header.cwd, req.cwd)
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) throw new Error(`子代理工作目录不存在: ${resolved}`)
+      baseCwd = resolved
+    }
+    // 文件隔离：未指定时 git 仓库默认 worktree；非 git 或显式 shared → 共享工作区（标注在 header/catalog/环境上下文）
+    let isolation: 'shared' | 'worktree' = 'shared'
+    let childCwd = baseCwd
+    let worktree: SessionWorktree | undefined
+    if (req.isolation !== 'shared') {
+      const wt = createWorktree(host.dataDir, childId, baseCwd)
+      if (wt.ok) {
+        isolation = 'worktree'
+        worktree = wt.worktree
+        childCwd = wt.worktree.path
+      } else if (req.isolation === 'worktree') {
+        // 显式要求隔离但失败：明确报错而不是悄悄共享工作区
+        throw new Error(`无法创建 worktree 隔离：${wt.error}`)
+      }
+      // 未指定且非 git / 无提交：默认降级 shared（catalog/环境上下文明确标注共享工作区）
+    }
     const header: SessionHeader = {
-      id: childId, projectId: parent.header.projectId, cwd: parent.header.cwd,
+      id: childId, projectId: parent.header.projectId, cwd: childCwd,
       parentSession: parentId, origin: mode, delegationDepth: runtimeDepth + 1,
-      isSeeded: mode === 'fork', profileId: parent.header.profileId, name: fullName,
-      branchId: 'main', createdAt: Date.now(),
+      isSeeded: mode === 'fork', profileId: req.profileId ?? parent.header.profileId, name: fullName,
+      branchId: 'main', createdAt: Date.now(), isolation,
+      ...(worktree ? { worktree } : {}),
     }
     host.store.putSession(header)
     // 权限不写死：子会话跟随项目档位（人类可随时调整整棵树的确认方式，代理自身无权修改）
@@ -66,12 +99,12 @@ export class AgentTree {
       }
     }
     host.commit([
-      { t: 'subagent/catalog', projectId: header.projectId, sessionId: parentId, payload: { childId, mode, name: fullName, label: req.description } },
-      { t: 'subagent/descriptor', projectId: header.projectId, sessionId: parentId, payload: { childId, descriptor: { description: req.description, prompt: req.prompt } } },
+      { t: 'subagent/catalog', projectId: header.projectId, sessionId: parentId, payload: { childId, mode, name: fullName, label: req.description, isolation, cwd: childCwd, ...(worktree ? { worktree } : {}) } },
+      { t: 'subagent/descriptor', projectId: header.projectId, sessionId: parentId, payload: { childId, descriptor: { description: req.description, prompt: req.prompt, isolation, cwd: childCwd, ...(worktree ? { worktree } : {}) } } },
     ])
-    // 子会话继承父 run 的 provider 选择
-    host.startRun(childId, req.prompt, { providerIdOverride: parent.activeRun?.providerId })
-    return { childId, name: fullName }
+    // 子会话继承父 run 的 provider 选择（可用 providerId 显式覆盖）
+    host.startRun(childId, req.prompt, { providerIdOverride: req.providerId ?? parent.activeRun?.providerId })
+    return { childId, name: fullName, isolation, cwd: childCwd, ...(worktree ? { worktree } : {}) }
   }
 
   effectiveDepth(sessionId: string): number {
@@ -193,6 +226,8 @@ export class AgentTree {
     const host = this.host
     const header = host.store.getSession(sessionId)
     if (!header) throw new Error('未知 session')
+    // 清理策略：归档（retire）保留 worktree 目录与分支（会话可恢复、用户可检查），
+    // 永久删除（Host.deleteSession）才移除 worktree 目录并保留分支 aganto/<id>。
     // 级联归档所有后代（子代理不留在后台继续跑）
     const all = host.store.listSessions(header.projectId)
     const ids = [sessionId]
