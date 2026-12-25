@@ -86,8 +86,7 @@ const host = new Host({ dataDir })
 host.config.saveProviders([{
   id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model',
   thinking: 'off', reasoningPassback: 'always', supportsTools: true,
-  cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false,
-  price: { input: 4, output: 16, cacheHit: 1 },
+  cacheUsageFields: 'none', ignoredParams: [],
 } as any])
 host.config.saveProfiles([{
   id: 'default', name: '默认模式', systemPrompt: '你是 Aganto 测试助手',
