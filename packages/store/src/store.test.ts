@@ -155,3 +155,15 @@ describe('llm.request 逐消息 blob 去重', () => {
     store.close()
   })
 })
+
+describe('二进制 blob', () => {
+  test('blobPut(Uint8Array) → blobGetBytes 字节完整；与文本 blob 共存', () => {
+    const bytes = new Uint8Array([0, 255, 128, 1, 2, 3])
+    const ref = store.blobPut(bytes)
+    expect(store.blobExists(ref)).toBe(true)
+    expect(Buffer.from(store.blobGetBytes(ref))).toEqual(Buffer.from(bytes))
+    const tref = store.blobPut('hello')
+    expect(store.blobGet(tref)).toBe('hello')
+    expect(ref).not.toBe(tref)
+  })
+})

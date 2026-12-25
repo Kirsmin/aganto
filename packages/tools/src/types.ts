@@ -1,13 +1,13 @@
 // Aganto 工具契约类型（docs/CONTRACT.md 第 1 节）
 // 共享类型从 @aganto/schema 导入，禁止手写重复类型。
 // Undo 机制已移除：以 readonly/destructive 表达审批语义。
-import type { ToolIntent } from '@aganto/schema'
+import type { ToolIntent, ToolImageResult } from '@aganto/schema'
 import type { ZodType } from 'zod'
 
 export type { ToolIntent }
 
 export interface ToolResultValue {
-  content: string | { blobRef: string; size: number; preview: string; truncated: true }
+  content: string | { blobRef: string; size: number; preview: string; truncated: true } | ToolImageResult
   isError?: boolean
 }
 
@@ -67,7 +67,7 @@ export interface ToolContext {
   deadlineMs: number // 默认 120_000
   services: {
     fs: FsJournalService
-    blobPut(data: string): Promise<string>
+    blobPut(data: string | Uint8Array): Promise<string>
     blobGet(ref: string): Promise<string>
     markRead(filePath: string): void // Read 成功后调用
     hasRead(filePath: string): boolean // Edit 前检查（session 内）

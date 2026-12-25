@@ -153,3 +153,51 @@ describe('Responses API 流式', () => {
     expect(deltas).toContain('tool-args')
   })
 })
+
+describe('图片多模态发送', () => {
+  test('chat：user 消息 content parts 原样保留（sanitize 白名单不吞数组）', () => {
+    const parts = [
+      { type: 'text', text: '[工具返回的图片]' },
+      { type: 'image_url', image_url: { url: 'aganto-blob:' + 'a'.repeat(64) + ':image/png' } },
+    ]
+    const body = buildRequestBody({ ...base, vision: true } as any, [
+      { role: 'user', content: 'hi' },
+      { role: 'user', content: parts },
+    ], undefined, {}, true)
+    expect(Array.isArray(body.messages[1].content)).toBe(true)
+    expect(body.messages[1].content[1].image_url.url).toContain('aganto-blob:')
+  })
+
+  test('responses：user 图片 parts → input_text / input_image；tool 输出仍为文本', async () => {
+    const { chatToResponsesInput } = await import('./llm.js')
+    const input = chatToResponsesInput([
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '[image] a.png' },
+      { role: 'user', content: [
+        { type: 'text', text: '[工具返回的图片]' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+      ] },
+    ])
+    expect(input[0].type).toBe('function_call')
+    expect(input[1]).toEqual({ type: 'function_call_output', call_id: 'c1', output: '[image] a.png' })
+    expect(input[2].content[0]).toEqual({ type: 'input_text', text: '[工具返回的图片]' })
+    expect(input[2].content[1]).toEqual({ type: 'input_image', image_url: 'data:image/png;base64,AAAA', detail: 'auto' })
+  })
+
+  test('inlineBlobImages：占位 URL → data URL；非占位字符串不动；原对象不被改写', async () => {
+    const { inlineBlobImages } = await import('./llm.js')
+    const ref = 'a'.repeat(64)
+    const body = { messages: [
+      { role: 'user', content: [
+        { type: 'text', text: '看图' },
+        { type: 'image_url', image_url: { url: `aganto-blob:${ref}:image/png` } },
+      ] },
+      { role: 'user', content: 'https://example.com/a.png' },
+    ] }
+    const bytes = new Uint8Array([1, 2, 3])
+    const out = inlineBlobImages(body, (r) => { expect(r).toBe(ref); return bytes })
+    expect(out.messages[0].content[1].image_url.url).toBe('data:image/png;base64,' + Buffer.from(bytes).toString('base64'))
+    expect(out.messages[1].content).toBe('https://example.com/a.png')
+    expect(body.messages[0].content[1].image_url.url).toBe(`aganto-blob:${ref}:image/png`)
+  })
+})

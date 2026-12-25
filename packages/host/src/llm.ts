@@ -96,9 +96,42 @@ export function chatToResponsesInput(messages: any[]): any[] {
       continue
     }
     if (m.role === 'assistant' && !m.content) continue
+    if (Array.isArray(m.content)) {
+      // 多模态 parts（linter 已把图片移到 user 消息）→ Responses input_text / input_image
+      input.push({
+        role: m.role,
+        content: m.content.map((p: any) => p.type === 'image_url'
+          ? { type: 'input_image', image_url: p.image_url.url, detail: 'auto' }
+          : { type: 'input_text', text: p.text ?? '' }),
+      })
+      continue
+    }
     input.push({ role: m.role, content: m.content ?? '' })
   }
   return input
+}
+
+/** 发送前把 aganto-blob: 占位 URL 解析为 data URL（日志/事件仍存占位，保持 blob 去重与瘦身） */
+export function inlineBlobImages(body: any, getBytes: (ref: string) => Uint8Array): any {
+  const walk = (v: any): any => {
+    if (typeof v === 'string') {
+      if (!v.startsWith('aganto-blob:')) return v
+      const rest = v.slice('aganto-blob:'.length)
+      const i = rest.indexOf(':')
+      if (i < 0) return v
+      const ref = rest.slice(0, i)
+      const mediaType = rest.slice(i + 1)
+      return `data:${mediaType};base64,${Buffer.from(getBytes(ref)).toString('base64')}`
+    }
+    if (Array.isArray(v)) return v.map(walk)
+    if (v && typeof v === 'object') {
+      const out: any = {}
+      for (const k of Object.keys(v)) out[k] = walk(v[k])
+      return out
+    }
+    return v
+  }
+  return walk(body)
 }
 
 export function buildResponsesBody(

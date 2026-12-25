@@ -52,9 +52,11 @@ export function makeFsJournal(blobs: Map<string, string>): FsJournalService {
   }
 }
 
-export function putBlob(blobs: Map<string, string>, data: string): string {
-  const ref = `blob_${sha(data)}`
-  blobs.set(ref, data)
+export function putBlob(blobs: Map<string, string>, data: string | Uint8Array): string {
+  // 字节内容以 base64 存入 stub（真实 Store 按原始字节 CAS）
+  const s = typeof data === 'string' ? data : Buffer.from(data).toString('base64')
+  const ref = `blob_${sha(s)}`
+  blobs.set(ref, s)
   return ref
 }
 

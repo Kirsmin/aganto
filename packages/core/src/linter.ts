@@ -1,9 +1,14 @@
 // 投影 Linter：孤儿 tool_call 补合成 result；role 序列校验；
 // thinking+tools 补 reasoning_content:""；reasoning 与 tool_calls 同进同出。
 
+// 多模态 content parts（图片 URL 可为 aganto-blob: 占位，发送前由 host 解析为 data URL）
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } }
+
 export interface OpenAIMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
-  content: string | null
+  content: string | ContentPart[] | null
   reasoning_content?: string
   tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]
   tool_call_id?: string
@@ -16,7 +21,11 @@ export interface LintCapability {
   thinking: boolean
   reasoningPassback: 'always' | 'when-tools' | 'never'
   supportsTools: boolean
+  vision?: boolean // 缺省 false：图片降级为文本占位
 }
+
+export const IMAGE_PLACEHOLDER = '[图片已省略：当前模型不支持视觉输入]'
+export const TOOL_IMAGE_NOTE = '[工具返回了图片，见下一条消息]'
 
 export const SYNTHETIC_RESULT = '[synthetic] 工具未返回结果（中断或崩溃），结果未知。'
 
@@ -67,6 +76,41 @@ export function lintMessages(input: OpenAIMessage[], cap: LintCapability): OpenA
       delete m.reasoning_content
     }
   }
+  return applyVisionRules(out, cap.vision === true)
+}
+
+/** 图片降级/提取：无 vision → 文本占位；有 vision → 图片从 tool 消息抽出，紧跟 tool 块后以 user 消息发送
+ *（Chat Completions 方言的 tool 消息不接受图片 content parts；Responses 的 function_call_output 同样只收文本） */
+function applyVisionRules(msgs: OpenAIMessage[], vision: boolean): OpenAIMessage[] {
+  if (!vision) {
+    return msgs.map((m) => Array.isArray(m.content)
+      ? { ...m, content: m.content.map((p) => p.type === 'text' ? p.text : IMAGE_PLACEHOLDER).join('\n') }
+      : m)
+  }
+  const out: OpenAIMessage[] = []
+  let pending: ContentPart[] = []
+  let pendingSeq: number | undefined
+  const flush = () => {
+    if (!pending.length) return
+    out.push({ role: 'user', content: [{ type: 'text', text: '[工具返回的图片]' }, ...pending], _seq: pendingSeq })
+    pending = []
+  }
+  for (const m of msgs) {
+    if (m.role === 'tool' && Array.isArray(m.content)) {
+      const texts: string[] = []
+      let hadImage = false
+      for (const p of m.content) {
+        if (p.type === 'text') texts.push(p.text)
+        else { pending.push(p); pendingSeq = m._seq; hadImage = true }
+      }
+      if (hadImage) texts.push(TOOL_IMAGE_NOTE)
+      out.push({ ...m, content: texts.join('\n') })
+    } else {
+      flush()
+      out.push(m)
+    }
+  }
+  flush()
   return out
 }
 

@@ -11,7 +11,7 @@ import { Folder, seedEvents, renderContext, emptyProjection, type SessionProject
 import { createBuiltinTools, type ToolDef, type ToolContext, type FileOpMeta, type ToolResultValue } from '@aganto/tools'
 import { Config } from './settings.js'
 import { makeFsService, scanIntent, resultEntries, hashBytes } from './fsjournal.js'
-import { buildRequestBody, streamChat, type ChatTool } from './llm.js'
+import { buildRequestBody, inlineBlobImages, streamChat, type ChatTool } from './llm.js'
 import { evaluatePlan, memoryCovers, rememberPlan, memoryKeysOf, modifiedPlanWithinBounds } from './gate.js'
 import { PluginSupervisor } from './plugins.js'
 
@@ -455,12 +455,14 @@ export class Host {
           const thinking = provider.thinking !== 'off'
           const rendered = renderContext(events, {
             systemPrompt: this.systemPromptFor(sessionId, profile),
-            capability: { thinking, reasoningPassback: provider.reasoningPassback, supportsTools: provider.supportsTools },
+            capability: { thinking, reasoningPassback: provider.reasoningPassback, supportsTools: provider.supportsTools, vision: provider.vision },
             toolVersions: Object.fromEntries((rt.pinnedTools ?? []).map((t) => [t.name, t.version])),
             modelParams: { model: provider.model, ...profile.params, thinking: provider.thinking },
           })
           const tools = this.chatTools(sessionId)
           const body = buildRequestBody(provider, rendered.messages, tools.length ? tools : undefined, profile.params, true)
+          // 发送体：图片占位 → data URL（日志仍存占位，保持逐消息去重）
+          const sendBody = inlineBlobImages(body, (ref) => this.store.blobGetBytes(ref))
           // 存储瘦身：逐消息 CAS 去重（相同消息跨 step 共享 blob）
           const rawForLog = {
             ...body,
@@ -472,7 +474,7 @@ export class Host {
             } : {}),
           }
           this.commit([{ t: 'llm.request', ...base, payload: { ctxHash: rendered.ctxHash, model: provider.model, raw: rawForLog } }])
-          const result = await streamChat(provider, body, active.abort.signal, {
+          const result = await streamChat(provider, sendBody, active.abort.signal, {
             onDelta: (kind, textDelta, callId) => this.broadcast({ type: 'delta', sessionId, runId, kind, text: textDelta, callId }),
             onRetry: (info) => this.broadcast({ type: 'llm-retry', sessionId, runId, ...info }),
           }, this.retryDelays)
@@ -731,7 +733,7 @@ export class Host {
             const r = await this.supervisor.call(ht.plugin!.id, ht.plugin!.tool, item.argv, ac.signal, deadlineMs)
             value = { content: r.content, isError: r.isError }
           }
-          if (value.isError) { outcome = 'error'; error = truncateError(typeof value.content === 'string' ? value.content : value.content.preview) }
+          if (value.isError) { outcome = 'error'; error = truncateError(typeof value.content === 'string' ? value.content : 'preview' in value.content ? value.content.preview : `[image ${value.content.mediaType}]`) }
           else {
             result = typeof value.content === 'string' && value.content.length > 30000
               ? { blobRef: this.store.blobPut(value.content), size: value.content.length, preview: value.content.slice(0, 2000), truncated: true }

@@ -101,6 +101,15 @@ export function isBlob(result: any): boolean {
   return !!result && typeof result === 'object' && result.truncated === true && !!result.blobRef
 }
 
+// 工具结果是否为图片（Read 图片 / 多模态）
+export function isImageResult(result: any): boolean {
+  return !!result && typeof result === 'object' && result.kind === 'image' && !!result.blobRef
+}
+
+export function blobImageSrc(result: any): string {
+  return `/api/blob-image/${encodeURIComponent(result.blobRef)}?mime=${encodeURIComponent(result.mediaType || 'image/png')}`
+}
+
 // ---------- 面向用户的文案映射 ----------
 export const PERMISSION_OPTIONS = [
   { id: 'manual', label: '逐步确认', short: '每次操作均需确认', desc: '每次修改文件或执行命令前，都先征得你的同意。' },

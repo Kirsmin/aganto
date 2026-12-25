@@ -8,7 +8,7 @@ import { api } from '../api'
 import { openSession, createSession, retireSession, refreshProjectUsage, refreshContextEstimate, setPermission, startNewSession } from '../actions'
 import {
   fmtTok, fmtDur, fmtTime, fmtDate, pct, oneLine, argSummary, respText, respReasoning,
-  sysText, sysKind, showTip, hideTip, diffLines, isBlob,
+  sysText, sysKind, showTip, hideTip, diffLines, isBlob, isImageResult, blobImageSrc,
   toolLabel, stopReasonLabel, TOOL_OUTCOME_LABELS, itemKindLabel, QUEUE_MODE_LABELS,
   PERMISSION_OPTIONS, permissionLabel, translateGateReason,
 } from '../utils'
@@ -66,8 +66,13 @@ function toolResultText(t: ToolPair): string {
   const r = t.finished?.payload?.result
   if (r == null) return ''
   if (typeof r === 'string') return r
+  if (isImageResult(r)) return `${r.path || ''} · ${r.mediaType} · ${fmtTok(r.size)}B`
   if (isBlob(r)) return blobs[r.blobRef] ?? r.preview
   return String(r)
+}
+function toolImage(t: ToolPair): any | null {
+  const r = t.finished?.payload?.result
+  return isImageResult(r) ? r : null
 }
 function toolBlobRef(t: ToolPair): string {
   const r = t.finished?.payload?.result
@@ -648,7 +653,11 @@ function sysVisible(ev: any): boolean {
                                 {{ loading['b' + toolBlobRef(t)] ? '加载中…' : '加载完整结果' }}
                               </button>
                             </div>
-                            <pre v-if="toolResultText(t)">{{ toolResultText(t) }}</pre>
+                            <div v-if="toolImage(t)" class="tool-image">
+                              <img :src="blobImageSrc(toolImage(t))" :alt="toolImage(t).path || '工具返回图片'" loading="lazy" />
+                              <div class="tool-image-meta mono">{{ toolResultText(t) }}</div>
+                            </div>
+                            <pre v-else-if="toolResultText(t)">{{ toolResultText(t) }}</pre>
                             <pre v-if="t.finished?.payload?.error" class="err">{{ t.finished.payload.error }}</pre>
                             <div v-if="!toolResultText(t) && !t.finished?.payload?.error" class="tool-panel-empty">无输出</div>
                           </div>
