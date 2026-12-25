@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { buildRequestBody, chatToResponsesInput, isOpenAIReasoningModel, parseRetryAfterMs, parseUsage, sleepAbortable, streamChat } from './llm.js'
+import { buildRequestBody, chatToResponsesInput, parseRetryAfterMs, parseUsage, sleepAbortable, streamChat, applyProviderTier } from './llm.js'
 import { mockProvider } from './mock-provider.js'
 import type { ProviderProfile } from '@aganto/schema'
 
@@ -41,29 +41,75 @@ describe('capability 硬规则', () => {
     expect(parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 200, completion_tokens: 5, cache_read_input_tokens: 64 }).cacheHitTokens).toBe(64)
   })
 
-  test('reasoning_effort：gpt-5/o 系列 thinking≠off 发送；max→high；max_completion_tokens', () => {
-    const body = buildRequestBody({ ...base, model: 'gpt-5-mini', thinking: 'max' }, [], undefined, {}, true)
-    expect(body.reasoning_effort).toBe('high')
-    expect(body.temperature).toBeUndefined()
-    const body2 = buildRequestBody({ ...base, model: 'o3', thinking: 'medium', defaultMaxTokens: 9000 }, [], undefined, {}, true)
-    expect(body2.reasoning_effort).toBe('medium')
-    expect(body2.max_completion_tokens).toBe(9000)
-    expect(body2.max_tokens).toBeUndefined()
-    // 非推理模型不发 reasoning_effort；默认输出上限生效
-    const body3 = buildRequestBody({ ...base, model: 'deepseek-chat', thinking: 'high', defaultMaxTokens: 8192 }, [], undefined, {}, true)
-    expect(body3.reasoning_effort).toBeUndefined()
-    expect(body3.max_tokens).toBe(8192)
+  test('thinking 映射完全由用户配置决定（无厂商预设/按模型名硬编码）', () => {
+    const configured: ProviderProfile = {
+      ...base, model: 'any-model', thinking: 'high', defaultMaxTokens: 9000,
+      maxTokensParam: 'max_completion_tokens',
+      thinkingOn: { reasoning_effort: 'high', enable_thinking: true },
+      thinkingOff: { enable_thinking: false },
+      extraBody: { custom_field: 42 },
+    }
+    const on = buildRequestBody(configured, [], undefined, {}, true)
+    expect(on.reasoning_effort).toBe('high')
+    expect(on.enable_thinking).toBe(true)
+    expect(on.custom_field).toBe(42)
+    expect(on.max_completion_tokens).toBe(9000)
+    expect(on.max_tokens).toBeUndefined()
+    expect(on.temperature).toBeUndefined()
+    const off = buildRequestBody({ ...configured, thinking: 'off' }, [], undefined, { temperature: 0.2 }, true)
+    expect(off.enable_thinking).toBe(false)
+    expect(off.reasoning_effort).toBeUndefined()
+    expect(off.custom_field).toBe(42)
+    expect(off.temperature).toBe(0.2)
+    // 未配置时绝不按模型名自动塞 reasoning_effort / max_completion_tokens（gpt-5 也只是普通模型）
+    const plain = buildRequestBody({ ...base, model: 'gpt-5', thinking: 'high', defaultMaxTokens: 100 }, [], undefined, {}, true)
+    expect(plain.reasoning_effort).toBeUndefined()
+    expect(plain.max_tokens).toBe(100)
+    expect(plain.max_completion_tokens).toBeUndefined()
+    // ignoredParams 最后生效（可剔除用户额外字段）
+    const ign = buildRequestBody({ ...configured, ignoredParams: ['reasoning_effort'] }, [], undefined, {}, true)
+    expect(ign.reasoning_effort).toBeUndefined()
+    // reasoningPassback=never 才剔除历史 reasoning_content；其余保留由用户/ provider 决定
+    const msgs = [{ role: 'assistant', content: '', reasoning_content: 'r', _seq: 1 }]
+    expect(buildRequestBody({ ...base, reasoningPassback: 'never' }, msgs, undefined, {}, true).messages[0].reasoning_content).toBeUndefined()
+    expect(buildRequestBody({ ...base, reasoningPassback: 'always' }, msgs, undefined, {}, true).messages[0].reasoning_content).toBe('r')
   })
 
-  test('Responses API：input 转换 + reasoning.effort + 工具形状', () => {
+  test('用户自定义模型档位：覆盖 model / thinking / maxTokens（未知档位不生效）', () => {
+    const p: ProviderProfile = {
+      ...base, model: 'base-model', thinking: 'off', defaultMaxTokens: 1000,
+      tiers: [
+        { name: 'fast', model: 'small-model', thinking: 'off', maxTokens: 512 },
+        { name: 'deep', model: 'big-model', thinking: 'high' },
+      ],
+    }
+    const fast = applyProviderTier(p, 'fast')
+    expect(fast.model).toBe('small-model')
+    expect(fast.thinking).toBe('off')
+    expect(fast.defaultMaxTokens).toBe(512)
+    const deep = applyProviderTier(p, 'deep')
+    expect(deep.model).toBe('big-model')
+    expect(deep.thinking).toBe('high')
+    expect(deep.defaultMaxTokens).toBe(1000)
+    expect(applyProviderTier(p, 'missing')).toBe(p)
+    expect(applyProviderTier(p, undefined)).toBe(p)
+    const body = buildRequestBody({ ...deep, thinkingOn: { reasoning_effort: 'high' } }, [], undefined, {}, true)
+    expect(body.model).toBe('big-model')
+    expect(body.reasoning_effort).toBe('high')
+  })
+
+  test('Responses API：input 转换 + 用户配置 thinkingOn 映射 + 工具形状', () => {
     const msgs = [
       { role: 'system', content: 'sys' },
       { role: 'user', content: 'hi' },
       { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }], responses_items: [{ type: 'reasoning', id: 'rs1', encrypted_content: 'x' }] },
       { role: 'tool', tool_call_id: 'c1', content: 'ok' },
     ]
-    const body = buildRequestBody({ ...base, apiStyle: 'responses', model: 'gpt-5', thinking: 'high' }, msgs,
-      [{ type: 'function', function: { name: 'Read', description: 'd', parameters: {} } }], {}, true)
+    const body = buildRequestBody({
+      ...base, apiStyle: 'responses', model: 'any-model', thinking: 'high',
+      thinkingOn: { reasoning: { effort: 'high' }, include: ['reasoning.encrypted_content'] },
+      thinkingOff: { reasoning: { effort: 'none' } },
+    }, msgs, [{ type: 'function', function: { name: 'Read', description: 'd', parameters: {} } }], {}, true)
     expect(body.store).toBe(false)
     expect(body.reasoning).toEqual({ effort: 'high' })
     expect(body.include).toContain('reasoning.encrypted_content')
@@ -71,6 +117,13 @@ describe('capability 硬规则', () => {
     expect(body.input.some((i: any) => i.type === 'function_call' && i.call_id === 'c1')).toBe(true)
     expect(body.input.some((i: any) => i.type === 'function_call_output' && i.call_id === 'c1')).toBe(true)
     expect(body.tools[0]).toEqual({ type: 'function', name: 'Read', description: 'd', parameters: {}, strict: false })
+    // 未配置 thinkingOn 时不自动生成 reasoning/include（无厂商硬编码）
+    const plain = buildRequestBody({ ...base, apiStyle: 'responses', model: 'gpt-5', thinking: 'high' }, [{ role: 'user', content: 'hi' }], undefined, {}, true)
+    expect(plain.reasoning).toBeUndefined()
+    expect(plain.include).toBeUndefined()
+    const off = buildRequestBody({ ...base, apiStyle: 'responses', thinking: 'off', thinkingOff: { reasoning: { effort: 'none' } } }, [{ role: 'user', content: 'hi' }], undefined, {}, true)
+    expect(off.reasoning).toEqual({ effort: 'none' })
+    expect(buildRequestBody({ ...base, apiStyle: 'responses', defaultMaxTokens: 500 }, [], undefined, {}, false).max_output_tokens).toBe(500)
   })
 
   test('重试可视化：onRetry 收到 attempt/delay/error', async () => {
@@ -207,12 +260,6 @@ describe('图片多模态发送', () => {
 })
 
 describe('协议与流式回归', () => {
-  test('isOpenAIReasoningModel 支持 provider 前缀', () => {
-    expect(isOpenAIReasoningModel('gpt-5')).toBe(true)
-    expect(isOpenAIReasoningModel('openai/gpt-5')).toBe(true)
-    expect(isOpenAIReasoningModel('azure/o3')).toBe(true)
-    expect(isOpenAIReasoningModel('gpt-4o')).toBe(false)
-  })
   test('parseRetryAfterMs：秒数与 HTTP 日期', () => {
     expect(parseRetryAfterMs('5')).toBe(5000)
     const now = Date.parse('2024-01-01T00:00:00Z')

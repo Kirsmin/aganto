@@ -6,7 +6,7 @@ export const ProviderProfile = z.object({
   baseURL: z.string(),
   apiKey: z.string(),
   model: z.string(),
-  // thinking 档位 → reasoning_effort（low/medium/high；max 映射为 high）
+  // thinking 档位：仅作为用户自定义映射的开关（不内置任何厂商预设/方言判断）
   thinking: z.enum(['off', 'low', 'medium', 'high', 'max']).default('off'),
   reasoningPassback: z.enum(['always', 'when-tools', 'never']).default('always'),
   supportsTools: z.boolean().default(true),
@@ -19,35 +19,26 @@ export const ProviderProfile = z.object({
   // 企业网关可选：自定义请求头 / URL query（如 api-version）
   headers: z.record(z.string(), z.string()).optional(),
   query: z.record(z.string(), z.string()).optional(),
-  // 上下文窗口（token），用于 UI 占用提示（自动 compact 暂未实现）
+  // 用户自定义请求体字段（完全由用户按服务商文档填写；不内置厂商方言预设）：
+  //  - extraBody 始终合并；thinking !== 'off' 时合并 thinkingOn；关闭时合并 thinkingOff
+  extraBody: z.record(z.string(), z.any()).optional(),
+  thinkingOn: z.record(z.string(), z.any()).optional(),
+  thinkingOff: z.record(z.string(), z.any()).optional(),
+  // 输出上限字段名（聊天默认 max_tokens；Responses 默认 max_output_tokens）
+  maxTokensParam: z.string().optional(),
+  // 用户自定义模型档位（可增删；不内置预设）：每个档位可覆盖 model / thinking / maxTokens
+  tiers: z.array(z.object({
+    name: z.string(),
+    model: z.string(),
+    thinking: z.enum(['off', 'low', 'medium', 'high', 'max']).optional(),
+    maxTokens: z.number().int().positive().optional(),
+  })).optional(),
+  // 上下文窗口（token），用于 UI 占用提示与自动压缩预算
   contextWindow: z.number().int().positive().optional(),
   // 未显式配置 maxTokens 时的默认输出上限（避免长 tool_call 被截断）
   defaultMaxTokens: z.number().int().positive().optional(),
 })
 export type ProviderProfile = z.infer<typeof ProviderProfile>
-
-export const PROVIDER_PRESETS: Record<string, Partial<ProviderProfile>> = {
-  deepseek: {
-    baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat',
-    cacheUsageFields: 'deepseek', reasoningPassback: 'never',
-    defaultMaxTokens: 8192, contextWindow: 128_000,
-  },
-  openai: {
-    baseURL: 'https://api.openai.com/v1', model: 'gpt-4o',
-    cacheUsageFields: 'openai', reasoningPassback: 'when-tools', vision: true,
-    defaultMaxTokens: 16_384, contextWindow: 128_000,
-  },
-  kimi: {
-    baseURL: 'https://api.moonshot.cn/v1', model: 'kimi-latest',
-    cacheUsageFields: 'openai', reasoningPassback: 'never', vision: true,
-    defaultMaxTokens: 4096, contextWindow: 128_000,
-  },
-  qwen: {
-    baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-max',
-    cacheUsageFields: 'openai', reasoningPassback: 'never',
-    defaultMaxTokens: 8192, contextWindow: 32_768,
-  },
-}
 
 // ---------- Profile / 工作模式 ----------
 export const WorkProfile = z.object({
@@ -56,6 +47,8 @@ export const WorkProfile = z.object({
   systemPrompt: z.string(),
   tools: z.array(z.string()), // 工具名列表
   providerId: z.string(),
+  // 可选：使用模型服务上自定义的档位名（见 ProviderProfile.tiers）
+  tier: z.string().optional(),
   // 是否注入 AGENTS.md 项目约定文件到系统环境上下文（默认开启，向后兼容）
   injectAgentsMd: z.boolean().default(true),
   params: z.object({

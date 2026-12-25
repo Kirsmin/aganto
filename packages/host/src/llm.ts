@@ -25,18 +25,6 @@ export interface StreamHooks {
 const RETRY_DELAYS = [2000, 5000, 15000, 30000, 60000]
 const STREAM_IDLE_MS = 90_000 // 看门狗：90s 无任何字节视为挂死
 
-/** OpenAI 推理模型（o 系列 / gpt-5）：接受 reasoning_effort，用 max_completion_tokens，拒绝 temperature */
-export function isOpenAIReasoningModel(model: string): boolean {
-  // 兼容中转站/网关常见前缀：openai/gpt-5、azure/o3 等
-  const name = model.split('/').pop() ?? model
-  return /^(o[1-9]|gpt-5)/i.test(name)
-}
-
-/** thinking 档位 → reasoning_effort（max 映射 high） */
-export function effortOf(thinking: ProviderProfile['thinking']): 'low' | 'medium' | 'high' {
-  return thinking === 'max' ? 'high' : thinking === 'off' ? 'low' : thinking
-}
-
 /** chat 消息白名单清洗（防止内部字段泄漏给 provider） */
 function sanitizeChatMessages(messages: any[]): any[] {
   return messages.map((m) => {
@@ -49,37 +37,39 @@ function sanitizeChatMessages(messages: any[]): any[] {
   })
 }
 
-/** capability 硬规则 + ignoredParams；按 apiStyle 分发 */
+/** 用户自定义请求体字段合并：extraBody（始终）→ thinkingOn/thinkingOff（按 thinking）→ ignoredParams 剔除 */
+function applyUserBodyConfig(profile: ProviderProfile, body: any, thinking: boolean): any {
+  if (profile.extraBody && typeof profile.extraBody === 'object') Object.assign(body, profile.extraBody)
+  const map = thinking ? profile.thinkingOn : profile.thinkingOff
+  if (map && typeof map === 'object') Object.assign(body, map)
+  for (const k of profile.ignoredParams) delete body[k]
+  return body
+}
+
+/** 按用户配置构建请求体；thinking 字段映射完全由 thinkingOn/thinkingOff/extraBody 决定（无厂商预设/硬编码） */
 export function buildRequestBody(
   profile: ProviderProfile, messages: any[], tools: ChatTool[] | undefined,
   params: { temperature?: number; maxTokens?: number }, stream: boolean,
 ): any {
   if (profile.apiStyle === 'responses') return buildResponsesBody(profile, messages, tools, params, stream)
   const cleaned = sanitizeChatMessages(messages)
-  // 官方 OpenAI Chat Completions 不接受 reasoning_content 输入字段；仅 DeepSeek/Moonshot 等方言保留
-  const keepReasoningField = profile.cacheUsageFields === 'deepseek' || /deepseek|moonshot|kimi|glm|qwen/i.test(profile.model)
-  if (!keepReasoningField) for (const m of cleaned) delete m.reasoning_content
+  // reasoning 内容回传由用户配置的 reasoningPassback 决定（never 时剔除，其余保留）
+  if (profile.reasoningPassback === 'never') for (const m of cleaned) delete m.reasoning_content
   const body: any = { model: profile.model, messages: cleaned, stream }
   if (stream) body.stream_options = { include_usage: true }
   const thinking = profile.thinking !== 'off'
-  const reasoningModel = isOpenAIReasoningModel(profile.model)
-  if (!thinking && !reasoningModel && params.temperature !== undefined) body.temperature = params.temperature
+  if (!thinking && params.temperature !== undefined) body.temperature = params.temperature
   const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
-  if (maxTokens !== undefined) {
-    if (reasoningModel) body.max_completion_tokens = maxTokens
-    else body.max_tokens = maxTokens
-  }
-  if (reasoningModel) body.reasoning_effort = thinking ? effortOf(profile.thinking) : effortOf('off')
+  if (maxTokens !== undefined) body[profile.maxTokensParam ?? 'max_tokens'] = maxTokens
   if (tools?.length && profile.supportsTools) {
     body.tools = tools
     body.tool_choice = 'auto'
   }
-  // thinking 下采样参数静默失效（不发送）；ignoredParams 一律剔除
-  for (const k of profile.ignoredParams) delete body[k]
-  if (thinking || reasoningModel) {
+  // thinking 下不发送采样参数（用户可在 extraBody / thinkingOn 中显式覆盖）
+  if (thinking) {
     delete body.temperature; delete body.presence_penalty; delete body.frequency_penalty
   }
-  return body
+  return applyUserBodyConfig(profile, body, thinking)
 }
 
 /** chat 消息序列 → Responses API input items（保留原始 responses_items 的交错顺序） */
@@ -164,22 +154,27 @@ export function buildResponsesBody(
     store: false,
   }
   const thinking = profile.thinking !== 'off'
-  if (thinking) {
-    body.reasoning = { effort: effortOf(profile.thinking) }
-    body.include = ['reasoning.encrypted_content']
-  } else if (isOpenAIReasoningModel(profile.model)) {
-    body.reasoning = { effort: effortOf('off') }
-  } else if (params.temperature !== undefined) {
-    body.temperature = params.temperature
-  }
+  if (!thinking && params.temperature !== undefined) body.temperature = params.temperature
   const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
-  if (maxTokens !== undefined) body.max_output_tokens = maxTokens
+  if (maxTokens !== undefined) body[profile.maxTokensParam ?? 'max_output_tokens'] = maxTokens
   if (tools?.length && profile.supportsTools) {
     body.tools = tools.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters, strict: false }))
     body.tool_choice = 'auto'
   }
-  for (const k of profile.ignoredParams) delete body[k]
-  return body
+  return applyUserBodyConfig(profile, body, thinking)
+}
+
+/** 应用用户自定义模型档位（不内置档位预设）：覆盖 model / thinking / defaultMaxTokens */
+export function applyProviderTier(profile: ProviderProfile, tierName?: string | null): ProviderProfile {
+  if (!tierName) return profile
+  const tier = profile.tiers?.find((t) => t.name === tierName)
+  if (!tier) return profile
+  return {
+    ...profile,
+    model: tier.model || profile.model,
+    thinking: tier.thinking ?? profile.thinking,
+    ...(tier.maxTokens != null ? { defaultMaxTokens: tier.maxTokens } : {}),
+  }
 }
 
 /** usage 三计数：input / output / cacheHit / cacheMiss；缓存字段优先按配置读取，并自动兼容常见变体 */
@@ -595,7 +590,9 @@ export async function probeProvider(profile: ProviderProfile): Promise<{ ok: boo
       lines.push(`reasoning_content: ${m?.reasoning_content !== undefined ? '支持' : '无'}`)
       lines.push(`usage: ${JSON.stringify(j.usage ?? {})}`)
     }
-    if (isOpenAIReasoningModel(profile.model)) lines.push(`推理模型：reasoning_effort=${effortOf(profile.thinking === 'off' ? 'low' : profile.thinking)}（thinking≠off 时发送）`)
+    if (profile.thinking !== 'off' || profile.thinkingOn || profile.thinkingOff || profile.extraBody) {
+      lines.push(`thinking 配置：${profile.thinking}（请求体附加字段由用户配置 thinkingOn/thinkingOff/extraBody 决定）`)
+    }
     return { ok: true, report: lines.join('\n') }
     } finally { clearTimeout(timer) }
   } catch (err: any) {

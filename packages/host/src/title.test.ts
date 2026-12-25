@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { Host } from './host.js'
 import { mockProvider, waitFor } from './mock-provider.js'
-import { cleanTitle, fallbackTitle, titleInput, TITLE_MAX_CHARS } from './title.js'
+import { cleanTitle, fallbackTitle, titleInput, TITLE_MAX_CHARS, TITLE_MAX_TOKENS } from './title.js'
 import { Store } from '@aganto/store'
 import type { Project, SessionHeader } from '@aganto/schema'
 
@@ -72,6 +72,27 @@ describe('自动生成标题', () => {
     // 模型返回后替换为更简洁的标题
     await waitFor(() => host.store.getSession('s1')?.name === '修复登录超时')
     expect(host.store.getSession('s1')?.name).toBe('修复登录超时')
+  })
+
+  test('标题生成强制关闭 thinking + 低预算：不发送 thinkingOn 字段，应用 thinkingOff', async () => {
+    const { host, mock } = setup('', (body) => body.stream === false ? { content: '标题' } : { content: 'ok' })
+    host.config.saveProviders([{
+      id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'reasoning-model',
+      thinking: 'high', reasoningPassback: 'always', supportsTools: true,
+      cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat',
+      defaultMaxTokens: 8000,
+      thinkingOn: { reasoning_effort: 'high', enable_thinking: true },
+      thinkingOff: { enable_thinking: false },
+      extraBody: { custom_flag: 1 },
+    } as any])
+    const t = await host.titleGen.generate('mock', '用户消息')
+    expect(t).toBe('标题')
+    const req = mock.requests.find((r: any) => r.stream === false)!
+    expect(req.reasoning_effort).toBeUndefined() // thinkingOn 不生效
+    expect(req.enable_thinking).toBe(false) // thinkingOff 生效
+    expect(req.custom_flag).toBe(1)
+    expect(req.max_tokens).toBe(TITLE_MAX_TOKENS)
+    expect(req.temperature).toBeUndefined()
   })
 
   test('未配置可用模型时保留兜底标题，不会停留在空名', async () => {

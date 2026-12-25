@@ -1,8 +1,9 @@
 import {
   Settings, DEFAULT_SETTINGS, ProviderProfile, WorkProfile, DEFAULT_PROFILE,
-  PluginManifest, PROVIDER_PRESETS,
+  PluginManifest,
 } from '@aganto/schema'
 import type { Store } from '@aganto/store'
+import { applyProviderTier } from './llm.js'
 
 /** 解析结果缓存：settings/providers/profiles 高频读取，避免每次 zod 全量 parse */
 export class Config {
@@ -68,5 +69,9 @@ export class Config {
     this.store.kvSet(key, prev * 0.7 + ratio * 0.3)
   }
 
-  preset(name: string): Partial<ProviderProfile> | null { return PROVIDER_PRESETS[name] ?? null }
+  /** 解析工作模式使用的 provider：应用用户自定义档位（model / thinking / maxTokens 覆盖） */
+  providerForProfile(profile: WorkProfile): ProviderProfile | null {
+    const provider = this.provider(profile.providerId)
+    return provider ? applyProviderTier(provider, profile.tier) : null
+  }
 }

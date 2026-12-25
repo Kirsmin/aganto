@@ -364,7 +364,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   // ---------- 上下文编辑 / 报价 / 分叉 ----------
   const renderEventsFor = (sessionId: string, events: Event[]) => {
     const profile = host.profileFor(sessionId)
-    const provider = host.config.provider(profile.providerId)
+    const provider = host.config.providerForProfile(profile)
     const rt = host.runtime(sessionId)
     return renderContext(events, {
       systemPrompt: host.systemPromptFor(sessionId, profile),
@@ -386,7 +386,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const events = host.store.sessionEvents(id)
     const r = renderEventsFor(id, events)
     const profile = host.profileFor(id)
-    const provider = host.config.provider(profile.providerId)
+    const provider = host.config.providerForProfile(profile)
     const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
     return c.json({
       estimateTokens: Math.round(r.estimateTokens * calib),
@@ -454,7 +454,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     let removedCount = 0
     for (const m of baseMessages(events)) if (!curSeqs.has(m._seq)) removedCount++
     const profile = host.profileFor(id)
-    const provider = host.config.provider(profile.providerId)
+    const provider = host.config.providerForProfile(profile)
     return c.json({
       messages: r.anchored, ctxHash: r.ctxHash, estimateTokens: r.estimateTokens,
       contextWindow: provider?.contextWindow ?? 0,
@@ -497,7 +497,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
     const events = host.store.sessionEvents(sessionId)
     const profile = host.profileFor(sessionId)
-    const provider = host.config.provider(profile.providerId)
+    const provider = host.config.providerForProfile(profile)
     const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
     // 基准与虚拟应用都走完整 renderContext（含 system prompt / lint / 预算），保证差值可比
     const baseTokens = Math.round(renderEventsFor(sessionId, events).estimateTokens * calib)
