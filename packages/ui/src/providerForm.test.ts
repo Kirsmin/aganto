@@ -25,3 +25,29 @@ describe('模型服务自定义 headers / query 表单', () => {
     expect(JSON.parse(formatJsonObject({ a: 1 }))).toEqual({ a: 1 })
   })
 })
+
+import { normTiers, serializeTiers, tierErrors } from './providerForm'
+
+describe('用户自定义模型档位表单', () => {
+  test('norm/serialize 往返；空 thinking / maxTokens 不写入', () => {
+    const rows = normTiers([
+      { name: 'fast', model: 'small', thinking: 'off', maxTokens: 512 },
+      { name: 'deep', model: 'big' },
+    ])
+    expect(rows[1]).toEqual({ name: 'deep', model: 'big', thinking: '', maxTokens: '' })
+    expect(serializeTiers(rows)).toEqual([
+      { name: 'fast', model: 'small', thinking: 'off', maxTokens: 512 },
+      { name: 'deep', model: 'big' },
+    ])
+  })
+
+  test('校验：空名/重名/空模型/非法 maxTokens', () => {
+    expect(tierErrors([{ name: 'a', model: 'm', thinking: '', maxTokens: '' }])).toEqual([])
+    const errs = tierErrors([
+      { name: '', model: 'm', thinking: '', maxTokens: '' },
+      { name: 'a', model: '', thinking: '', maxTokens: '' },
+      { name: 'a', model: 'm', thinking: '', maxTokens: 1.5 },
+    ])
+    expect(errs.length).toBe(4)
+  })
+})

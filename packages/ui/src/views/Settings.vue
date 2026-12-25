@@ -8,7 +8,7 @@ import {
   fmtDate, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, PASSBACK_OPTIONS,
   CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
 } from '../utils'
-import { parseKeyValueLines, formatKeyValueLines } from '../providerForm'
+import { parseKeyValueLines, formatKeyValueLines, parseJsonObject, formatJsonObject, normTiers, serializeTiers, tierErrors, type TierRow } from '../providerForm'
 import { normPlugin, serializePlugins, type PluginFormRow } from '../pluginForm'
 import { colorScheme, applyScheme, fontScale, applyFontScale, type ColorScheme, type FontScale } from '../theme'
 import Icon from '../components/Icon.vue'
@@ -42,6 +42,8 @@ interface PRow {
   contextWindow: any; defaultMaxTokens: any
   ignored: string
   headers: string; query: string
+  extraBody: string; thinkingOn: string; thinkingOff: string; maxTokensParam: string
+  tiers: TierRow[]
   _new: boolean; _open: boolean; _probe: { ok: boolean; report: string } | null
   /** 服务端回传的掩码（****xxxx），仅用于占位显示，不作为输入值绑回 */
   _keyMask: string
@@ -50,6 +52,7 @@ interface PRow {
 }
 interface ProfRow {
   id: string; name: string; systemPrompt: string; tools: string[]; providerId: string
+  tier?: string
   injectAgentsMd: boolean
   params: { temperature?: any; maxTokens?: any }; _new: boolean
 }
@@ -79,6 +82,9 @@ function normProvider(p: any): PRow {
     ignored: [...(p.ignoredParams || [])].join(', '),
     headers: formatKeyValueLines(p.headers && typeof p.headers === 'object' ? p.headers : {}),
     query: formatKeyValueLines(p.query && typeof p.query === 'object' ? p.query : {}),
+    extraBody: formatJsonObject(p.extraBody), thinkingOn: formatJsonObject(p.thinkingOn), thinkingOff: formatJsonObject(p.thinkingOff),
+    maxTokensParam: p.maxTokensParam ?? '',
+    tiers: normTiers(p.tiers),
     _new: false, _open: false, _probe: null,
     _keyMask: /^\*\*\*\*/.test(key) ? key : (key ? `****${key.slice(-4)}` : ''),
     _keyDirty: !/^\*\*\*\*/.test(key),
@@ -99,6 +105,11 @@ function serializeProvider(p: PRow) {
     ignoredParams: p.ignored.split(',').map(s => s.trim()).filter(Boolean),
     ...(Object.keys(headers).length ? { headers } : {}),
     ...(Object.keys(query).length ? { query } : {}),
+    ...(parseJsonObject(p.extraBody).ok && Object.keys(parseJsonObject(p.extraBody).value || {}).length ? { extraBody: parseJsonObject(p.extraBody).value } : {}),
+    ...(parseJsonObject(p.thinkingOn).ok && Object.keys(parseJsonObject(p.thinkingOn).value || {}).length ? { thinkingOn: parseJsonObject(p.thinkingOn).value } : {}),
+    ...(parseJsonObject(p.thinkingOff).ok && Object.keys(parseJsonObject(p.thinkingOff).value || {}).length ? { thinkingOff: parseJsonObject(p.thinkingOff).value } : {}),
+    ...(p.maxTokensParam.trim() ? { maxTokensParam: p.maxTokensParam.trim() } : {}),
+    ...(p.tiers.length ? { tiers: serializeTiers(p.tiers) } : {}),
   }
 }
 function forSaveProvider(p: PRow) { return serializeProvider(p) }
@@ -129,6 +140,11 @@ function validateAll(): string[] {
     if (h.errors.length) errs.push(`${tag}：自定义请求头 ${h.errors[0]}`)
     const q = parseKeyValueLines(p.query)
     if (q.errors.length) errs.push(`${tag}：自定义 query ${q.errors[0]}`)
+    for (const [label, text] of [['额外请求体', p.extraBody], ['思考开启字段', p.thinkingOn], ['思考关闭字段', p.thinkingOff]] as const) {
+      const r = parseJsonObject(text)
+      if (!r.ok) errs.push(`${tag}：${label} ${r.error}`)
+    }
+    for (const e of tierErrors(p.tiers)) errs.push(`${tag}：${e}`)
   })
   for (const e of serializePlugins(pluginRows.value).errors) errs.push(e)
   const ids = new Set<string>()
@@ -144,6 +160,10 @@ function validateAll(): string[] {
     }
     if (p.params?.maxTokens !== '' && p.params?.maxTokens != null && intOr(p.params.maxTokens, { min: 1 }) === null) {
       errs.push(`${tag}：最大输出 Token 必须是正整数`)
+    }
+    if (p.tier) {
+      const prov = providers.value.find(x => x.id === p.providerId)
+      if (prov && !prov.tiers.some(t => t.name.trim() === p.tier)) errs.push(`${tag}：档位「${p.tier}」不存在于所选模型服务`)
     }
   })
   if (settings.value) {
@@ -170,6 +190,7 @@ function validateAll(): string[] {
 function serializeProfiles() {
   return JSON.stringify(profiles.value.map(p => ({
     id: p.id, name: p.name, systemPrompt: p.systemPrompt, tools: p.tools, providerId: p.providerId,
+    ...(p.tier ? { tier: p.tier } : {}),
     injectAgentsMd: p.injectAgentsMd !== false,
     params: {
       temperature: p.params?.temperature === '' || p.params?.temperature == null ? undefined : Number(p.params.temperature),
@@ -296,6 +317,11 @@ async function saveAll() {
 // ---------- 模型服务 ----------
 function addProvider() {
   providers.value.push({ ...normProvider({ id: 'provider-' + (providers.value.length + 1) }), _new: true, _open: true })
+}
+function addTier(p: PRow) { p.tiers.push({ name: '', model: '', thinking: '', maxTokens: '' }) }
+function profileTiers(p: ProfRow): TierRow[] {
+  const prov = providers.value.find(x => x.id === p.providerId)
+  return prov?.tiers?.filter(t => t.name.trim()) || []
 }
 function delProvider(i: number) {
   const id = providers.value[i]?.id
@@ -539,6 +565,21 @@ const FONT_OPTS = [
                         <div class="field"><label>默认输出上限（Token）</label><input type="number" min="0" v-model="p.defaultMaxTokens" placeholder="如 8192" /></div>
                         <div class="field span2"><label>自定义请求头<span class="hint">每行一个 Key: value，随请求发送</span></label><textarea v-model="p.headers" rows="2" class="kv-ta mono" placeholder="X-Custom-Header: value"></textarea></div>
                         <div class="field span2"><label>自定义 URL 参数<span class="hint">每行一个 Key: value，附加到接口 URL query（如 api-version）</span></label><textarea v-model="p.query" rows="2" class="kv-ta mono" placeholder="api-version: 2024-06-01"></textarea></div>
+                        <div class="field"><label>输出上限字段名<span class="hint">留空默认 max_tokens / max_output_tokens</span></label><input type="text" v-model="p.maxTokensParam" class="mono" placeholder="max_tokens" /></div>
+                        <div class="field span2"><label>额外请求体 JSON<span class="hint">始终合并进请求体（按服务商文档自行填写）</span></label><textarea v-model="p.extraBody" rows="2" class="kv-ta mono" placeholder='{"top_p": 0.9}'></textarea></div>
+                        <div class="field span2"><label>思考开启时附加字段 JSON<span class="hint">thinking ≠ 关闭时合并（如 {"reasoning_effort":"high"} 或 {"enable_thinking":true}）</span></label><textarea v-model="p.thinkingOn" rows="2" class="kv-ta mono" placeholder='{"reasoning_effort": "high"}'></textarea></div>
+                        <div class="field span2"><label>思考关闭时附加字段 JSON<span class="hint">thinking = 关闭时合并（如 {"enable_thinking":false}）</span></label><textarea v-model="p.thinkingOff" rows="2" class="kv-ta mono" placeholder='{"enable_thinking": false}'></textarea></div>
+                        <div class="field span2">
+                          <label class="sp-between"><span>模型档位（用户自定义，可增删）</span><button class="lnk" type="button" @click="addTier(p)">添加档位</button></label>
+                          <div v-for="(t, ti) in p.tiers" :key="ti" class="tier-row">
+                            <input type="text" v-model="t.name" placeholder="档位名" />
+                            <input type="text" v-model="t.model" class="mono" placeholder="模型名" />
+                            <select v-model="t.thinking"><option value="">沿用思考强度</option><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                            <input type="number" min="1" v-model="t.maxTokens" placeholder="上限 Token" />
+                            <button class="icon-btn xs danger" type="button" title="删除档位" @click="p.tiers.splice(ti, 1)"><Icon name="trash" size="sm" /></button>
+                          </div>
+                          <span v-if="!p.tiers.length" class="hint">暂无档位：添加后可在工作模式的「模型档位」中选择</span>
+                        </div>
                         <div class="field"><label>能力开关</label>
                           <div class="chk-row">
                             <label class="chk"><input type="checkbox" v-model="p.supportsTools" /><span>工具调用</span></label>
@@ -575,6 +616,12 @@ const FONT_OPTS = [
                         <select v-model="curProfile.providerId">
                           <option value="">（未指定）</option>
                           <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.id }}（{{ p.model }}）</option>
+                        </select>
+                      </div>
+                      <div v-if="profileTiers(curProfile).length" class="field span2"><label>模型档位</label>
+                        <select v-model="curProfile.tier">
+                          <option value="">（不使用档位）</option>
+                          <option v-for="t in profileTiers(curProfile)" :key="t.name" :value="t.name">{{ t.name }}（{{ t.model }}{{ t.thinking ? ' · ' + t.thinking : '' }}）</option>
                         </select>
                       </div>
                     </div>
@@ -866,6 +913,10 @@ const FONT_OPTS = [
 .preset-chip.on { background: var(--color-accent-soft); color: var(--color-accent); border-color: var(--color-accent-bd); }
 .adv-grid { margin-top: var(--space-2); }
 .kv-ta { width: 100%; resize: vertical; font-size: var(--text-xs); line-height: 1.5; }
+.tier-row { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.tier-row input { min-width: 0; flex: 1; height: 30px; font-size: var(--text-xs); }
+.tier-row select { height: 30px; font-size: var(--text-xs); flex: none; width: 118px; }
+.tier-row input[type='number'] { flex: none; width: 100px; }
 .plugin-card { border-top: var(--p-hairline) solid var(--color-line); }
 .plugin-card:first-child { border-top: none; }
 .pl-head { border-top: none; }

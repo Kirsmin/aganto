@@ -102,7 +102,7 @@ export class RunLoop {
     const attachments = this.prepareAttachments(opts.attachments)
     const runId = newId('run')
     const profile = host.profileFor(sessionId)
-    const provider = host.config.provider(opts.providerIdOverride ?? profile.providerId)
+    const provider = opts.providerIdOverride ? host.config.provider(opts.providerIdOverride) : host.config.providerForProfile(profile)
     let resolveDone = () => {}
     const done = new Promise<void>((r) => { resolveDone = r })
     const active: ActiveRun = { runId, abort: new AbortController(), soft: false, stopIntent: 'none', status: 'running', providerId: provider?.id, done, resolveDone }

@@ -1,10 +1,11 @@
 // 会话标题：首条消息发送成功后先落兜底标题，再异步调用模型精炼（失败保留兜底）
 import type { ProviderProfile, UserAttachment } from '@aganto/schema'
-import { buildRequestBody } from './llm.js'
+import { buildRequestBody, providerEndpoint, providerHeaders } from './llm.js'
 import type { Host } from './host.js'
 
 export const TITLE_TIMEOUT_MS = 20_000
 export const TITLE_MAX_CHARS = 30
+export const TITLE_MAX_TOKENS = 64
 
 /** 清洗模型输出的标题：去引号/前缀/尾标点，压成单行并限长 */
 export function cleanTitle(raw: any): string {
@@ -94,14 +95,17 @@ export class TitleGenerator {
   async generate(providerId: string, source: string): Promise<string | null> {
     const provider = this.host.config.provider(providerId)
     if (!provider) return null
-    const body = buildRequestBody(provider, [{ role: 'user', content: titlePrompt(source) }], undefined, { maxTokens: 64 }, false)
-    const url = provider.baseURL.replace(/\/$/, '') + (provider.apiStyle === 'responses' ? '/responses' : '/chat/completions')
+    // 标题生成：强制 thinking 关闭 + 低预算，避免 reasoning 模型把 64 token 全花在思考上返回空标题；
+    // 用户配置的 thinkingOff / extraBody 仍会按 buildRequestBody 规则应用。
+    const titleProfile = { ...provider, thinking: 'off' as const }
+    const body = buildRequestBody(titleProfile, [{ role: 'user', content: titlePrompt(source) }], undefined, { maxTokens: TITLE_MAX_TOKENS }, false)
+    const url = providerEndpoint(provider, provider.apiStyle === 'responses' ? '/responses' : '/chat/completions')
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), TITLE_TIMEOUT_MS)
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${provider.apiKey}` },
+        headers: providerHeaders(provider, { 'content-type': 'application/json' }),
         body: JSON.stringify(body),
         signal: ctrl.signal,
       })

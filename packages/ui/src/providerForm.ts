@@ -40,3 +40,43 @@ export function formatJsonObject(obj: Record<string, any> | undefined | null): s
 export function parseHeadersOrQuery(text: string): { value: Record<string, string>; errors: string[] } {
   return parseKeyValueLines(text)
 }
+
+// ---------- 用户自定义模型档位（可增删；不内置预设） ----------
+export interface TierRow { name: string; model: string; thinking: string; maxTokens: any }
+
+export function normTiers(tiers: any[] | undefined): TierRow[] {
+  if (!Array.isArray(tiers)) return []
+  return tiers.map((t) => ({
+    name: String(t?.name ?? ''),
+    model: String(t?.model ?? ''),
+    thinking: String(t?.thinking ?? ''),
+    maxTokens: t?.maxTokens ?? '',
+  }))
+}
+
+export function serializeTiers(rows: TierRow[]): Array<{ name: string; model: string; thinking?: 'off' | 'low' | 'medium' | 'high' | 'max'; maxTokens?: number }> {
+  return (rows || []).map((r) => ({
+    name: String(r.name ?? '').trim(),
+    model: String(r.model ?? '').trim(),
+    ...(r.thinking ? { thinking: r.thinking as any } : {}),
+    ...(r.maxTokens !== '' && r.maxTokens != null ? { maxTokens: Number(r.maxTokens) } : {}),
+  }))
+}
+
+export function tierErrors(rows: TierRow[]): string[] {
+  const errs: string[] = []
+  const names = new Set<string>()
+  ;(rows || []).forEach((r, i) => {
+    const tag = `档位 #${i + 1}`
+    const name = String(r.name ?? '').trim()
+    if (!name) errs.push(`${tag}：档位名不能为空`)
+    else if (names.has(name)) errs.push(`${tag}：档位名重复（${name}）`)
+    names.add(name)
+    if (!String(r.model ?? '').trim()) errs.push(`${tag}：模型名不能为空`)
+    if (r.maxTokens !== '' && r.maxTokens != null) {
+      const n = Number(r.maxTokens)
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) errs.push(`${tag}：最大输出 Token 必须是正整数`)
+    }
+  })
+  return errs
+}
