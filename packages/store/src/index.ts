@@ -58,6 +58,7 @@ export class Store {
       resource_prefix TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL);
     `)
     try { this.db.exec('ALTER TABLE journal ADD COLUMN post_blob_ref TEXT') } catch { /* 已存在 */ }
+    try { this.db.exec('ALTER TABLE queue ADD COLUMN attachments TEXT') } catch { /* 已存在 */ }
     // sessions 增加 project_id 列（真 WHERE 过滤，避免全表读 JSON）
     try {
       this.db.exec('ALTER TABLE sessions ADD COLUMN project_id TEXT')
@@ -235,18 +236,28 @@ export class Store {
   }
 
   // ---------- queue ----------
+  private rowToQueue(r: any): QueueItem {
+    const item: QueueItem = {
+      id: r.id, projectId: r.project_id, sessionId: r.session_id, text: r.text, mode: r.mode, createdAt: r.created_at,
+    }
+    if (r.attachments) {
+      try { item.attachments = JSON.parse(r.attachments) } catch { /* 忽略损坏的附件列 */ }
+    }
+    return item
+  }
   queuePush(item: QueueItem) {
     const ord = (this.db.query('SELECT COALESCE(MAX(ord),0)+1 AS o FROM queue').get() as any).o
-    this.db.query('INSERT INTO queue(id,project_id,session_id,text,mode,created_at,ord) VALUES(?,?,?,?,?,?,?)')
-      .run(item.id, item.projectId, item.sessionId, item.text, item.mode, item.createdAt, ord)
+    this.db.query('INSERT INTO queue(id,project_id,session_id,text,mode,created_at,ord,attachments) VALUES(?,?,?,?,?,?,?,?)')
+      .run(item.id, item.projectId, item.sessionId, item.text, item.mode, item.createdAt, ord,
+        item.attachments?.length ? JSON.stringify(item.attachments) : null)
   }
   queueList(projectId: string): QueueItem[] {
     return (this.db.query('SELECT * FROM queue WHERE project_id=? ORDER BY ord').all(projectId) as any[])
-      .map((r) => ({ id: r.id, projectId: r.project_id, sessionId: r.session_id, text: r.text, mode: r.mode, createdAt: r.created_at }))
+      .map((r) => this.rowToQueue(r))
   }
   queueGet(id: string): QueueItem | null {
     const r = this.db.query('SELECT * FROM queue WHERE id=?').get(id) as any
-    return r ? { id: r.id, projectId: r.project_id, sessionId: r.session_id, text: r.text, mode: r.mode, createdAt: r.created_at } : null
+    return r ? this.rowToQueue(r) : null
   }
   queueEdit(id: string, text: string) { this.db.query('UPDATE queue SET text=? WHERE id=?').run(text, id) }
   queueRemove(id: string) { this.db.query('DELETE FROM queue WHERE id=?').run(id) }

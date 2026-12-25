@@ -3,7 +3,7 @@ import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { store, currentProject, findProfile, sessionTree, toast } from './store'
 import { bootstrap, selectProject, createProject, openSession, startNewSession, retireSession } from './actions'
 import { api } from './api'
-import { tip, fmtRelative } from './utils'
+import { tip, fmtRelative, sessionTitle } from './utils'
 import { colorScheme, applyScheme, initScheme, schemeLabel, schemeIcon, type ColorScheme } from './theme'
 import Icon from './components/Icon.vue'
 import Dialog from './components/Dialog.vue'
@@ -28,7 +28,7 @@ const rootNodes = computed<SideNode[]>(() => {
     const isCur = s.id === store.sessionId
     return {
       id: s.id,
-      name: s.name,
+      name: sessionTitle(s.name),
       label: (isCur ? store.session?.profileId : s.profileId) || '',
       status: isCur ? (store.run?.status === 'running' ? 'running' : store.run?.status === 'waiting-approval' ? 'waiting-approval' : 'idle') : 'idle',
       depth: 0,
@@ -40,7 +40,7 @@ const rootNodes = computed<SideNode[]>(() => {
 
 const childrenOfCurrent = computed<SideNode[]>(() =>
   sessionTree.value.filter(x => x.depth > 0).map(n => ({
-    id: n.id, name: n.name, label: n.label || '', status: n.status, depth: n.depth, retired: n.retired, createdAt: Date.now(),
+    id: n.id, name: sessionTitle(n.name), label: n.label || '', status: n.status, depth: n.depth, retired: n.retired, createdAt: Date.now(),
   })))
 
 // 按「今天 / 昨天 / 近 7 天 / 更早」分组；当前会话的子代理紧跟在其后

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Event, QueueItem } from './events.js'
+import { Event, QueueItem, UserAttachment } from './events.js'
 
 // ---------- WebSocket 协议 ----------
 // client → server
@@ -27,6 +27,8 @@ export const WsServer = z.discriminatedUnion('type', [
     attempt: z.number(), maxAttempts: z.number(), delayMs: z.number(), error: z.string(),
   }),
   z.object({ type: z.literal('queue'), projectId: z.string(), items: z.array(QueueItem) }),
+  // 会话元信息更新（自动生成标题 / 改名）
+  z.object({ type: z.literal('session'), sessionId: z.string(), name: z.string() }),
   z.object({ type: z.literal('revoked') }),
   z.object({ type: z.literal('pong') }),
 ])
@@ -38,6 +40,7 @@ export const RunRequest = z.object({
   text: z.string(),
   mode: z.enum(['queue', 'insert', 'abort-insert']).default('queue'),
   providerIdOverride: z.string().optional(),
+  attachments: z.array(UserAttachment).max(20).optional(),
 })
 export const InterruptRequest = z.object({
   sessionId: z.string(),

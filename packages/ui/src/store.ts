@@ -1,4 +1,5 @@
 import { reactive, computed } from 'vue'
+import { sessionTitle } from './utils'
 import type {
   Event, Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
   QueueItem, PermissionMode, SessionHeader,
@@ -262,11 +263,11 @@ export const sessionUsage = computed<UsageSum>(() => {
   return u
 })
 
-// ---------- 派生：会话树（lead + children）----------
+// ---------- 派生：会话树（当前会话 + children）----------
 export interface TreeNode { id: string; name: string; label: string; status: string; mode: string; depth: number; retired: boolean }
 export const sessionTree = computed<TreeNode[]>(() => {
   const nodes: TreeNode[] = []
-  const rootName = store.session?.name || 'lead'
+  const rootName = sessionTitle(store.session?.name)
   const rootStatus = store.run?.status === 'running' ? 'running' : (store.session?.retiredAt ? 'retired' : 'idle')
   nodes.push({ id: store.sessionId, name: rootName, label: store.session?.profileId || '', status: rootStatus, mode: store.session?.origin || 'user', depth: 0, retired: !!store.session?.retiredAt })
   const seen = new Set<string>([store.sessionId])

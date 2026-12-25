@@ -30,7 +30,7 @@ function ok(name, cond) {
 
   ok('brand visible', await page.locator('.brand-name').textContent() === 'Aganto')
   ok('project chip', (await page.locator('.proj-chip .pc-name').textContent()).includes('ws'))
-  ok('draft new session shown', (await page.locator('.ch-ses').textContent()).includes('新会话'))
+  ok('draft new session shown', (await page.locator('.ch-ses').textContent()).includes('无会话'))
   ok('composer', await page.locator('.composer-card').isVisible())
   ok('slash hint overlay', await page.locator('.ph-hint').isVisible())
   await shot(page, '01-initial')

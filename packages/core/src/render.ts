@@ -36,12 +36,39 @@ export function toolResultText(result: ToolResult | undefined, outcome: string, 
 
 interface Anchored extends OpenAIMessage { _seq: number }
 
+/** user.msg 附件 → 上下文内容：图片走多模态占位 URL，文档以内联文本/说明进入正文 */
+export function userMessageContent(text: string, attachments?: Array<{
+  blobRef: string; name: string; mediaType: string; size: number
+  kind: 'image' | 'document'; text?: string
+}>): string | ContentPart[] {
+  if (!attachments?.length) return text
+  const texts: string[] = []
+  const images: ContentPart[] = []
+  if (text) texts.push(text)
+  for (const a of attachments) {
+    if (a.kind === 'image') {
+      images.push({ type: 'image_url', image_url: { url: blobImageUrl(a.blobRef, a.mediaType) } })
+    } else if (a.text) {
+      texts.push(`[文档附件：${a.name}]\n${a.text}`)
+    } else {
+      texts.push(`[文档附件：${a.name}（${a.mediaType}，${a.size} bytes）无法解析为文本]`)
+    }
+  }
+  if (!images.length) return texts.join('\n\n')
+  return [{ type: 'text', text: texts.join('\n\n') || '[图片附件]' }, ...images]
+}
+
 /** 从事件流构建基础消息（历史），锚点 = 来源事件 seq */
 export function baseMessages(events: Event[]): Anchored[] {
   const out: Anchored[] = []
   for (const e of events) {
     if (e.t === 'user.msg') {
-      out.push({ role: 'user', content: e.payload.text, _seq: e.seq })
+      const atts = e.payload.attachments
+      out.push({
+        role: 'user',
+        content: atts?.length ? userMessageContent(e.payload.text, atts) : e.payload.text,
+        _seq: e.seq,
+      })
     } else if (e.t === 'llm.response') {
       const raw = e.payload.raw ?? {}
       out.push({

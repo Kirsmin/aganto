@@ -1,4 +1,23 @@
 import { reactive } from 'vue'
+import { isUntitledSessionName } from '@aganto/schema'
+
+// ---------- 会话标题 ----------
+/** 空标题 / 历史占位名统一显示「无会话」，直到自动生成标题或手动命名；子会话名去掉历史 lead/ 前缀 */
+export function sessionTitle(name: string | null | undefined): string {
+  if (isUntitledSessionName(name)) return '无会话'
+  let t = String(name).trim()
+  if (t.startsWith('lead/')) t = t.slice('lead/'.length)
+  return t || '无会话'
+}
+
+/** 附件大小展示（B / KB / MB） */
+export function fmtBytes(n: number | undefined | null): string {
+  const v = Number(n ?? 0)
+  if (!Number.isFinite(v) || v <= 0) return '0 B'
+  if (v < 1024) return `${Math.round(v)} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10 * 1024 ? 1 : 0)} KB`
+  return `${(v / 1024 / 1024).toFixed(1)} MB`
+}
 
 // ---------- 数字/时间格式化 ----------
 export function fmtTok(n: number | undefined | null): string {

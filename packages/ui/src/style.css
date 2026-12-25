@@ -653,6 +653,17 @@ label.chk, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: p
 }
 .u-meta .lnk { opacity: 0; transition: opacity var(--duration-base) var(--ease-out); font-size: var(--text-xs); }
 .u-turn:hover .u-meta .lnk { opacity: 1; }
+.u-atts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); max-width: min(640px, 78%); margin-bottom: var(--space-1-5); }
+.u-att-img { display: block; border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-lg); overflow: hidden; background: var(--color-well); }
+.u-att-img img { display: block; max-width: min(260px, 60vw); max-height: 200px; object-fit: contain; }
+.u-att-doc {
+  display: inline-flex; align-items: center; gap: var(--space-1-5); padding: 6px 10px;
+  border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-lg); background: var(--color-well);
+  font-size: var(--text-sm); color: var(--color-text);
+}
+.u-att-doc svg { color: var(--color-text-muted); flex: none; }
+.u-att-name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.u-att-size { color: var(--color-text-faint); font-size: var(--text-xs); }
 
 /* 助手消息 */
 .a-msg { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
@@ -907,6 +918,44 @@ label.chk, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: p
 }
 .composer-card:focus-within::after { opacity: 1; }
 .cin-wrap { position: relative; padding: 14px 16px 8px; }
+/* 附件：拖入 / 粘贴上传后的草稿条 */
+.att-input { display: none; }
+.att-add {
+  width: var(--composer-control-size); height: var(--composer-control-size); flex: none;
+  border: none; border-radius: var(--radius-full); background: transparent; color: var(--color-text-muted);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  transition: background var(--duration-base) var(--ease-out), color var(--duration-base) var(--ease-out);
+}
+.att-add:hover { background: var(--color-hover); color: var(--color-text); }
+.att-list { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-2); }
+.att-chip {
+  display: inline-flex; align-items: center; gap: var(--space-1-5); max-width: 280px; min-width: 0;
+  padding: 4px 6px 4px 4px; border: var(--p-hairline) solid var(--color-line);
+  border-radius: var(--radius-lg); background: var(--color-well);
+  font-size: var(--text-sm); color: var(--color-text);
+}
+.att-chip.uploading { opacity: 0.72; }
+.att-thumb { width: 34px; height: 34px; object-fit: cover; border-radius: var(--radius-sm); flex: none; }
+.att-ic {
+  width: 34px; height: 34px; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: var(--radius-sm); background: var(--color-subtle); color: var(--color-text-muted);
+}
+.att-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-size { flex: none; color: var(--color-text-faint); font-size: var(--text-xs); }
+.att-remove {
+  flex: none; width: 22px; height: 22px; border: none; border-radius: var(--radius-full);
+  background: transparent; color: var(--color-text-faint); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.att-remove:hover { background: var(--color-hover); color: var(--color-text); }
+.drop-overlay {
+  position: absolute; inset: 0; z-index: 5; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; gap: var(--space-2);
+  border: 1px dashed var(--color-accent); border-radius: inherit;
+  background: color-mix(in srgb, var(--color-accent-soft) 85%, transparent);
+  color: var(--color-accent); font-size: var(--text-sm); font-weight: var(--weight-medium);
+}
+.composer-card.drag-active { border-color: var(--color-accent); }
 .ph {
   width: 100%; border: none; outline: none; background: transparent;
   color: var(--color-text); caret-color: var(--color-text);

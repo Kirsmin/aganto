@@ -2,9 +2,10 @@
 import * as path from 'node:path'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
-import { newId, type NewEvent, type WorkProfile } from '@aganto/schema'
+import { newId, type NewEvent, type UserAttachment, type WorkProfile } from '@aganto/schema'
 import { renderContext } from '@aganto/core'
 import { buildRequestBody, inlineBlobImages, streamChat } from './llm.js'
+import { enrichAttachment } from './attachments.js'
 import type { Host, ActiveRun, Injection, Runtime } from './host.js'
 
 export class RunLoop {
@@ -17,7 +18,10 @@ export class RunLoop {
     // 持久化队列中的 insert 项
     const inserts = host.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId && q.mode === 'insert')
     for (const q of inserts) {
-      events.push({ t: 'user.msg', projectId: rt.header.projectId, sessionId, runId, payload: { text: q.text, source: 'user' } })
+      events.push({
+        t: 'user.msg', projectId: rt.header.projectId, sessionId, runId,
+        payload: { text: q.text, source: 'user', ...(q.attachments?.length ? { attachments: q.attachments } : {}) },
+      })
       host.store.queueRemove(q.id)
     }
     if (inserts.length) host.broadcastQueue(rt.header.projectId)
@@ -65,11 +69,21 @@ export class RunLoop {
     return prompt
   }
 
+  /** 附件校验 + 文档文本补齐（图片/文档 blob 必须存在） */
+  prepareAttachments(attachments?: UserAttachment[]): UserAttachment[] | undefined {
+    if (!attachments?.length) return undefined
+    return attachments.map((a) => {
+      if (!/^[0-9a-f]{64}$/.test(a.blobRef) || !this.host.store.blobExists(a.blobRef)) throw new Error('附件不存在或已失效')
+      return enrichAttachment(a, (ref) => this.host.store.blobGetBytes(ref))
+    })
+  }
+
   // ---------- 主循环 ----------
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[] } = {}): string {
     const host = this.host
     const rt = host.runtime(sessionId)
     if (rt.activeRun) throw new Error('session busy')
+    const attachments = this.prepareAttachments(opts.attachments)
     const runId = newId('run')
     const profile = host.profileFor(sessionId)
     const provider = host.config.provider(opts.providerIdOverride ?? profile.providerId)
@@ -81,10 +95,16 @@ export class RunLoop {
     rt.lastEnv = this.buildEnvContext(rt)
 
     const base = { projectId: rt.header.projectId, sessionId, runId }
+    const source = opts.source ?? 'user'
     host.commit([
-      { t: 'user.msg', ...base, causationId: opts.causationId, payload: { text, source: opts.source ?? 'user', from: opts.from } },
+      {
+        t: 'user.msg', ...base, causationId: opts.causationId,
+        payload: { text, source, from: opts.from, ...(attachments?.length ? { attachments } : {}) },
+      },
       { t: 'run.started', ...base, payload: { profileId: profile.id, model: provider?.model ?? '(未配置)', providerId: provider?.id ?? '' } },
     ])
+    // 第一次发送成功：为尚无标题的根会话自动生成标题（兜底即时生效，模型结果异步覆盖）
+    if (source === 'user') host.titleGen.maybeGenerate(sessionId, text, attachments, opts.providerIdOverride)
     host.broadcast({ type: 'run', sessionId, runId, status: 'running' })
 
     const loop = async () => {

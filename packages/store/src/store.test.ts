@@ -96,6 +96,18 @@ describe('store', () => {
     expect(list[0].text).toBe('edited')
   })
 
+  test('queue 附件持久化：attachments 随队列项存取', () => {
+    const att = {
+      blobRef: 'a'.repeat(64), name: 'a.png', mediaType: 'image/png', size: 3, kind: 'image' as const,
+    }
+    store.queuePush({ id: 'qa', projectId: 'p1', sessionId: 's1', text: '看图', mode: 'queue', createdAt: Date.now(), attachments: [att] })
+    expect(store.queueList('p1')[0].attachments?.[0]).toEqual(att)
+    expect(store.queueGet('qa')?.attachments?.[0].name).toBe('a.png')
+    // 无附件的旧队列项仍正常读取
+    store.queuePush({ id: 'qb', projectId: 'p1', sessionId: 's1', text: '纯文本', mode: 'queue', createdAt: Date.now() })
+    expect(store.queueGet('qb')?.attachments).toBeUndefined()
+  })
+
   test('审批记忆：前缀匹配 + 次数消耗 + TTL', () => {
     store.memoryAdd('p1', 'Edit', '/w/src/', 1800, 2)
     expect(store.memoryMatch('p1', 'Edit', ['/w/src/a.ts'])).toBe(true)

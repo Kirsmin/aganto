@@ -8,11 +8,12 @@ import {
 import { api } from '../api'
 import { openSession, createSession, retireSession, refreshProjectUsage, refreshContextEstimate, setPermission, startNewSession, loadOlderEvents } from '../actions'
 import {
-  fmtTok, fmtDur, fmtTime, fmtDate, pct, oneLine, argSummary, respText, respReasoning,
+  fmtTok, fmtDur, fmtTime, fmtDate, fmtBytes, pct, oneLine, argSummary, respText, respReasoning,
   sysText, sysKind, showTip, hideTip, diffLines, isBlob, isImageResult, blobImageSrc,
   toolLabel, stopReasonLabel, TOOL_OUTCOME_LABELS, itemKindLabel, QUEUE_MODE_LABELS,
-  PERMISSION_OPTIONS, permissionLabel, translateGateReason,
+  PERMISSION_OPTIONS, permissionLabel, translateGateReason, sessionTitle,
 } from '../utils'
+import type { UserAttachment } from '@aganto/schema'
 import { slashQuery, matchCommands, type SlashCommand } from '../commands'
 import Icon from '../components/Icon.vue'
 import Spinner from '../components/Spinner.vue'
@@ -260,7 +261,7 @@ function runSlash(c: SlashCommand) {
   slashIdx.value = 0
   nextTick(autosize)
   switch (c.id) {
-    case 'new': startNewSession(); toast('已进入新会话草稿'); break
+    case 'new': clearAttachments(); startNewSession(); toast('已进入新会话草稿'); break
     case 'stop': doInterrupt('hard'); break
     case 'usage': showInfo.value = true; break
     case 'context': store.tab = 'context'; break
@@ -274,25 +275,40 @@ function runSlash(c: SlashCommand) {
 
 async function send() {
   const t = draft.value.trim()
-  if (!t || !store.projectId || sending.value) return
+  const atts = readyAttachments.value
+  if ((!t && !atts.length) || !store.projectId || sending.value || uploading.value) return
   sending.value = true
+  let createdId = ''
   try {
     // 首条消息发送时才真正创建会话
     if (!store.sessionId) {
       const ok = await createSession()
       if (!ok || !store.sessionId) return
+      createdId = store.sessionId
     }
+    const wireAtts: UserAttachment[] = atts.map(a => ({
+      blobRef: a.blobRef!, name: a.name, mediaType: a.mediaType, size: a.size, kind: a.kind,
+    }))
     const r = await api.run({
       sessionId: store.sessionId, text: t, mode: mode.value,
       providerIdOverride: overrideProvider.value || undefined,
+      ...(wireAtts.length ? { attachments: wireAtts } : {}),
     })
     draft.value = ''
+    clearAttachments()
     autosize()
     if (r?.queued) toast(mode.value === 'insert' ? '将在当前步骤结束后插入' : '已加入待发送队列')
     else if (r?.runId) toast(mode.value === 'abort-insert' ? '已停止当前任务并发送' : '已开始处理')
     // 首次交互时请求通知权限（用于后台标签页的审批/完成提示）
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission()
-  } catch (e: any) { toast('发送失败：' + e.message, true) }
+  } catch (e: any) {
+    // 首次发送失败：不保留空会话（回到「无会话」草稿态），草稿与附件仍在输入框
+    if (createdId) {
+      store.projectSessions = store.projectSessions.filter(s => s.id !== createdId)
+      if (store.sessionId === createdId) startNewSession()
+    }
+    toast('发送失败：' + e.message, true)
+  }
   finally { sending.value = false }
 }
 function onKeydown(e: KeyboardEvent) {
@@ -304,8 +320,8 @@ function onKeydown(e: KeyboardEvent) {
     if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); runSlash(slashItems.value[slashIdx.value]); return }
     if (e.key === 'Escape') { e.preventDefault(); draft.value = ''; nextTick(autosize); return }
   }
-  // 审批优先：输入框为空时 Enter 允许 / Esc 拒绝
-  if (pendingApproval.value && !draft.value.trim()) {
+  // 审批优先：输入框为空（且无附件）时 Enter 允许 / Esc 拒绝
+  if (pendingApproval.value && !draft.value.trim() && !attachments.value.length) {
     if (e.key === 'Enter') { e.preventDefault(); decide('approve'); return }
     if (e.key === 'Escape') { e.preventDefault(); decide('reject'); return }
   }
@@ -318,6 +334,123 @@ function autosize() {
   el.style.height = Math.min(el.scrollHeight, window.innerHeight / 4) + 'px'
 }
 watch(draft, () => nextTick(autosize))
+
+// ---------- 附件（拖入 / 粘贴自动上传） ----------
+interface DraftAttachment {
+  id: string
+  name: string
+  mediaType: string
+  size: number
+  kind: 'image' | 'document'
+  blobRef?: string
+  uploading: boolean
+  preview?: string
+}
+const MAX_ATTACHMENTS = 20
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+const attachments = ref<DraftAttachment[]>([])
+const dragActive = ref(false)
+const composerEl = ref<HTMLElement | null>(null)
+const fileInput = ref<HTMLInputElement | null>(null)
+const uploading = computed(() => attachments.value.some(a => a.uploading))
+const readyAttachments = computed(() => attachments.value.filter(a => !!a.blobRef && !a.uploading))
+const canSend = computed(() => !!store.projectId && !sending.value && !uploading.value && (!!draft.value.trim() || readyAttachments.value.length > 0))
+
+let attSeq = 0
+function attId() { return `att-${Date.now()}-${++attSeq}` }
+function revokePreview(a: DraftAttachment) {
+  if (a.preview?.startsWith('blob:')) { try { URL.revokeObjectURL(a.preview) } catch { /* ignore */ } }
+}
+function removeAttachment(id: string) {
+  const i = attachments.value.findIndex(a => a.id === id)
+  if (i >= 0) { revokePreview(attachments.value[i]); attachments.value.splice(i, 1) }
+}
+function clearAttachments() {
+  for (const a of attachments.value) revokePreview(a)
+  attachments.value = []
+}
+function isImageFile(f: File): boolean {
+  const t = (f.type || '').toLowerCase()
+  if (t === 'image/png' || t === 'image/jpeg' || t === 'image/jpg' || t === 'image/webp' || t === 'image/gif') return true
+  if (t && t !== 'application/octet-stream') return false
+  return /\.(png|jpe?g|webp|gif)$/i.test(f.name || '')
+}
+async function uploadFiles(files: File[]) {
+  for (const f of files) {
+    if (attachments.value.length >= MAX_ATTACHMENTS) { toast(`最多添加 ${MAX_ATTACHMENTS} 个附件`, true); break }
+    if (f.size > MAX_UPLOAD_BYTES) { toast(`文件过大：${f.name || '未命名文件'}（上限 20MB）`, true); continue }
+    const img = isImageFile(f)
+    const entry: DraftAttachment = {
+      id: attId(), name: f.name || (img ? '粘贴的图片' : '文件'), mediaType: f.type || '', size: f.size,
+      kind: img ? 'image' : 'document', uploading: true, preview: img ? URL.createObjectURL(f) : undefined,
+    }
+    attachments.value.push(entry)
+    try {
+      const r = await api.upload(f)
+      const a = r?.attachment
+      if (!a) throw new Error('响应缺少附件信息')
+      // 取数组里的响应式代理再写回（直接改原始对象不会触发 Vue 更新）
+      const cur = attachments.value.find(x => x.id === entry.id)
+      if (!cur) continue // 上传期间已被移除
+      cur.name = a.name
+      cur.mediaType = a.mediaType
+      cur.size = a.size
+      cur.kind = a.kind
+      cur.blobRef = a.blobRef
+      cur.uploading = false
+      if (cur.kind === 'image' && !cur.preview) cur.preview = blobImageSrc(a)
+      if (cur.kind !== 'image' && cur.preview) { revokePreview(cur); cur.preview = undefined }
+    } catch (e: any) {
+      removeAttachment(entry.id)
+      toast('上传失败：' + (e?.message || e), true)
+    }
+  }
+}
+function openFilePicker() { fileInput.value?.click() }
+function onFilePicked(e: Event) {
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (files.length) void uploadFiles(files)
+}
+function dropHasFiles(e: DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types || []).includes('Files')
+}
+function onDragOver(e: DragEvent) {
+  if (!dropHasFiles(e)) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  dragActive.value = true
+}
+function onDragLeave(e: DragEvent) {
+  const el = composerEl.value
+  if (el && e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return
+  dragActive.value = false
+}
+function onDrop(e: DragEvent) {
+  dragActive.value = false
+  const files = Array.from(e.dataTransfer?.files || [])
+  if (!files.length) return
+  e.preventDefault()
+  void uploadFiles(files)
+}
+function onPaste(e: ClipboardEvent) {
+  const dt = e.clipboardData
+  if (!dt) return
+  const files: File[] = []
+  for (const it of Array.from(dt.items || [])) {
+    if (it.kind !== 'file') continue
+    const f = it.getAsFile()
+    if (f) files.push(f)
+  }
+  if (!files.length) for (const f of Array.from(dt.files || [])) files.push(f)
+  if (!files.length) return
+  e.preventDefault()
+  void uploadFiles(files)
+}
+function evAttachments(ev: any): any[] {
+  return Array.isArray(ev?.payload?.attachments) ? ev.payload.attachments : []
+}
 
 async function doInterrupt(level: 'soft' | 'hard') {
   stopMenu.value = false
@@ -568,7 +701,7 @@ function sysVisible(ev: any): boolean {
         <div class="ch-id">
           <span v-if="projName" class="ch-ws">{{ projName }}</span>
           <span v-if="projName" class="ch-sep">/</span>
-          <span class="ch-ses">{{ store.session?.name || (store.projectId ? '新会话' : '未选择项目') }}</span>
+          <span class="ch-ses">{{ store.projectId ? sessionTitle(store.session?.name) : '未选择项目' }}</span>
           <span v-if="store.sessionId" class="tag" :class="store.run?.status === 'waiting-approval' ? 'warn' : (running ? 'blue' : '')">
             <i v-if="running" class="dot run" style="width:5px;height:5px"></i>{{ statusText }}
           </span>
@@ -608,11 +741,23 @@ function sysVisible(ev: any): boolean {
             <template v-for="row in visibleTimeline" :key="row.key">
               <!-- 用户消息 -->
               <div v-if="row.kind === 'user'" class="u-turn">
-                <div class="u-bub">{{ row.ev.payload.text }}</div>
+                <div v-if="row.ev.payload.text" class="u-bub">{{ row.ev.payload.text }}</div>
+                <div v-if="evAttachments(row.ev).length" class="u-atts">
+                  <template v-for="(a, ai) in evAttachments(row.ev)" :key="ai">
+                    <a v-if="a.kind === 'image'" class="u-att-img" :href="blobImageSrc(a)" target="_blank" rel="noopener" :title="a.name">
+                      <img :src="blobImageSrc(a)" :alt="a.name || '图片附件'" loading="lazy" />
+                    </a>
+                    <span v-else class="u-att-doc" :title="a.name">
+                      <Icon name="file-text" size="sm" />
+                      <span class="u-att-name">{{ a.name }}</span>
+                      <span class="u-att-size mono">{{ fmtBytes(a.size) }}</span>
+                    </span>
+                  </template>
+                </div>
                 <div class="u-meta">
                   <span v-if="row.ev.payload.source !== 'user'">{{ sourceLabel(row.ev.payload.source) }} ·</span>
                   <span>{{ fmtTime(row.ev.ts) }}</span>
-                  <button class="lnk muted" @click="copyText(row.ev.payload.text)">复制</button>
+                  <button v-if="row.ev.payload.text" class="lnk muted" @click="copyText(row.ev.payload.text)">复制</button>
                   <button class="lnk muted" title="以这条消息为起点，创建独立的新会话分支" @click="fork(row.ev.seq)">从此处分支</button>
                 </div>
               </div>
@@ -852,7 +997,8 @@ function sysVisible(ev: any): boolean {
                 <span class="q-idx">{{ idx + 1 }}</span>
                 <input v-if="editingQueueId === q.id" type="text" v-model="editingQueueText"
                        @blur="commitEditQueue" @keydown.enter.prevent="commitEditQueue" @keydown.esc.stop="cancelEditQueue" />
-                <span v-else class="q-text" :title="q.text" @click="startEditQueue(q)">{{ q.text }}</span>
+                <span v-else class="q-text" :title="q.text" @click="startEditQueue(q)">{{ q.text || '（仅附件）' }}</span>
+                <span v-if="q.attachments?.length" class="tag">{{ q.attachments.length }} 个附件</span>
                 <span v-if="q.mode !== 'queue'" class="tag blue">{{ QUEUE_MODE_LABELS[q.mode] || q.mode }}</span>
                 <div class="q-ops">
                   <button class="btn sm sec q-send-now" :disabled="!!sendingQueueId" @click="sendQueueNow(q.id)">
@@ -866,7 +1012,18 @@ function sysVisible(ev: any): boolean {
           </div>
 
           <!-- composer -->
-          <div class="composer-card">
+          <div
+            class="composer-card"
+            :class="{ 'drag-active': dragActive }"
+            ref="composerEl"
+            @dragover="onDragOver"
+            @dragleave="onDragLeave"
+            @drop.prevent="onDrop"
+          >
+            <div v-if="dragActive" class="drop-overlay" aria-hidden="true">
+              <Icon name="paperclip" size="md" />
+              <span>松开以上传图片或文档</span>
+            </div>
             <div v-if="slashOpen && slashItems.length" class="slash-menu" role="listbox" @click.stop>
               <div class="slash-scroll">
                 <button v-for="(c, i) in slashItems" :key="c.id" class="slash-item" :class="{ active: i === slashIdx }" role="option"
@@ -884,6 +1041,16 @@ function sysVisible(ev: any): boolean {
               </div>
             </div>
             <div class="cin-wrap">
+              <div v-if="attachments.length" class="att-list" @click.stop>
+                <div v-for="a in attachments" :key="a.id" class="att-chip" :class="{ uploading: a.uploading, doc: a.kind !== 'image' }">
+                  <img v-if="a.kind === 'image' && a.preview" class="att-thumb" :src="a.preview" alt="" />
+                  <span v-else class="att-ic"><Icon :name="a.kind === 'image' ? 'image' : 'file-text'" size="sm" /></span>
+                  <span class="att-name" :title="a.name">{{ a.name }}</span>
+                  <span class="att-size mono">{{ a.uploading ? '上传中…' : fmtBytes(a.size) }}</span>
+                  <Spinner v-if="a.uploading" size="xs" />
+                  <button class="att-remove" title="移除附件" @click="removeAttachment(a.id)"><Icon name="close" size="sm" /></button>
+                </div>
+              </div>
               <textarea
                 ref="phRef"
                 v-model="draft"
@@ -891,14 +1058,19 @@ function sysVisible(ev: any): boolean {
                 rows="1"
                 aria-label="输入消息"
                 @keydown="onKeydown"
+                @paste="onPaste"
               ></textarea>
-              <div v-if="!draft" class="ph-hint" aria-hidden="true">
-                <span>输入消息，或输入 <span class="kbd">/</span> 使用命令</span>
+              <div v-if="!draft && !attachments.length" class="ph-hint" aria-hidden="true">
+                <span>输入消息，可拖入或粘贴图片/文档，输入 <span class="kbd">/</span> 使用命令</span>
                 <span class="ph-hint-keys"><span class="kbd">Enter</span>发送 <span class="kbd">Shift</span><span class="kbd">Enter</span>换行</span>
               </div>
             </div>
             <div class="toolbar">
               <div class="toolbar-left">
+                <input ref="fileInput" type="file" multiple class="att-input" @change="onFilePicked" />
+                <button class="att-add" title="添加附件（也可拖入或粘贴）" @click="openFilePicker">
+                  <Icon name="paperclip" size="md" />
+                </button>
                 <!-- 权限 -->
                 <div class="pop-pos">
                   <button class="ctl-pill" :class="['perm-' + store.permission, { open: permMenu }]" @click="permMenu = !permMenu; modelMenu = false">
@@ -964,7 +1136,7 @@ function sysVisible(ev: any): boolean {
                     </div>
                   </div>
                 </template>
-                <button class="send" :disabled="!draft.trim() || !store.projectId || sending" :title="running ? '加入待发送队列（Enter）' : '发送（Enter）'" @click="send">
+                <button class="send" :disabled="!canSend" :title="running ? '加入待发送队列（Enter）' : '发送（Enter）'" @click="send">
                   <Icon name="arrow-up" size="md" />
                 </button>
               </div>

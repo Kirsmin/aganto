@@ -110,6 +110,15 @@ function handle(msg: any) {
       if (msg.projectId && store.projectId && msg.projectId !== store.projectId) break
       store.queue = msg.items || []
       break
+    case 'session': {
+      // 会话元信息更新（自动生成标题 / 改名）
+      if (msg.sessionId && store.sessionId && msg.sessionId === store.sessionId && store.session) {
+        store.session.name = msg.name
+      }
+      const ps = store.projectSessions.find(s => s.id === msg.sessionId)
+      if (ps && ps !== store.session) ps.name = msg.name
+      break
+    }
     case 'revoked':
       store.revokedMsg = store.revokedMsg || '设备授权已被撤销，请用启动时打印的链接重新打开。'
       store.wsState = 'revoked'

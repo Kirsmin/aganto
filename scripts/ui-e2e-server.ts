@@ -46,6 +46,8 @@ cat hello.txt
 let callSeq = 0
 const cid = () => `c${++callSeq}`
 const mock = mockProvider((body) => {
+  // 非流式请求：自动标题 / 能力探测等
+  if (body.stream === false) return { content: '测试会话标题' }
   const users = body.messages.filter((m: any) => m.role === 'user')
   const u = String(users[users.length - 1]?.content ?? '')
   let lastUserIdx = -1
@@ -100,7 +102,7 @@ if (!host.store.getProject?.('p1')) {
 }
 const session: SessionHeader = {
   id: 's1', projectId: 'p1', cwd: workspace, parentSession: null, origin: 'user',
-  delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now(),
+  delegationDepth: 0, isSeeded: false, profileId: 'default', name: '', branchId: 'main', createdAt: Date.now(),
 }
 host.store.putSession(session)
 
