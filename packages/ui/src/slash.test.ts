@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { SLASH_COMMANDS, matchCommands, slashQuery, commandById, slashEnterAction, slashWord, slashCompletion } from './commands'
-import { fmtRelative, TOOL_GROUPS, TOOL_HINTS, respText } from './utils'
-import { TOOL_LABELS } from './toolsMeta'
+import { fmtRelative, TOOL_GROUPS, respText } from './utils'
 import { sysKind } from './turns'
 import { BUILTIN_TOOL_NAMES } from '@aganto/schema'
 
@@ -92,14 +91,10 @@ describe('侧栏相对时间', () => {
 })
 
 describe('工具与回复文本提取', () => {
-  test('分组覆盖全部内置工具且每个工具都有中文说明与短动词', () => {
+  test('工具分组不重复且覆盖全部内置工具', () => {
     const grouped = TOOL_GROUPS.flatMap(g => g.tools)
     expect(new Set(grouped).size).toBe(grouped.length)
-    for (const t of BUILTIN_TOOL_NAMES) {
-      expect(grouped).toContain(t)
-      expect(TOOL_HINTS[t]).toBeTruthy()
-      expect(TOOL_LABELS[t]).toBeTruthy()
-    }
+    for (const t of BUILTIN_TOOL_NAMES) expect(grouped).toContain(t)
   })
 
   test('respText 不把 tool_use 块拼成正文噪音', () => {

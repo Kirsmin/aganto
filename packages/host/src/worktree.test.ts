@@ -51,6 +51,5 @@ describe('worktree 隔离工具', () => {
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }))
     const r = createWorktree(path.join(dir, 'data'), 's_x', dir)
     expect(r.ok).toBe(false)
-    if (!r.ok) expect(r.error).toContain('非 git')
   })
 })

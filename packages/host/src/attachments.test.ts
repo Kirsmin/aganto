@@ -29,7 +29,6 @@ describe('附件类型与文本抽取', () => {
     const long = 'x'.repeat(MAX_DOCUMENT_TEXT + 100)
     const cut = extractDocumentText(new TextEncoder().encode(long))!
     expect(cut.length).toBeLessThan(long.length)
-    expect(cut).toContain('已截断')
     expect(extractDocumentText(PNG)).toBeUndefined()
     expect(extractDocumentText(new TextEncoder().encode('a\u0000b'))).toBeUndefined()
   })

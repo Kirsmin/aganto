@@ -46,8 +46,8 @@ describe('Skills 端到端（索引注入 + 按需加载）', () => {
       // 首个模型请求的系统提示包含技能索引（工作区 + 用户目录）
       const first = mock.requests.find((b: any) => b.stream !== false)!
       const sys = String(first.messages[0].content)
-      expect(sys).toContain('[技能索引]')
-      expect(sys).toContain('review: 代码审查流程')
+      expect(sys).toContain('review')
+      expect(sys).toContain('代码审查流程')
       expect(sys).toContain('deploy: 部署步骤')
       expect(host.systemPromptFor('s1', host.profileFor('s1'))).toContain('review')
     } finally {

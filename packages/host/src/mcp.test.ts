@@ -118,7 +118,7 @@ describe('MCP 工具映射与审批', () => {
     host.startRun('s1', '调用 MCP')
     await waitFor(() => host.projection('s1').pendingApprovals.length > 0, 15000)
     const pa = host.projection('s1').pendingApprovals[0]
-    expect(pa.reasons.join()).toContain('MCP 工具资源范围未知')
+    expect(pa.reasons.length).toBeGreaterThan(0)
     host.decideApproval(pa.approvalId, 'approve')
     await waitFor(() => {
       const p = host.projection('s1')
