@@ -481,6 +481,73 @@ export class Store {
   queueEdit(id: string, text: string) { this.db.query('UPDATE queue SET text=? WHERE id=?').run(text, id) }
   queueRemove(id: string) { this.db.query('DELETE FROM queue WHERE id=?').run(id) }
 
+  // ---------- 崩溃恢复用 SQL 查询（避免启动时全量投影所有会话） ----------
+  /** 最后一条 run.started/run.finished 生命周期事件是 run.started 的会话（未完成 run） */
+  unfinishedRunSessions(): string[] {
+    const rows = this.db.query(
+      `SELECT session_id, t FROM events WHERE t IN ('run.started','run.finished')
+       GROUP BY session_id
+       HAVING (SELECT t FROM events e2 WHERE e2.session_id=events.session_id AND e2.t IN ('run.started','run.finished') ORDER BY e2.seq DESC LIMIT 1)='run.started'`,
+    ).all() as any[]
+    return rows.map((r) => r.session_id)
+  }
+
+  /** 存在未决审批（approval.requested 无对应 approval.decided）的会话 */
+  pendingApprovalSessions(): string[] {
+    const rows = this.db.query("SELECT session_id, t, payload FROM events WHERE t IN ('approval.requested','approval.decided') ORDER BY seq").all() as any[]
+    const requested = new Map<string, Set<string>>()
+    const decided = new Map<string, Set<string>>()
+    for (const r of rows) {
+      const p = this.readPayloadJson(r.payload)
+      const id = p?.approvalId
+      if (typeof id !== 'string') continue
+      const map = r.t === 'approval.requested' ? requested : decided
+      const set = map.get(r.session_id) ?? new Set<string>()
+      set.add(id)
+      map.set(r.session_id, set)
+    }
+    const out: string[] = []
+    for (const [sid, ids] of requested) {
+      const done = decided.get(sid) ?? new Set<string>()
+      if ([...ids].some((id) => !done.has(id))) out.push(sid)
+    }
+    return out
+  }
+
+  /** 未消费的 inbox 消息（message.accepted 且无 user.msg.causationId 消费） */
+  inboxPendingMessages(): Array<{ sessionId: string; messageId: string; from: string; text: string }> {
+    const consumed = new Set<string>()
+    for (const r of this.db.query("SELECT DISTINCT causation_id FROM events WHERE t='user.msg' AND causation_id IS NOT NULL").all() as any[]) {
+      if (r.causation_id) consumed.add(r.causation_id)
+    }
+    const out: Array<{ sessionId: string; messageId: string; from: string; text: string }> = []
+    for (const r of this.db.query("SELECT session_id, payload FROM events WHERE t='message.accepted' ORDER BY seq").all() as any[]) {
+      const p = this.readPayloadJson(r.payload)
+      if (!p || p.to !== r.session_id || typeof p.messageId !== 'string') continue
+      if (consumed.has(p.messageId)) continue
+      out.push({ sessionId: r.session_id, messageId: p.messageId, from: String(p.from ?? ''), text: String(p.text ?? '') })
+    }
+    return out
+  }
+
+  /** 某会话最后一条 run 生命周期事件 */
+  sessionLastLifecycle(sessionId: string): { t: 'run.started' | 'run.finished'; runId: string | null; payload: any } | null {
+    const r = this.db.query(
+      "SELECT t, run_id, payload FROM events WHERE session_id=? AND t IN ('run.started','run.finished') ORDER BY seq DESC LIMIT 1",
+    ).get(sessionId) as any
+    if (!r) return null
+    return { t: r.t, runId: r.run_id ?? null, payload: this.readPayloadJson(r.payload) ?? {} }
+  }
+
+  /** 父会话是否已收到某子代理的结算通知（SQL 过滤 user.msg 后再解析） */
+  hasSubagentSettledNotice(sessionId: string, from: string): boolean {
+    for (const r of this.db.query("SELECT payload FROM events WHERE session_id=? AND t='user.msg' AND payload LIKE '%subagent-settled%'").all(sessionId) as any[]) {
+      const p = this.readPayloadJson(r.payload)
+      if (p?.source === 'subagent-settled' && p?.from === from) return true
+    }
+    return false
+  }
+
   // ---------- usage（commit 时增量维护的会话/模型汇总） ----------
   usageSummary(projectId?: string): {
     inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number
