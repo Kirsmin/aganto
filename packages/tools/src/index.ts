@@ -1,4 +1,4 @@
-// @aganto/tools —— Aganto 18 个内置工具
+// @aganto/tools —— Aganto 19 个内置工具
 export type {
   ToolDef,
   ToolContext,
@@ -15,6 +15,7 @@ export { inlineOrBlob, INLINE_LIMIT, PREVIEW_LIMIT } from './util.js'
 export { grepBackend, setRgPath, rgBinary } from './grep.js'
 export { bashResourceKeys } from './bash.js'
 export { sandboxBackend, sandboxAvailable, sandboxedBashArgv, resetSandboxCache } from './sandbox.js'
+export { discoverSkills, findSkill, parseSkillMd, formatSkillsIndex, type Skill } from './skills.js'
 
 import type { ToolDef } from './types.js'
 import { readTool } from './read.js'
@@ -35,6 +36,7 @@ import { listAgentsTool } from './list-agents.js'
 import { jobOutputTool } from './job-output.js'
 import { jobKillTool } from './job-kill.js'
 import { webFetchTool } from './web-fetch.js'
+import { skillTool } from './skill.js'
 
 export {
   readTool,
@@ -55,9 +57,10 @@ export {
   jobOutputTool,
   jobKillTool,
   webFetchTool,
+  skillTool,
 }
 
-/** 18 个内置工具（顺序即注册顺序） */
+/** 19 个内置工具（顺序即注册顺序） */
 export function createBuiltinTools(): ToolDef[] {
   return [
     readTool,
@@ -78,5 +81,6 @@ export function createBuiltinTools(): ToolDef[] {
     jobOutputTool,
     jobKillTool,
     webFetchTool,
+    skillTool,
   ]
 }

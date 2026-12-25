@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import { newId, type NewEvent, type UserAttachment, type WorkProfile } from '@aganto/schema'
 import { renderContext } from '@aganto/core'
+import { discoverSkills, formatSkillsIndex } from '@aganto/tools'
 import { buildRequestBody, inlineBlobImages, streamChat } from './llm.js'
 import { enrichAttachment } from './attachments.js'
 import type { Host, ActiveRun, Injection, Runtime } from './host.js'
@@ -76,6 +77,12 @@ export class RunLoop {
         } catch { /* 无 AGENTS.md */ }
       }
     }
+    // Agent Skills 索引：工作区 .aganto/skills 与 ~/.aganto/skills 发现的 SKILL.md（按需用 skill 工具加载正文）
+    try {
+      const projectRoot = this.host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd
+      const idx = formatSkillsIndex(discoverSkills({ cwd: rt.header.cwd, projectRoot }))
+      if (idx) lines.push(`\n${idx}`)
+    } catch { /* 技能发现失败不影响运行 */ }
     return `\n\n[环境]\n${lines.join('\n')}`
   }
 

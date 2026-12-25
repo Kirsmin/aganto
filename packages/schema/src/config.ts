@@ -70,7 +70,7 @@ export const DEFAULT_SYSTEM_PROMPT = `你是一个高效的编程助手。简洁
 export const BUILTIN_TOOL_NAMES = [
   'Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Bash', 'git', 'Delete', 'Move',
   'TodoWrite', 'expand', 'subagent', 'send_message', 'list_agents',
-  'job_output', 'job_kill', 'web_fetch',
+  'job_output', 'job_kill', 'web_fetch', 'skill',
 ] as const
 
 export const DEFAULT_PROFILE: WorkProfile = {
