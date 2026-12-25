@@ -23,7 +23,8 @@ let inerted: HTMLElement[] = []
 /** 返回本次是否真正修改了 DOM（嵌套 dialog 不重复 inert） */
 export function setBackgroundInert(keep: Element | null): boolean {
   depth++
-  if (depth > 1 || typeof document === 'undefined') return false
+  // 返回 true 表示「已登记 depth」：即使内层 dialog 不重复修改 DOM，卸载时也必须 release 以配对递减 depth
+  if (depth > 1 || typeof document === 'undefined') return true
   const out: HTMLElement[] = []
   for (const el of Array.from(document.body.children) as HTMLElement[]) {
     if (el === keep || SKIP_TAGS.has(el.tagName)) continue
@@ -33,7 +34,7 @@ export function setBackgroundInert(keep: Element | null): boolean {
     out.push(el)
   }
   inerted = out
-  return out.length > 0
+  return true
 }
 
 export function releaseBackgroundInert(): void {

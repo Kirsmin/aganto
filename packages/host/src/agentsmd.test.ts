@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -10,7 +11,7 @@ const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
 
 function setup() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-agentsmd-'))
+  const dir = mkTmpDir('aganto-agentsmd-')
   const workspace = path.join(dir, 'ws')
   fs.mkdirSync(workspace, { recursive: true })
   const marker = 'AGENTS_MD_UNIQUE_MARKER_98765'

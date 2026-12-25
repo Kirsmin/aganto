@@ -1,5 +1,5 @@
-import { copyTextSafe } from '../../clipboard'
 <script setup lang="ts">
+import { copyTextSafe } from '../../clipboard'
 import { ref, computed } from 'vue'
 import { store, toast } from '../../store'
 import { api } from '../../api'

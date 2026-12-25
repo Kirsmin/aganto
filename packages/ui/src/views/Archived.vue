@@ -25,11 +25,11 @@ const projectOptions = computed(() => {
   return store.projects.filter(p => ids.has(p.id))
 })
 
-const filtered = computed(() =>
-  filterArchivedSessions(store.allSessions, { query: archiveQuery.value, projectId: archiveWsFilter.value, sort: archiveSort.value, includeChildren: true }, pid => store.projects.find(p => p.id === pid)),
+const filtered = computed<any[]>(() =>
+  filterArchivedSessions<any>(store.allSessions as any, { query: archiveQuery.value, projectId: archiveWsFilter.value, sort: archiveSort.value, includeChildren: true }, pid => store.projects.find(p => p.id === pid)),
 )
 
-const grouped = computed(() => groupByProject(filtered.value, store.projects))
+const grouped = computed(() => groupByProject<any>(filtered.value, store.projects as any))
 
 async function load() {
   loading.value = true

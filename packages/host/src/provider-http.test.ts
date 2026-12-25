@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import { streamChat, probeProvider, buildRequestBody } from './llm.js'
 import { Host } from './host.js'
 import { Config } from './settings.js'
@@ -77,7 +78,7 @@ describe('provider 统一 helper（标题 / 审核 / 档位）', () => {
       },
     })
     servers.push(() => server.stop(true))
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-title-http-'))
+    const dir = mkTmpDir('aganto-title-http-')
     const host = new Host({ dataDir: path.join(dir, 'data') })
     try {
       host.config.saveProviders([{
@@ -112,7 +113,7 @@ describe('provider 统一 helper（标题 / 审核 / 档位）', () => {
       },
     })
     servers.push(() => server.stop(true))
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-reviewer-http-'))
+    const dir = mkTmpDir('aganto-reviewer-http-')
     const host = new Host({ dataDir: path.join(dir, 'data') })
     try {
       host.config.saveProviders([{
@@ -131,7 +132,7 @@ describe('provider 统一 helper（标题 / 审核 / 档位）', () => {
   })
 
   test('Config.providerForProfile 应用用户自定义档位', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-tier-'))
+    const dir = mkTmpDir('aganto-tier-')
     const store = new Store(dir)
     try {
       const config = new Config(store)

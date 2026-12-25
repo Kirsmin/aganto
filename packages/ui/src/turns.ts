@@ -203,7 +203,7 @@ export function respToolCalls(raw: any): PendingToolCall[] {
 
 export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: number; initialTs?: number } = {}): TimelineItem[] {
   const items: TimelineItem[] = []
-  let cur: AssistantTurn | null = null
+  const state: { cur: AssistantTurn | null } = { cur: null }
   let lastReqTs = 0
   const toolByCall = new Map<string, ToolPair>()
   const toolKeyCount = new Map<string, number>()
@@ -238,11 +238,11 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
   }
   // endedMs 只有在该回合真的结束时才写；否则末尾的未结束回合会被误标为已完成，live 永远为 false
   const closeTurn = (endMs?: number) => {
-    if (cur) {
-      if (endMs !== undefined && cur.endedMs === undefined) cur.endedMs = endMs
-      if (cur.blocks.length > 0 || cur.error) items.push(finalizeTurn(cur))
+    if (state.cur) {
+      if (endMs !== undefined && state.cur.endedMs === undefined) state.cur.endedMs = endMs
+      if (state.cur.blocks.length > 0 || state.cur.error) items.push(finalizeTurn(state.cur))
     }
-    cur = null
+    state.cur = null
     lastReqTs = 0
   }
   const noteMsgSeq = (ev: any) => {
@@ -250,23 +250,23 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
   }
 
   const ensureTurn = (ev: any): AssistantTurn => {
-    if (!cur) {
-      cur = {
+    if (!state.cur) {
+      state.cur = {
         kind: 'assistant', key: 'a' + (ev.seq ?? ev.ts), runId: ev.runId ?? null,
         model: ev.payload?.model || '', createdMs: ev.ts || Date.now(), lastSeq: ev.seq || 0,
         blocks: [], rendered: [], folded: [], visible: [], stopReason: '', error: '', interrupted: false,
         usage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0 }, tools: [], live: false,
       }
     }
-    if (typeof ev.seq === 'number') cur.lastSeq = Math.max(cur.lastSeq, ev.seq)
-    return cur
+    if (typeof ev.seq === 'number') state.cur.lastSeq = Math.max(state.cur.lastSeq, ev.seq)
+    return state.cur
   }
 
   const pushNotice = (ev: any, label: string, text: string) => {
     if (!text.trim()) return
-    if (cur) {
-      cur.blocks.push({ kind: 'notice', key: 'n' + ev.seq, label, text })
-      cur.lastSeq = Math.max(cur.lastSeq, ev.seq || 0)
+    if (state.cur) {
+      state.cur.blocks.push({ kind: 'notice', key: 'n' + ev.seq, label, text })
+      state.cur.lastSeq = Math.max(state.cur.lastSeq, ev.seq || 0)
     } else {
       items.push({ kind: 'cue', key: 'c' + (ev.seq ?? items.length), label, text, ts: ev.ts || 0 })
     }
@@ -274,11 +274,11 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
 
   const pushDivider = (ev: any, text: string, tone: 'muted' | 'warn' | 'error') => {
     if (!text) return
-    if (cur) {
-      const last = cur.blocks[cur.blocks.length - 1]
+    if (state.cur) {
+      const last = state.cur.blocks[state.cur.blocks.length - 1]
       if (last?.kind === 'divider' && last.text === text) return
-      cur.blocks.push({ kind: 'divider', key: 'd' + ev.seq, text, tone })
-      cur.lastSeq = Math.max(cur.lastSeq, ev.seq || 0)
+      state.cur.blocks.push({ kind: 'divider', key: 'd' + ev.seq, text, tone })
+      state.cur.lastSeq = Math.max(state.cur.lastSeq, ev.seq || 0)
     } else {
       const last = items[items.length - 1]
       if (last?.kind === 'divider' && last.text === text) return
@@ -306,7 +306,7 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
         break
       }
       case 'run.started': {
-        if (cur && cur.blocks.length && cur.endedMs !== undefined) closeTurn()
+        if (state.cur && state.cur.blocks.length && state.cur.endedMs !== undefined) closeTurn()
         const t = ensureTurn(ev)
         if (!t.model && ev.payload?.model) t.model = ev.payload.model
         if (!t.runId && ev.runId) t.runId = ev.runId
@@ -364,7 +364,7 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
         if (tp) {
           tp.finished = ev
           if (!tp.started) tp.tool = ev.payload.tool || tp.tool || '工具'
-          if (cur && cur.lastSeq < (ev.seq || 0)) cur.lastSeq = ev.seq
+          if (state.cur && state.cur.lastSeq < (ev.seq || 0)) state.cur.lastSeq = ev.seq
           break
         }
         const t = ensureTurn(ev)
@@ -374,19 +374,19 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
       }
       case 'run.finished': {
         const p = ev.payload || {}
-        if (!cur) {
+        if (!state.cur) {
           if (p.stopReason === 'error' && p.error) {
             items.push({ kind: 'divider', key: 'd' + (ev.seq ?? items.length), text: `处理失败：${oneLine(p.error, 100)}`, ts: ev.ts || 0, tone: 'error' })
           }
           break
         }
-        cur.endedMs = ev.ts
-        cur.stopReason = p.stopReason || 'stop'
-        cur.error = p.error || ''
-        if (ev.seq) cur.lastSeq = Math.max(cur.lastSeq, ev.seq)
-        const hasText = cur.blocks.some(b => b.kind === 'text' && b.text.trim())
+        state.cur.endedMs = ev.ts
+        state.cur.stopReason = p.stopReason || 'stop'
+        state.cur.error = p.error || ''
+        if (ev.seq) state.cur.lastSeq = Math.max(state.cur.lastSeq, ev.seq)
+        const hasText = state.cur.blocks.some(b => b.kind === 'text' && b.text.trim())
         if (!hasText && p.finalText && String(p.finalText).trim()) {
-          cur.blocks.push({ kind: 'text', key: 'tf' + (ev.seq ?? ''), text: String(p.finalText).trim() })
+          state.cur.blocks.push({ kind: 'text', key: 'tf' + (ev.seq ?? ''), text: String(p.finalText).trim() })
         }
         closeTurn()
         break

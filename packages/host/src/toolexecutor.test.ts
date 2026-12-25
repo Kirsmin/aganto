@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -41,7 +42,7 @@ describe('Host 模块拆分', () => {
   const cleanups: (() => void)[] = []
   afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
   function makeHost(): Host {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-split-'))
+    const dir = mkTmpDir('aganto-split-')
     const host = new Host({ dataDir: dir })
     cleanups.push(() => host.close())
     return host

@@ -1,4 +1,5 @@
 import { describe, test, expect, beforeEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -10,7 +11,7 @@ let store: Store
 let dir: string
 
 function setup() {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-store-'))
+  dir = mkTmpDir('aganto-store-')
   store = new Store(dir)
   const proj: Project = { id: 'p1', path: dir, name: 'test', permission: 'auto', createdAt: Date.now() }
   store.putProject(proj)
@@ -165,7 +166,7 @@ describe('store', () => {
 
 describe('llm.request 逐消息 blob 去重', () => {
   test('messages 中的 $blob 引用在 hydrate 时还原', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-store-dedup-'))
+    const dir = mkTmpDir('aganto-store-dedup-')
     const store = new Store(dir)
     store.putSession({ id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
     const bigMsg = { role: 'user', content: 'x'.repeat(2000) }

@@ -1,7 +1,13 @@
 // UI 冒烟测试（Kimi 风格重构版）：系统 chromium + playwright
-// 用法：NODE_PATH=/usr/lib/node_modules node scripts/ui-e2e-smoke.cjs <tokenURL>
-const { chromium } = require('playwright')
+// 用法：node scripts/ui-e2e-smoke.cjs <tokenURL>（Playwright 本地依赖；可用 CHROMIUM_PATH 指定浏览器）
+
 const fs = require('fs')
+const path = require('path')
+const { chromium } = require('playwright')
+// 可移植：优先 CHROMIUM_PATH/CHROME_PATH，其次常见系统路径，否则交给 Playwright 自带浏览器
+const CHROME_CANDIDATES = [process.env.CHROMIUM_PATH, process.env.CHROME_PATH, '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter(Boolean)
+const CHROME_EXE = CHROME_CANDIDATES.find((p) => fs.existsSync(p))
+const LAUNCH_OPTS = { args: ['--no-sandbox'], ...(CHROME_EXE ? { executablePath: CHROME_EXE } : {}) }
 
 const URL = process.argv[2]
 const SHOTS = process.env.SHOTS_DIR || '/tmp/aganto-shots'
@@ -18,7 +24,7 @@ function ok(name, cond) {
 }
 
 ;(async () => {
-  const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] })
+  const browser = await chromium.launch(LAUNCH_OPTS)
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const consoleErrs = []
   page.on('console', m => { if (m.type() === 'error') consoleErrs.push(m.text()) })
@@ -135,7 +141,8 @@ function ok(name, cond) {
   await page.waitForSelector('.appr', { timeout: 15000 })
   ok('approval card clean header', ((await page.locator('.appr .akind').textContent()) || '').length > 0)
   ok('no old remember checkbox', await page.locator('.appr input[type="checkbox"]').count() === 0)
-  ok('session approve button', await page.locator('.appr .abtns', { hasText: '本会话内批准' }).count() === 1)
+  ok('remember-in-project approve button', await page.locator('.appr .abtns', { hasText: '在本项目中记住' }).count() === 1)
+  ok('approval keyboard hints Esc/Enter', (await page.locator('.appr .abtns').textContent()).includes('Esc') && (await page.locator('.appr .abtns').textContent()).includes('↵'))
   await shot(page, '07-approval-card')
   await page.keyboard.press('Enter') // 快捷键允许第一次
   await page.waitForTimeout(1200)
@@ -155,6 +162,7 @@ function ok(name, cond) {
   await page.press('.ph', 'Enter')
   await page.waitForSelector('.stop', { timeout: 10000 })
   await page.waitForTimeout(1200)
+  ok('at most one working indicator while running', await page.locator('.working-indicator').count() <= 1)
   ok('stream visible', await page.locator('.a-msg .md, .msg-standalone').last().isVisible())
   await shot(page, '08-running-stream')
 
@@ -189,6 +197,12 @@ function ok(name, cond) {
   await page.waitForFunction(() => !document.querySelector('.stop'), null, { timeout: 10000 })
   await page.waitForTimeout(300)
   ok('second Esc hard-stops run', await page.locator('.stop').count() === 0)
+  // 硬停后队列暂停（queueHold）→ UI 提供继续队列按钮
+  await page.waitForTimeout(300)
+  ok('queue paused after hard stop', await page.locator('.q-hold').count() === 1)
+  await page.locator('.q-hold .lnk').click()
+  await page.waitForTimeout(1200)
+  ok('queue resumed after clicking continue', await page.locator('.q-hold').count() === 0)
 
   // 右侧详情面板（轻量 label-value 分组 + 上下文占用百分比与小圆环，无回放功能）
   await page.locator('.chat-header .icon-btn[title*="会话详情"]').click()
@@ -281,6 +295,8 @@ function ok(name, cond) {
   await page.locator('.prov-head .lnk', { hasText: '编辑' }).first().click()
   await page.waitForTimeout(200)
   ok('provider id readonly', (await page.locator('.prov-edit input[placeholder="例如 deepseek"]').getAttribute('readonly')) !== null)
+  const keyInput = page.locator('.prov-edit input[type="password"]').first()
+  ok('settings masks api key (empty input + **** placeholder)', (await keyInput.inputValue()) === '' && ((await keyInput.getAttribute('placeholder')) || '').startsWith('****'))
   await page.locator('.prov-head .lnk', { hasText: '测试' }).first().click()
   await page.waitForSelector('.tag.ok', { timeout: 8000 })
   await shot(page, '13-settings-providers')

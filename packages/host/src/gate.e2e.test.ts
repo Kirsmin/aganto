@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -12,7 +13,7 @@ const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
 
 function setup(handler: (body: any) => any, opts: { reviewer?: (pid: string, prompt: string) => Promise<string> } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-gate-'))
+  const dir = mkTmpDir('aganto-gate-')
   const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
   const mock = mockProvider(handler)
   cleanups.push(() => mock.stop())
