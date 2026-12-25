@@ -673,12 +673,20 @@ export class Host {
   // ---------- 崩溃恢复 ----------
   recoverOnStartup() {
     const autoResume = this.config.settings.recovery.autoResume
-    for (const header of this.store.listSessions()) {
-      const rt = this.runtime(header.id)
-      const proj = this.projection(header.id)
-      // 未完成 run：indeterminate 对账 + run.finished，绝不自动执行
+    // 性能：不再对所有会话做全量 fold。先用 SQL 定位：
+    //  - 最后生命周期事件是 run.started 的会话（未完成 run → 对账+收尾）
+    //  - 存在未决审批的会话（重启后待审失效 → 明确终止）
+    const unfinished = new Set(this.store.unfinishedRunSessions())
+    const pendingApprovalSessions = new Set(this.store.pendingApprovalSessions())
+    const needProjection = new Set<string>([...unfinished, ...pendingApprovalSessions])
+    for (const sid of needProjection) {
+      const header = this.store.getSession(sid)
+      if (!header) continue
+      const rt = this.runtime(sid)
+      const proj = this.projection(sid)
       const lastRun = proj.runs[proj.runs.length - 1]
-      if (lastRun && lastRun.finishedSeq === undefined && !rt.activeRun) {
+      if (unfinished.has(sid) && lastRun && lastRun.finishedSeq === undefined && !rt.activeRun) {
+        // 未完成 run：indeterminate 对账 + run.finished，绝不自动执行
         for (const [, tc] of proj.toolCalls) {
           if (tc.finishedSeq !== undefined) continue
           const entries = this.store.journalForCall(tc.callId)
@@ -726,39 +734,38 @@ export class Host {
         }
         this.commit([{ t: 'run.finished', projectId: header.projectId, sessionId: header.id, runId: lastRun.runId, payload: { stopReason: 'error', error: 'host 重启，运行中断' } }])
       }
-      // 重启后内存 waiter 已不存在：待审一律终止并落明确终态（不再留幽灵待审）
-      for (const pa of [...proj.pendingApprovals]) {
-        const pendingItems = pa.items.filter((it) => proj.toolCalls.get(it.callId)?.finishedSeq === undefined)
-        if (pendingItems.length) {
-          this.toolExecutor.synthesizeAborted(header.id, lastRun?.runId ?? '', pendingItems, '待审在宿主重启后失效，未执行；请重新发起操作')
+      if (pendingApprovalSessions.has(sid)) {
+        // 重启后内存 waiter 已不存在：待审一律终止并落明确终态（不再留幽灵待审）
+        for (const pa of [...proj.pendingApprovals]) {
+          const pendingItems = pa.items.filter((it) => proj.toolCalls.get(it.callId)?.finishedSeq === undefined)
+          if (pendingItems.length) {
+            this.toolExecutor.synthesizeAborted(header.id, lastRun?.runId ?? '', pendingItems, '待审在宿主重启后失效，未执行；请重新发起操作')
+          }
+          this.commit([{ t: 'approval.decided', projectId: header.projectId, sessionId: header.id, payload: { approvalId: pa.approvalId, decision: 'reject', by: 'user' } }])
         }
-        this.commit([{ t: 'approval.decided', projectId: header.projectId, sessionId: header.id, payload: { approvalId: pa.approvalId, decision: 'reject', by: 'user' } }])
       }
     }
-    // inbox / 结算通知重建：默认只装入注入队列，不自动发起 run（recovery.autoResume 可恢复旧行为）
+    // inbox / 结算通知重建：SQL 查询相关事件（不 fold 历史），默认只装入注入队列
+    const queueOrInject = (sid: string, text: string, source: Injection['source'], from?: string, causationId?: string) => {
+      if (autoResume) this.deliver(sid, text, source, from, causationId)
+      else this.runtime(sid).injections.push({ text, source, from, causationId })
+    }
+    for (const m of this.store.inboxPendingMessages()) {
+      const header = this.store.getSession(m.sessionId)
+      if (!header || header.retiredAt) continue
+      queueOrInject(header.id, m.text, 'agent-message', m.from, m.messageId)
+    }
     for (const header of this.store.listSessions()) {
-      if (header.retiredAt) continue
-      const proj = this.projection(header.id)
-      const queueOrInject = (sid: string, text: string, source: Injection['source'], from?: string, causationId?: string) => {
-        if (autoResume) this.deliver(sid, text, source, from, causationId)
-        else this.runtime(sid).injections.push({ text, source, from, causationId })
-      }
-      for (const m of proj.inboxPending) {
-        queueOrInject(header.id, m.text, 'agent-message', m.from, m.messageId)
-      }
-      // 子已结算但父未收到通知（前台已消费的跳过）
-      const recLastRun = proj.runs[proj.runs.length - 1]
-      if (header.parentSession && recLastRun && !this.store.kvGet(`settledConsumed:${header.id}:${recLastRun.runId}`, false)) {
-        const lastRun = recLastRun
-        const parent = this.store.getSession(header.parentSession)
-        if (lastRun?.finishedSeq !== undefined && parent && !parent.retiredAt) {
-          const parentProj = this.projection(parent.id)
-          const notified = parentProj.events.some((e) => e.t === 'user.msg' && e.payload.source === 'subagent-settled' && e.payload.from === header.name)
-          if (!notified) {
-            queueOrInject(parent.id, `agent ${header.name} 已结算 (${lastRun.stopReason}):\n${lastRun.finalText ?? lastRun.error ?? ''}`, 'subagent-settled', header.name)
-          }
-        }
-      }
+      if (!header.parentSession || header.retiredAt) continue
+      const last = this.store.sessionLastLifecycle(header.id)
+      if (!last || last.t !== 'run.finished') continue
+      const runId = last.runId ?? ''
+      if (this.store.kvGet(`settledConsumed:${header.id}:${runId}`, false)) continue
+      const parent = this.store.getSession(header.parentSession)
+      if (!parent || parent.retiredAt) continue
+      if (this.store.hasSubagentSettledNotice(parent.id, header.name)) continue
+      const finalText = last.payload.finalText ?? last.payload.error ?? ''
+      queueOrInject(parent.id, `agent ${header.name} 已结算 (${last.payload.stopReason}):\n${finalText}`, 'subagent-settled', header.name)
     }
     // 队列推进：仅在 autoResume 时自动续跑
     if (autoResume) {
@@ -767,6 +774,7 @@ export class Host {
       }
     }
   }
+
 
   saveSettingsSafe(s: any) { this.config.saveSettings(s) }
 
