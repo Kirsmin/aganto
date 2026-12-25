@@ -9,7 +9,8 @@ import {
   CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
 } from '../utils'
 import { parseKeyValueLines, formatKeyValueLines, parseJsonObject, formatJsonObject, normTiers, serializeTiers, tierErrors, type TierRow } from '../providerForm'
-import { normPlugin, serializePlugins, pluginToolNames, type PluginFormRow } from '../pluginForm'
+import { normPlugin, serializePlugins, pluginToolNames, splitArgs, formatArgs, parseEnvText, formatEnvText, type PluginFormRow } from '../pluginForm'
+import { mcpToolNames } from '../mcpForm'
 import { colorScheme, applyScheme, fontScale, applyFontScale, type ColorScheme, type FontScale } from '../theme'
 import Icon from '../components/Icon.vue'
 import Dialog from '../components/ui/Dialog.vue'
@@ -28,6 +29,7 @@ const SECTIONS = [
   { id: 'rules', label: '敏感规则', icon: 'alert-triangle' },
   { id: 'devices', label: '设备管理', icon: 'monitor' },
   { id: 'plugins', label: '插件', icon: 'box' },
+  { id: 'mcp', label: 'MCP 服务', icon: 'globe' },
 ] as const
 type SectionId = typeof SECTIONS[number]['id']
 
@@ -183,6 +185,16 @@ function validateAll(): string[] {
     check('插件闲置关闭时间', settings.value.plugin?.idleKillSec, 10)
     check('插件内存上限', settings.value.plugin?.maxHeapMB, 64)
     check('单次工具执行超时', settings.value.tool?.deadlineSec, 5)
+    const mcpIds = new Set<string>()
+    ;(settings.value.mcpServers || []).forEach((m: any, i: number) => {
+      const tag = `MCP 服务 #${i + 1}（${m.id || '未命名'}）`
+      if (!String(m.id ?? '').trim()) errs.push(`${tag}：服务标识不能为空`)
+      else if (mcpIds.has(m.id)) errs.push(`${tag}：服务标识重复`)
+      mcpIds.add(m.id)
+      if (m.transport === 'http' && !String(m.url ?? '').trim()) errs.push(`${tag}：HTTP 服务需要填写 URL`)
+      if (m.transport !== 'http' && !String(m.command ?? '').trim()) errs.push(`${tag}：stdio 服务需要填写启动命令`)
+      if (m.timeoutSec !== '' && m.timeoutSec != null && (!Number.isFinite(Number(m.timeoutSec)) || Number(m.timeoutSec) <= 0)) errs.push(`${tag}：超时必须为正数`)
+    })
   }
   return errs
 }
@@ -214,6 +226,15 @@ function ensureSettingsShape(s: any): any {
   s.plugin = { idleKillSec: 300, maxHeapMB: 512, ...(s.plugin || {}) }
   s.tool = { deadlineSec: 120, ...(s.tool || {}) }
   s.sensitiveRules = Array.isArray(s.sensitiveRules) ? s.sensitiveRules : []
+  s.mcpServers = Array.isArray(s.mcpServers) ? s.mcpServers : []
+  for (const m of s.mcpServers) {
+    m.transport = m.transport === 'http' ? 'http' : 'stdio'
+    m.args = Array.isArray(m.args) ? m.args : []
+    m.env = m.env && typeof m.env === 'object' ? m.env : {}
+    m.headers = m.headers && typeof m.headers === 'object' ? m.headers : {}
+    if (m.enabled === undefined) m.enabled = true
+    if (m.timeoutSec == null) m.timeoutSec = 30
+  }
   return s
 }
 
@@ -345,6 +366,18 @@ async function probe(row: PRow) {
 // ---------- 工作模式 ----------
 const curProfile = computed(() => profiles.value.find(p => p.id === selProfile.value) || null)
 const pluginToolChips = computed(() => pluginToolNames(plugins.value))
+const mcpToolChips = computed(() => mcpToolNames(store.mcp || []))
+function addMcpServer() {
+  if (!settings.value) return
+  settings.value.mcpServers.push({
+    id: 'mcp-' + (settings.value.mcpServers.length + 1), transport: 'stdio', command: '', args: [], env: {}, cwd: '',
+    url: '', headers: {}, enabled: true, timeoutSec: 30,
+  })
+}
+function delMcpServer(i: number) { settings.value.mcpServers.splice(i, 1) }
+function setMcpArgs(m: any, e: Event) { m.args = splitArgs((e.target as HTMLTextAreaElement).value) }
+function setMcpEnv(m: any, e: Event) { m.env = parseEnvText((e.target as HTMLTextAreaElement).value).env }
+function setMcpHeaders(m: any, e: Event) { m.headers = parseKeyValueLines((e.target as HTMLTextAreaElement).value).value }
 function addProfile() {
   const id = 'profile-' + (profiles.value.length + 1)
   profiles.value.push({
@@ -654,13 +687,18 @@ const FONT_OPTS = [
                             >{{ t }}</button>
                           </div>
                         </div>
-                        <div v-if="pluginToolChips.length" class="tool-group">
-                          <div class="tg-label">插件工具（来自已配置插件）</div>
+                        <div v-if="pluginToolChips.length || mcpToolChips.length" class="tool-group">
+                          <div class="tg-label">插件 / MCP 工具（来自已配置扩展）</div>
                           <div class="tool-chip-grid">
-                            <button type="button" class="tool-chip" :class="{ on: curProfile.tools.includes('*') }" title="放行所有插件工具（*）" @click="toggleTool(curProfile, '*')">* 全部</button>
+                            <button type="button" class="tool-chip" :class="{ on: curProfile.tools.includes('*') }" title="放行所有插件/MCP 工具（*）" @click="toggleTool(curProfile, '*')">* 全部</button>
                             <button
                               v-for="t in pluginToolChips" :key="t" type="button" class="tool-chip"
                               :class="{ on: curProfile.tools.includes('*') || curProfile.tools.includes(t) }" :title="'插件工具 ' + t"
+                              @click="toggleTool(curProfile, t)"
+                            >{{ t }}</button>
+                            <button
+                              v-for="t in mcpToolChips" :key="t" type="button" class="tool-chip"
+                              :class="{ on: curProfile.tools.includes('*') || curProfile.tools.includes(t) }" :title="'MCP 工具 ' + t"
                               @click="toggleTool(curProfile, t)"
                             >{{ t }}</button>
                           </div>
@@ -817,6 +855,44 @@ const FONT_OPTS = [
                 <div v-if="!pluginRows.length" class="empty-state">未配置工具插件，点击「添加插件」开始。</div>
               </div>
               <p class="meta-line bind-line">保存后工具将在下次会话调用时可用（工具名格式 <span class="mono">插件标识_工具名</span>），已在工作模式中启用对应工具或 <span class="mono">*</span>。</p>
+            </section>
+
+            <!-- ============ MCP 服务 ============ -->
+            <section v-else-if="active === 'mcp' && settings" class="panel-root">
+              <div class="panel-head">
+                <div><div class="panel-title">MCP 服务</div><p class="panel-desc">Model Context Protocol 服务（stdio 或 streamable HTTP）；工具以 mcp_服务标识_工具名 暴露并受工作模式白名单控制</p></div>
+                <button class="btn sm sec" type="button" @click="addMcpServer"><Icon name="plus" size="sm" />添加服务</button>
+              </div>
+              <div class="settings-group">
+                <div v-for="(m, i) in settings.mcpServers" :key="i" class="plugin-card">
+                  <div class="sg-row pl-head">
+                    <span class="pl-label"><span class="mono pl-id">{{ m.id || '未命名服务' }}</span><span class="pl-status">{{ m.transport === 'http' ? 'Streamable HTTP' : 'stdio' }}</span></span>
+                    <span class="row-ctl">
+                      <label class="chk"><input type="checkbox" v-model="m.enabled" /><span>启用</span></label>
+                      <button class="icon-btn xs danger" type="button" title="删除服务" @click="delMcpServer(Number(i))"><Icon name="trash" size="sm" /></button>
+                    </span>
+                  </div>
+                  <div class="plugin-edit field-grid">
+                    <div class="field"><label>服务标识</label><input type="text" v-model="m.id" placeholder="例如 fs" /></div>
+                    <div class="field"><label>传输方式</label>
+                      <select v-model="m.transport"><option value="stdio">stdio</option><option value="http">streamable HTTP</option></select>
+                    </div>
+                    <template v-if="m.transport !== 'http'">
+                      <div class="field"><label>启动命令</label><input type="text" v-model="m.command" class="mono" placeholder="npx / bun / 绝对路径" /></div>
+                      <div class="field"><label>工作目录</label><input type="text" v-model="m.cwd" class="mono" placeholder="可选" /></div>
+                      <div class="field span2"><label>参数<span class="hint">空白分隔；含空格用引号</span></label><textarea rows="2" class="kv-ta mono" :value="formatArgs(m.args)" @change="setMcpArgs(m, $event)"></textarea></div>
+                      <div class="field span2"><label>环境变量<span class="hint">每行一个 KEY=VALUE</span></label><textarea rows="2" class="kv-ta mono" :value="formatEnvText(m.env)" @change="setMcpEnv(m, $event)"></textarea></div>
+                    </template>
+                    <template v-else>
+                      <div class="field span2"><label>服务 URL</label><input type="text" v-model="m.url" class="mono" placeholder="https://example.com/mcp" /></div>
+                      <div class="field span2"><label>自定义请求头<span class="hint">每行一个 Key: value</span></label><textarea rows="2" class="kv-ta mono" :value="formatKeyValueLines(m.headers)" @change="setMcpHeaders(m, $event)"></textarea></div>
+                    </template>
+                    <div class="field"><label>超时（秒）</label><input type="number" min="1" v-model.number="m.timeoutSec" /></div>
+                  </div>
+                </div>
+                <div v-if="!settings.mcpServers.length" class="empty-state">未配置 MCP 服务，点击「添加服务」开始。</div>
+              </div>
+              <p class="meta-line bind-line">状态：<span v-for="s in store.mcp" :key="s.id" class="mono">{{ s.id }}={{ s.status }}<template v-if="s.tools?.length">（{{ s.tools.join(', ') }}）</template>　</span>保存后重启服务或重新打开设置后生效。</p>
             </section>
           </div>
         </div>

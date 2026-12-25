@@ -106,6 +106,10 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
     if (rulesByKind('destructive').length && item.destructive) {
       hits.push(`不可逆操作（${item.intent?.summary ?? item.tool}）`)
     }
+    // MCP 工具资源范围未知（resourceKeys: ['unknown']）→ 一律走审批（即使声明 readonly）
+    if (item.intent?.kind === 'mcp' && item.resourceKeys.includes('unknown')) {
+      hits.push('MCP 工具资源范围未知，需人工确认')
+    }
     if (rulesByKind('network').length) {
       const cmd = item.tool === 'Bash' ? String(item.argv?.command ?? '') : ''
       if (item.intent?.kind === 'network' || item.tool === 'web_fetch' || (item.tool === 'Bash' && NETWORK_RE.test(cmd))) {

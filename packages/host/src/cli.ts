@@ -134,6 +134,7 @@ export async function runHeadless(opts: RunCliOptions): Promise<number> {
       delegationDepth: 0, isSeeded: false, profileId: profile.id, name: '', branchId: 'main', createdAt: Date.now(),
     }
     host.store.putSession(session)
+    await host.mcp.warmAutoStart()
     const sessionId = session.id
     host.startRun(sessionId, prompt, { providerIdOverride: opts.providerId })
 

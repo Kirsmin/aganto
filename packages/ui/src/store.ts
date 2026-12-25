@@ -33,6 +33,7 @@ export const store = reactive({
   providers: [] as ProviderProfile[],
   profiles: [] as WorkProfile[],
   plugins: [] as any[],
+  mcp: [] as any[],
   devices: [] as DeviceInfo[],
 
   // selection

@@ -287,7 +287,7 @@ function ok(name, cond) {
   await page.locator('.side-footer .icon-btn[title="设置"]').click()
   await page.waitForSelector('.sd', { timeout: 5000 })
   await page.waitForTimeout(500)
-  ok('settings modal 7 tabs', await page.locator('.settings-tabs .st-tab').count() === 7)
+  ok('settings modal 8 tabs', await page.locator('.settings-tabs .st-tab').count() === 8)
   ok('settings general switches/segmented', await page.locator('.settings-tabs').isVisible() && await page.locator('.ui-seg').count() >= 2)
   await shot(page, '12-settings-general')
 
