@@ -22,7 +22,7 @@ describe('capability 硬规则', () => {
     expect(body.temperature).toBe(0.3)
     expect(body.stream_options).toBeUndefined()
   })
-  test('usage 三计数：deepseek/openai 缓存字段；无缓存字段 miss=input', () => {
+  test('usage 三计数：deepseek/openai 缓存字段；none 自动识别常见缓存字段，无缓存字段 miss=input', () => {
     const ds = parseUsage({ ...base, cacheUsageFields: 'deepseek' },
       { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 600, prompt_cache_miss_tokens: 400 })
     expect(ds.cacheHitTokens).toBe(600)
@@ -35,6 +35,10 @@ describe('capability 硬规则', () => {
     const none = parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 50, completion_tokens: 5 })
     expect(none.cacheHitTokens).toBe(0)
     expect(none.cacheMissTokens).toBe(50)
+    // none（未配置）也能识别 Moonshot 顶层 cached_tokens / OpenAI details / Anthropic cache_read_input_tokens
+    expect(parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 200, completion_tokens: 5, cached_tokens: 128 }).cacheHitTokens).toBe(128)
+    expect(parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 200, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 96 } }).cacheHitTokens).toBe(96)
+    expect(parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 200, completion_tokens: 5, cache_read_input_tokens: 64 }).cacheHitTokens).toBe(64)
   })
 
   test('reasoning_effort：gpt-5/o 系列 thinking≠off 发送；max→high；max_completion_tokens', () => {
