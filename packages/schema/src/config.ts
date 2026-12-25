@@ -109,6 +109,23 @@ export const DEFAULT_SENSITIVE_RULES: SensitiveRule[] = [
   { id: 'network', kind: 'network', enabled: true },
 ]
 
+// ---------- Hooks（外部命令 + JSON stdin；可拒绝/返回原因） ----------
+export const HookDef = z.object({
+  command: z.string(),
+  // 工具名通配符（逗号分隔，支持 * / ?）；空或 * = 全部（仅 preToolUse/postToolUse 使用）
+  matcher: z.string().optional(),
+  timeoutSec: z.number().positive().default(10),
+})
+export type HookDef = z.infer<typeof HookDef>
+
+export const HooksSettings = z.object({
+  sessionStart: z.array(HookDef).default([]),
+  preToolUse: z.array(HookDef).default([]),
+  postToolUse: z.array(HookDef).default([]),
+  stop: z.array(HookDef).default([]),
+})
+export type HooksSettings = z.infer<typeof HooksSettings>
+
 // ---------- 设置 ----------
 export const Settings = z.object({
   bind: z.string().default('127.0.0.1'),
@@ -130,9 +147,10 @@ export const Settings = z.object({
   // 重启恢复：默认不自动续跑队列/收件箱（避免无人值守发起 LLM run）
   recovery: z.object({ autoResume: z.boolean().default(false) }).default({ autoResume: false }),
   sensitiveRules: z.array(SensitiveRule).default(DEFAULT_SENSITIVE_RULES),
+  hooks: HooksSettings.default({}),
 })
 export type Settings = z.infer<typeof Settings>
-export const DEFAULT_SETTINGS: Settings = Settings.parse({ permission: {}, approval: {}, approvalMemory: {}, subagent: {}, journal: {}, plugin: {}, tool: {}, messaging: {}, recovery: {} })
+export const DEFAULT_SETTINGS: Settings = Settings.parse({ permission: {}, approval: {}, approvalMemory: {}, subagent: {}, journal: {}, plugin: {}, tool: {}, messaging: {}, recovery: {}, hooks: {} })
 
 // ---------- 插件清单 ----------
 export const PluginManifest = z.object({

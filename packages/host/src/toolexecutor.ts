@@ -425,8 +425,19 @@ export class ToolExecutor {
         let outcome: 'ok' | 'error' | 'aborted' | 'indeterminate' = 'ok'
         let result: ToolResultValue['content'] | undefined
         let error: string | undefined
+        let hookDenied = false
         try {
-          if (ac.signal.aborted && !timedOut) throw new DOMException('aborted', 'AbortError')
+          // PreToolUse hooks：可拒绝并返回原因（不执行工具，模型可见明确错误）
+          const pre = await host.runPreToolHooks(sessionId, item)
+          if (!pre.allow) {
+            hookDenied = true
+            outcome = 'aborted'
+            error = truncateError(`preToolUse hook 拒绝：${pre.reason ?? '未提供原因'}`)
+          }
+          if (hookDenied) {
+            // 不执行
+          } else if (ac.signal.aborted && !timedOut) throw new DOMException('aborted', 'AbortError')
+          else {
           const execPromise: Promise<ToolResultValue> = (async () => {
             if (ht.def) return await ht.def.execute(item.argv, ctx)
             host.notePluginUse(ht.plugin!.id, sessionId)
@@ -458,6 +469,7 @@ export class ToolExecutor {
                 : value.content
             }
           }
+          }
         } catch (err: any) {
           if (timedOut) { outcome = 'indeterminate'; error = truncateError(`工具超时 ${deadlineMs}ms，已取消执行，结果未知`) }
           else if (err?.name === 'AbortError' || active.abort.signal.aborted) { outcome = 'aborted'; error = '执行被中断' }
@@ -466,6 +478,16 @@ export class ToolExecutor {
         } finally {
           clearTimeout(timer)
           active.abort.signal.removeEventListener('abort', onOuterAbort)
+        }
+        // PostToolUse hooks：工具实际执行后（含错误）运行，stdout 不阻断流程
+        if (!hookDenied) {
+          try {
+            await host.runPostToolHooks(sessionId, {
+              callId: item.callId, tool: item.tool, argv: item.argv, outcome,
+              ...(typeof result === 'string' ? { result: result.slice(0, 2000) } : {}),
+              ...(error ? { error: error.slice(0, 2000) } : {}),
+            })
+          } catch { /* hooks 失败不影响工具结果 */ }
         }
         host.commit([{
           t: 'tool.finished', ...base,

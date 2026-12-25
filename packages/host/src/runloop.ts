@@ -109,6 +109,7 @@ export class RunLoop {
     rt.activeRun = active
     rt.pinnedTools = host.buildToolList(sessionId)
     rt.lastEnv = this.buildEnvContext(rt, profile.injectAgentsMd !== false)
+    void host.ensureSessionStartHook(sessionId, text)
 
     const base = { projectId: rt.header.projectId, sessionId, runId }
     const source = opts.source ?? 'user'
@@ -227,6 +228,7 @@ export class RunLoop {
           host.commit([{ t: 'run.finished', ...base, payload: { stopReason, finalText, error: errorText } }])
           host.broadcast({ type: 'run', sessionId, runId: null, status: 'idle' })
           try { host.onRunSettled(sessionId, runId, stopReason, finalText || errorText || '') } catch {}
+          try { await host.runStopHooks(sessionId, { stopReason, finalText: finalText || '', error: errorText || '' }) } catch {}
           // 队列推进：硬停（queueHold）或宿主停机时不自动推进
           if (!rt.queueHold && active.stopIntent !== 'shutdown') {
             setTimeout(() => { try { host.drainQueue(sessionId) } catch (e) { console.error('drainQueue failed', e) } }, 0)

@@ -23,6 +23,7 @@ import { TitleGenerator } from './title.js'
 import { killOrphanJobProcess } from './jobs.js'
 import { createWorktree, removeWorktree } from './worktree.js'
 import { summarizeMessages } from './compact.js'
+import { hookMatches, parsePreHookDecision, runHook } from './hooks.js'
 
 export interface ActiveRun {
   runId: string
@@ -183,6 +184,55 @@ export class Host {
   }
 
   notePluginUse(pluginId: string, sessionId: string) { this.pluginSessions.set(pluginId, sessionId) }
+
+  // ---------- Hooks（外部命令 + JSON stdin） ----------
+  async ensureSessionStartHook(sessionId: string, prompt = '') {
+    const hooks = this.config.settings.hooks.sessionStart
+    if (!hooks.length) return
+    const key = `hookSessionStarted:${sessionId}`
+    try { if (this.store.kvGet(key, false)) return; this.store.kvSet(key, true) } catch { return }
+    const header = this.store.getSession(sessionId)
+    if (!header) return
+    const payload = { hook: 'sessionStart', sessionId, projectId: header.projectId, cwd: header.cwd, prompt }
+    await Promise.allSettled(hooks.map((h) => runHook(h, payload, header.cwd)))
+  }
+
+  async runPreToolHooks(sessionId: string, item: PlanItem): Promise<{ allow: boolean; reason?: string }> {
+    const hooks = this.config.settings.hooks.preToolUse.filter((h) => hookMatches(h.matcher, item.tool))
+    if (!hooks.length) return { allow: true }
+    const header = this.store.getSession(sessionId)
+    const cwd = header?.cwd ?? process.cwd()
+    for (const h of hooks) {
+      const res = await runHook(h, {
+        hook: 'preToolUse', sessionId, projectId: header?.projectId, cwd,
+        callId: item.callId, tool: item.tool, argv: item.argv,
+      }, cwd).catch(() => null)
+      if (!res) continue
+      const d = parsePreHookDecision(res)
+      if (!d.allow) return d
+    }
+    return { allow: true }
+  }
+
+  async runPostToolHooks(sessionId: string, payload: { callId: string; tool: string; argv: any; outcome: string; result?: string; error?: string }) {
+    const hooks = this.config.settings.hooks.postToolUse.filter((h) => hookMatches(h.matcher, payload.tool))
+    if (!hooks.length) return
+    const header = this.store.getSession(sessionId)
+    const cwd = header?.cwd ?? process.cwd()
+    await Promise.allSettled(hooks.map((h) => runHook(h, {
+      hook: 'postToolUse', sessionId, projectId: header?.projectId, cwd, ...payload,
+    }, cwd)))
+  }
+
+  async runStopHooks(sessionId: string, payload: { stopReason: string; finalText: string; error: string }) {
+    const hooks = this.config.settings.hooks.stop
+    if (!hooks.length) return
+    const header = this.store.getSession(sessionId)
+    const cwd = header?.cwd ?? process.cwd()
+    await Promise.allSettled(hooks.map((h) => runHook(h, {
+      hook: 'stop', sessionId, projectId: header?.projectId, cwd, ...payload,
+    }, cwd)))
+  }
 
   /** 启动/定期维护：journal 保留策略 + 孤儿 blob 回收（均在后台，不阻塞请求） */
   private maintenance() {
