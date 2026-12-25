@@ -70,6 +70,7 @@ export interface SessionProjection {
   permission: PermissionMode | null
   inboxPending: InboxItem[]
   ctxEdits: Extract<Event, { t: 'ctx.edit' }>[]
+  compactions: Extract<Event, { t: 'ctx.compact' }>[]
   lastCompletedRunSeq: number // 种子截断点：最后一个已完成 Run 的 run.finished seq
   reads: Set<string>          // Edit 前置 Read 记录（崩溃恢复可重建）
   usage: { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }
@@ -80,7 +81,7 @@ export interface SessionProjection {
 export function emptyProjection(): SessionProjection {
   return {
     events: [], runs: [], steps: [], toolCalls: new Map(), todos: [], agents: new Map(),
-    plans: new Map(), pendingApprovals: [], permission: null, inboxPending: [], ctxEdits: [],
+    plans: new Map(), pendingApprovals: [], permission: null, inboxPending: [], ctxEdits: [], compactions: [],
     lastCompletedRunSeq: 0, reads: new Set(),
     usage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 },
     paused: false, forks: [],
@@ -153,6 +154,7 @@ export class Folder {
           break
         }
         case 'ctx.edit': p.ctxEdits.push(e); break
+        case 'ctx.compact': p.compactions.push(e); break
         case 'plan.proposed': p.plans.set(e.payload.planId, e.payload.items); break
         case 'approval.requested': {
           const all = p.plans.get(e.payload.planId) ?? []

@@ -9,7 +9,7 @@ import {
   PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, newId, isUntitledSessionName, type Event, type UserAttachment,
 } from '@aganto/schema'
 import { Store, type JobRecord } from '@aganto/store'
-import { Folder, emptyProjection, seedEvents, type SessionProjection } from '@aganto/core'
+import { Folder, emptyProjection, seedEvents, renderContext, type SessionProjection } from '@aganto/core'
 import { createBuiltinTools, type ToolDef, type ToolContext, type FileOpMeta } from '@aganto/tools'
 import { Config } from './settings.js'
 import { makeFsService, hashBytes } from './fsjournal.js'
@@ -22,6 +22,7 @@ import { AgentTree } from './agenttree.js'
 import { TitleGenerator } from './title.js'
 import { killOrphanJobProcess } from './jobs.js'
 import { createWorktree, removeWorktree } from './worktree.js'
+import { summarizeMessages } from './compact.js'
 
 export interface ActiveRun {
   runId: string
@@ -729,6 +730,48 @@ export class Host {
     })
     this.commit(copies)
     return { newSessionId, isolation, ...(worktree ? { worktreePath: worktree.path, branch: worktree.branch } : {}) }
+  }
+
+  /** 摘要式上下文压缩：把最后一条用户消息之前的旧历史折叠为 ctx.compact 事件（自动/手动共用） */
+  async compactSession(sessionId: string, opts: {
+    trigger?: 'auto' | 'manual'; runId?: string | null; messages?: any[]; provider?: any; signal?: AbortSignal
+  } = {}): Promise<{ ok: true; seq: number; summary: string; fromSeq: number; toSeq: number; model: string; usage: any }> {
+    const rt = this.runtime(sessionId)
+    const profile = this.profileFor(sessionId)
+    const provider = opts.provider ?? this.config.providerForProfile(profile)
+    if (!provider) throw new Error('未配置 provider：无法生成上下文摘要')
+    let msgs = opts.messages
+    if (!msgs) {
+      const events = this.store.sessionEvents(sessionId)
+      const rendered = renderContext(events, {
+        systemPrompt: this.systemPromptFor(sessionId, profile),
+        capability: {
+          thinking: provider.thinking !== 'off', reasoningPassback: provider.reasoningPassback,
+          supportsTools: provider.supportsTools, vision: provider.vision,
+        },
+        toolVersions: Object.fromEntries((rt.pinnedTools ?? this.buildToolList(sessionId)).map((t) => [t.name, t.version])),
+        modelParams: { model: provider.model, ...profile.params, thinking: provider.thinking },
+      })
+      msgs = rendered.anchored as any[]
+    }
+    // 保留最新用户请求（及其之后的工具/助手消息），压缩之前的历史
+    let lastUserIdx = -1
+    for (let i = msgs.length - 1; i >= 1; i--) {
+      if (msgs[i].role === 'user') { lastUserIdx = i; break }
+    }
+    let old = lastUserIdx > 1 ? msgs.slice(1, lastUserIdx) : msgs.slice(1, Math.max(1, msgs.length - 1))
+    old = old.filter((m: any) => typeof m?._seq === 'number' && m._seq > 0)
+    if (!old.length) throw new Error('没有可压缩的早期历史')
+    if (old.length === 1 && String(old[0].content ?? '').startsWith('[上下文摘要')) throw new Error('没有可压缩的早期历史（已只剩摘要）')
+    const res = await summarizeMessages(this, provider, old, { signal: opts.signal })
+    const fromSeq = Math.min(...old.map((m: any) => m._seq))
+    const toSeq = Math.max(...old.map((m: any) => m._seq))
+    const committed = this.commit([{
+      t: 'ctx.compact', projectId: rt.header.projectId, sessionId, runId: opts.runId ?? null,
+      payload: { summary: res.summary, fromSeq, toSeq, model: provider.model, usage: res.usage, trigger: opts.trigger ?? 'manual' },
+    }])
+    const ev = committed[0]
+    return { ok: true, seq: ev?.seq ?? 0, summary: res.summary, fromSeq, toSeq, model: provider.model, usage: res.usage }
   }
 
   diff(sessionId: string, callId: string): { path: string; diff: string; pre: string; post: string } | null {

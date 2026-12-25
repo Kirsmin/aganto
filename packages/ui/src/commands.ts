@@ -17,7 +17,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { id: 'stop', title: '立即停止', hint: '中止正在运行的任务', icon: 'stop', scope: 'running' },
   { id: 'usage', title: '会话信息', hint: 'Token 用量、缓存命中率与会话详情', icon: 'activity', scope: 'session' },
   { id: 'context', title: '上下文裁切', hint: '上下文管理：裁切发送给模型的历史，支持角色筛选与工具摘要', icon: 'layers', scope: 'session' },
-  { id: 'compact', title: '压缩上下文', hint: '把较早的历史压缩为摘要（待后端接口）', icon: 'collapse', scope: 'session' },
+  { id: 'compact', title: '压缩上下文', hint: '把较早的历史压缩为摘要（调用当前模型，保留最新请求）', icon: 'collapse', scope: 'session' },
   { id: 'permission', title: '确认方式', hint: '逐步确认 / 敏感操作确认 / 完全自动', icon: 'shield-check', scope: 'always' },
   { id: 'model', title: '选择模型服务', hint: '仅覆盖本次发送使用的服务', icon: 'cpu', scope: 'always' },
   { id: 'archive', title: '归档会话', hint: '归档后可移至「已归档会话」导出、恢复或删除', icon: 'archive', scope: 'session' },

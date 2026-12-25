@@ -58,3 +58,44 @@ describe('上下文渲染回归', () => {
     expect(contents.some((c) => c === 'latest')).toBe(true)
   })
 })
+
+describe('摘要式上下文压缩 ctx.compact', () => {
+  test('applyCompactions 折叠范围内消息为摘要，最新用户请求保留，可重复回放（ctxHash 稳定）', () => {
+    const events = [
+      ev(1, 'user.msg', { text: '旧问题', source: 'user' }),
+      ev(2, 'llm.response', { raw: { content: '旧回答' }, usage: {}, stopReason: 'stop' }),
+      ev(3, 'user.msg', { text: '最新问题', source: 'user' }),
+      ev(4, 'llm.response', { raw: { content: '最新回答' }, usage: {}, stopReason: 'stop' }),
+      ev(5, 'ctx.compact', { summary: '旧历史摘要', fromSeq: 1, toSeq: 2, model: 'm', usage: {}, trigger: 'auto' }),
+    ]
+    const opts = { systemPrompt: 'sys', capability: cap, toolVersions: {}, modelParams: {} }
+    const r1 = renderContext(events as any, opts)
+    const texts = r1.anchored.map((m: any) => String(m.content))
+    expect(texts[0]).toBe('sys')
+    expect(texts.some((t) => t.includes('[上下文摘要') && t.includes('旧历史摘要'))).toBe(true)
+    expect(texts).toContain('最新问题')
+    expect(texts).toContain('最新回答')
+    expect(texts.some((t) => t === '旧问题' || t === '旧回答')).toBe(false)
+    // 回放确定性
+    const r2 = renderContext(events as any, opts)
+    expect(r2.ctxHash).toBe(r1.ctxHash)
+    expect(r2.messages).toEqual(r1.messages)
+    expect(r2.anchored.some((m: any) => m._seq === 5)).toBe(true)
+  })
+
+  test('应用顺序：先 ctx.edit 再 ctx.compact；edit 对范围外消息仍生效', () => {
+    const events = [
+      ev(1, 'user.msg', { text: 'A', source: 'user' }),
+      ev(2, 'llm.response', { raw: { content: 'B' }, usage: {}, stopReason: 'stop' }),
+      ev(3, 'user.msg', { text: '最新', source: 'user' }),
+      ev(4, 'ctx.compact', { summary: 'S', fromSeq: 1, toSeq: 2, model: 'm', usage: {}, trigger: 'manual' }),
+      ev(5, 'ctx.edit', { op: 'remove', anchorSeq: 3 }),
+    ]
+    const r = renderContext(events as any, { systemPrompt: 'sys', capability: cap, toolVersions: {}, modelParams: {} })
+    const texts = r.anchored.map((m: any) => String(m.content))
+    expect(texts.some((t) => t.includes('[上下文摘要') && t.includes('S'))).toBe(true)
+    expect(texts).not.toContain('最新')
+    expect(texts).not.toContain('A')
+    expect(texts).not.toContain('B')
+  })
+})

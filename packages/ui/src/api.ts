@@ -94,6 +94,7 @@ export const api = {
   job: (id: string) => req('GET', `/api/jobs/${encodeURIComponent(id)}`),
   killJob: (id: string) => req('POST', `/api/jobs/${encodeURIComponent(id)}/kill`),
 
+  compact: (sessionId: string) => req('POST', `/api/compact/${encodeURIComponent(sessionId)}`),
   ctxEdit: (body: any) => req('POST', '/api/ctxedit', body),
   ctxEditMany: (sessionId: string, ops: any[]) => req('POST', '/api/ctxedit', { sessionId, ops }),
   resumeQueue: (sessionId: string) => req('POST', `/api/session/${encodeURIComponent(sessionId)}/queue/resume`),
