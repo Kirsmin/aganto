@@ -347,15 +347,18 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     })
   })
 
-  app.get('/api/jobs/:id', (c) => {
-    const job = host.jobs.get(c.req.param('id'))
-    if (!job) return c.json({ error: '无此 job' }, 404)
-    return c.json({ command: job.command, sessionId: (job as any).sessionId, output: job.buf.slice(-30000), done: job.done, exitCode: job.exitCode })
-  })
   app.get('/api/jobs', (c) => {
     const sid = c.req.query('sessionId')
-    const entries = [...host.jobs.entries()].filter(([, j]) => !sid || (j as any).sessionId === sid)
-    return c.json({ jobs: entries.map(([id, j]) => ({ id, command: j.command, sessionId: (j as any).sessionId, done: j.done, exitCode: j.exitCode })) })
+    return c.json({ jobs: host.listJobs(sid) })
+  })
+  app.get('/api/jobs/:id', (c) => {
+    const d = host.jobDetails(c.req.param('id'))
+    if (!d) return c.json({ error: '无此 job' }, 404)
+    return c.json(d)
+  })
+  app.post('/api/jobs/:id/kill', (c) => {
+    try { return c.json(host.killJob(c.req.param('id'))) }
+    catch (e: any) { return c.json({ error: e.message }, 404) }
   })
 
   // ---------- 上下文编辑 / 报价 / 分叉 ----------

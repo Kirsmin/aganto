@@ -8,7 +8,7 @@ import {
   NewEvent, JournalEntry, SessionHeader, QueueItem, PlanItem,
   PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, newId, isUntitledSessionName, type Event, type UserAttachment,
 } from '@aganto/schema'
-import { Store } from '@aganto/store'
+import { Store, type JobRecord } from '@aganto/store'
 import { Folder, emptyProjection, seedEvents, type SessionProjection } from '@aganto/core'
 import { createBuiltinTools, type ToolDef, type ToolContext, type FileOpMeta } from '@aganto/tools'
 import { Config } from './settings.js'
@@ -20,6 +20,7 @@ import { ToolExecutor } from './toolexecutor.js'
 import { ApprovalGate } from './approvalgate.js'
 import { AgentTree } from './agenttree.js'
 import { TitleGenerator } from './title.js'
+import { killOrphanJobProcess } from './jobs.js'
 
 export interface ActiveRun {
   runId: string
@@ -35,6 +36,8 @@ export interface ActiveRun {
 export interface Injection { text: string; source: 'user' | 'agent-message' | 'subagent-settled'; causationId?: string; from?: string }
 
 export interface Job {
+  jobId?: string
+  projectId?: string
   command: string
   cwd: string
   sessionId?: string
@@ -44,6 +47,11 @@ export interface Job {
   exitCode: number | null
   proc: any
   timer: ReturnType<typeof setTimeout> | null
+  startedAt?: number
+  pid?: number
+  pgid?: number
+  startTicks?: string | null
+  status?: string
 }
 
 export interface Runtime {
@@ -150,6 +158,8 @@ export class Host {
     this.approvalGate = new ApprovalGate(this)
     this.agentTree = new AgentTree(this)
     this.titleGen = new TitleGenerator(this)
+    // 启动清理：上次宿主进程遗留的后台任务记录（只杀校验通过的本人进程）
+    this.cleanupOrphanJobs()
     this.maintenance()
     // 迁移历史占位会话名（lead / session-N）：根会话置空 → UI 显示「无会话」，首条消息后自动生成标题
     for (const s of this.store.listSessions()) {
@@ -178,6 +188,68 @@ export class Host {
       run()
     }, 6 * 3600_000)
     ;(t2 as any)?.unref?.()
+  }
+
+  // ---------- 后台任务（持久化 + 孤儿清理） ----------
+  cleanupOrphanJobs() {
+    let rows: JobRecord[] = []
+    try { rows = this.store.jobRows().filter((r) => !r.done) } catch { return }
+    for (const r of rows) {
+      const res = killOrphanJobProcess(r)
+      try { this.store.jobFinish(r.jobId, null, res === 'killed' ? 'orphaned' : 'lost') } catch {}
+    }
+  }
+
+  listJobs(sessionId?: string) {
+    return this.store.jobRows(sessionId).map((r) => {
+      const live = this.jobs.get(r.jobId)
+      return {
+        id: r.jobId, jobId: r.jobId, command: r.command, cwd: r.cwd,
+        sessionId: r.sessionId, projectId: r.projectId, startedAt: r.startedAt,
+        done: live ? live.done : r.done,
+        exitCode: live && live.done ? live.exitCode : r.exitCode,
+        status: live ? (live.done ? (live.status ?? r.status) : 'running') : r.status,
+      }
+    })
+  }
+
+  jobDetails(jobId: string) {
+    const row = this.store.jobGet(jobId)
+    const live = this.jobs.get(jobId)
+    if (!row && !live) return null
+    const done = live ? live.done : !!row!.done
+    const exitCode = live && live.done ? live.exitCode : (row?.exitCode ?? null)
+    return {
+      id: jobId, jobId, command: live?.command ?? row!.command, cwd: live?.cwd ?? row!.cwd,
+      sessionId: live?.sessionId ?? row!.sessionId, projectId: live?.projectId ?? row!.projectId,
+      startedAt: live?.startedAt ?? row!.startedAt,
+      output: live ? live.buf.slice(-30000) : '',
+      outputUnavailable: !live,
+      done, exitCode,
+      status: live ? (live.done ? (live.status ?? 'exited') : 'running') : (row?.status ?? (done ? 'exited' : 'lost')),
+    }
+  }
+
+  killJob(jobId: string): { ok: boolean; alreadyDone: boolean; killed?: boolean } {
+    const live = this.jobs.get(jobId)
+    if (live) {
+      if (live.done) return { ok: true, alreadyDone: true }
+      if (live.timer) { clearTimeout(live.timer); live.timer = null }
+      const pid = live.proc?.pid
+      try { process.kill(-(live.pgid ?? pid), 'SIGKILL') } catch { try { live.proc?.kill?.() } catch {} }
+      live.done = true
+      live.exitCode = -9
+      live.status = 'killed'
+      if (live.jobId) { try { this.store.jobFinish(live.jobId, -9, 'killed') } catch {} }
+      return { ok: true, alreadyDone: false, killed: true }
+    }
+    const row = this.store.jobGet(jobId)
+    if (!row) throw new Error(`无此 job ${jobId}`)
+    if (row.done) return { ok: true, alreadyDone: true }
+    const res = killOrphanJobProcess(row)
+    const status = res === 'killed' ? 'killed' : 'lost'
+    this.store.jobFinish(jobId, res === 'killed' ? -9 : null, status)
+    return { ok: true, alreadyDone: false, killed: res === 'killed' }
   }
 
   // ---------- 基础设施 ----------
@@ -728,7 +800,12 @@ export class Host {
     for (const rt of this.runtimes.values()) rt.activeRun?.abort.abort()
     for (const [, job] of this.jobs) {
       if (job.timer) clearTimeout(job.timer)
-      if (!job.done) { try { process.kill(-job.proc.pid, 'SIGKILL') } catch { try { job.proc.kill() } catch {} } }
+      if (!job.done) {
+        try { process.kill(-(job.pgid ?? job.proc.pid), 'SIGKILL') } catch { try { job.proc.kill() } catch {} }
+        job.done = true
+        job.status = 'shutdown'
+        if (job.jobId) { try { this.store.jobFinish(job.jobId, -9, 'shutdown') } catch {} }
+      }
     }
     this.supervisor.killAll()
     this.store.close()

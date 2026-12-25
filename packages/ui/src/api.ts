@@ -90,6 +90,10 @@ export const api = {
     return req('GET', `/api/blob/${encodeURIComponent(ref)}${s ? '?' + s : ''}`)
   },
 
+  jobs: (sessionId?: string) => req('GET', `/api/jobs${sessionId ? '?sessionId=' + encodeURIComponent(sessionId) : ''}`),
+  job: (id: string) => req('GET', `/api/jobs/${encodeURIComponent(id)}`),
+  killJob: (id: string) => req('POST', `/api/jobs/${encodeURIComponent(id)}/kill`),
+
   ctxEdit: (body: any) => req('POST', '/api/ctxedit', body),
   ctxEditMany: (sessionId: string, ops: any[]) => req('POST', '/api/ctxedit', { sessionId, ops }),
   resumeQueue: (sessionId: string) => req('POST', `/api/session/${encodeURIComponent(sessionId)}/queue/resume`),
