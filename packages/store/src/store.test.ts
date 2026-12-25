@@ -171,7 +171,7 @@ describe('llm.request 逐消息 blob 去重', () => {
     const bigMsg = { role: 'user', content: 'x'.repeat(2000) }
     const ref = store.blobPut(JSON.stringify(bigMsg))
     store.commit([{ t: 'llm.request', projectId: 'p1', sessionId: 's1', payload: { ctxHash: 'h', model: 'm', raw: { model: 'm', messages: [{ $blob: ref }, { role: 'system', content: 's' }] } } }])
-    const events = store.sessionEvents('s1')
+    const events = store.sessionEvents('s1', { requestRaw: true })
     const raw = (events[0].payload as any).raw
     expect(raw.messages[0]).toEqual(bigMsg)
     expect(raw.messages[1].content).toBe('s')

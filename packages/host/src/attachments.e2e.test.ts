@@ -34,11 +34,11 @@ function setup(vision: boolean, handler?: (body: any) => any) {
   host.config.saveProviders([{
     id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model',
     thinking: 'off', reasoningPassback: 'always', supportsTools: true, vision,
-    cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false,
+    cacheUsageFields: 'none', ignoredParams: [], apiStyle: 'chat',
   } as any])
   host.config.saveProfiles([{
     id: 'default', name: '默认', systemPrompt: '你是测试助手',
-    tools: [], providerId: 'mock', params: {},
+    tools: [], providerId: 'mock', injectAgentsMd: true, params: {},
   }])
   const project: Project = { id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() }
   host.store.putProject(project)

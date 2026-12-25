@@ -196,7 +196,8 @@ export function sysText(ev: any): string {
     case 'run.finished': return p.error ? `处理失败：${oneLine(p.error, 90)}` : `处理结束 · ${stopReasonLabel(p.stopReason)}`
     case 'run.pause': return `已暂停 · ${p.reason ?? ''}`
     case 'run.resume': return '继续处理'
-    case 'ctx.edit': return `已${CTX_OP_LABELS[p.op] || '调整'}上下文 · 第 ${p.anchorSeq} 条`
+    // anchorSeq 是全局事件序号（消息锚点），不是「第几条消息」：写成「锚点 #N」避免误导
+    case 'ctx.edit': return `已${CTX_OP_LABELS[p.op] || '调整'}上下文 · 锚点 #${p.anchorSeq}`
     case 'permission.change': return `确认方式调整为「${permissionLabel(p.to)}」`
     case 'plan.proposed': return `生成执行计划 · 共 ${(p.items || []).length} 项操作`
     case 'approval.requested': return `等待确认 · ${(p.reasons || []).map(translateGateReason).join('；') || '需要授权'}`

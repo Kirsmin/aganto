@@ -6,10 +6,134 @@ import { absPath, errResult, inlineOrBlob, runProc } from './util.js'
 
 type Args = z.infer<typeof ToolParams.git>
 
+/** buildGitArgs 结果：ok=true 时 args 为可直接 spawn 的 git 参数（不含 'git'） */
+export type GitArgResult = { ok: true; args: string[] } | { ok: false; error: string }
+
+/** push 远端：只允许已配置 remote 的短名，禁止 URL / 路径 / flag（阻断向外服端点推送） */
+export const GIT_REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+/** push refspec：只允许分支/tag/refs 名；'+' 开头=强制更新、含 ':'=refspec（可删远端分支），均被拒绝 */
+export const GIT_PUSH_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/
+
+/**
+ * 纯函数：把 argv 编译成 git 参数数组，并做注入校验。
+ * 抽出以便单测（execute 必须调用它）。所有传给 git 的字符串参数都不得以 '-' 开头，
+ * 且路径统一放在 `--` 之后，避免被解析为选项。
+ */
+export function buildGitArgs(argv: Args, paths: string[] = argv.paths ?? []): GitArgResult {
+  const op = argv.op
+  const fail = (error: string): GitArgResult => ({ ok: false, error })
+  const ok = (args: string[]): GitArgResult => ({ ok: true, args })
+
+  const safe = (kind: string, value: string | undefined, re?: RegExp): string | null => {
+    if (value === undefined) return null
+    if (value === '') return `git ${op}: ${kind} must not be empty`
+    if (value.startsWith('-')) {
+      return `git ${op}: ${kind} must not start with "-" (option injection is blocked): ${JSON.stringify(value)}`
+    }
+    if (/\s/.test(value) || /[\u0000-\u001f\u007f]/.test(value)) {
+      return `git ${op}: ${kind} must not contain whitespace or control characters: ${JSON.stringify(value)}`
+    }
+    if (re && !re.test(value)) {
+      return `git ${op}: ${kind} must match ${re} (":", "+", leading "-" and spaces are rejected): ${JSON.stringify(value)}`
+    }
+    return null
+  }
+
+  const badPaths = paths.filter((p) => p === '' || p.startsWith('-'))
+  if (badPaths.length) return fail(`git ${op}: path must not be empty or start with "-": ${JSON.stringify(badPaths[0])}`)
+  const withDash = (extra: string[]): string[] => (paths.length ? [...extra, '--', ...paths] : extra)
+
+  switch (op) {
+    case 'status':
+      return ok(withDash(['status', '--porcelain=v1', '-b']))
+    case 'diff':
+      // 默认完整 diff；staged → --cached
+      return ok(withDash(['diff', ...(argv.staged ? ['--cached'] : [])]))
+    case 'log': {
+      const e = safe('ref', argv.ref)
+      if (e) return fail(e)
+      const limit = Math.max(1, Math.floor(argv.limit ?? 20))
+      return ok(withDash(['log', '--oneline', '-n', String(limit), ...(argv.ref ? [argv.ref] : [])]))
+    }
+    case 'show': {
+      const ref = argv.ref ?? 'HEAD'
+      const e = safe('ref', ref)
+      if (e) return fail(e)
+      return ok(withDash(['show', ref]))
+    }
+    case 'add':
+      // 永远带 -- ；无 paths 时 all:true → -A
+      return paths.length ? ok(['add', '--', ...paths]) : ok(['add', '-A'])
+    case 'commit': {
+      // paths 生效：git commit -m msg -- <paths> 只提交这些路径
+      return ok(withDash([
+        'commit',
+        ...(argv.amend ? ['--amend'] : []),
+        ...(argv.message ? ['-m', argv.message] : ['--no-edit']),
+      ]))
+    }
+    case 'branch': {
+      // 无 name = 列出；有 name = 创建
+      const e = safe('name', argv.name)
+      if (e) return fail(e)
+      return ok(argv.name ? ['branch', argv.name] : ['branch', ...(argv.all ? ['-a'] : [])])
+    }
+    case 'switch': {
+      const target = argv.name ?? argv.ref
+      const e = safe('name', target)
+      if (e) return fail(e)
+      // create:true 走 `git switch -c`：即使工作区脏也不会丢改动（改动随分支带过去），
+      // 所以不做脏树检测；非 create 的切换由 execute 先跑脏树检测再执行。
+      return ok(argv.create ? ['switch', '-c', target!] : ['switch', target!])
+    }
+    case 'stash': {
+      if (argv.ref === 'pop') return ok(['stash', 'pop'])
+      // ref 只用于判断 pop，其它值不进 argv；paths 可选 → 限定范围
+      return paths.length ? ok(['stash', 'push', '--', ...paths]) : ok(['stash', 'push'])
+    }
+    case 'blame': {
+      if (!paths.length) return fail('git blame: needs at least one path (the file to blame)')
+      return ok(['blame', '--', paths[0]])
+    }
+    case 'restore': {
+      if (!paths.length) return fail('git restore: needs paths')
+      return ok(['restore', ...(argv.staged ? ['--staged'] : []), '--', ...paths])
+    }
+    case 'push': {
+      const remote = argv.remote ?? 'origin'
+      const eRemote = safe('remote', remote, GIT_REMOTE_RE)
+      if (eRemote) return fail(eRemote)
+      const eRef = safe('ref', argv.ref, GIT_PUSH_REF_RE)
+      if (eRef) return fail(eRef)
+      // 永不 force：--force/--force-with-lease/--mirror/--all/-f 以 '-' 开头已被拒绝，
+      // '+ref' 强推与 'ref:' 删除远端被 GIT_PUSH_REF_RE 拒绝；`--` 再挡一层选项解析。
+      return ok(['push', '--', remote, ...(argv.ref ? [argv.ref] : [])])
+    }
+    default:
+      return fail(`Unsupported git op: ${JSON.stringify((argv as any).op)}`)
+  }
+}
+
+/** 脏树检测（switch 前）：porcelain v1 默认包含 untracked（`??`），与提示文案一致 */
+async function dirtyTreeError(ctx: ToolContext, timeoutMs: number): Promise<string | null> {
+  const st = await runProc(['git', 'status', '--porcelain'], ctx.cwd, timeoutMs, ctx.signal)
+  if (st.exitCode !== 0) {
+    return `git switch failed: cannot inspect working tree:\n${(st.stderr || st.stdout).trim()}`
+  }
+  if (st.stdout.trim().length > 0) {
+    return (
+      'git switch refused: working tree has uncommitted changes (including untracked files). ' +
+      'Commit them (git commit) or stash (git stash) before switching branches, or pass create:true to branch off with the changes.\nDirty entries:\n' +
+      st.stdout.trim()
+    )
+  }
+  return null
+}
+
 export const gitTool: ToolDef = {
   name: 'git',
   description:
-    'Run safe git operations (status/diff/log/show/add/commit/branch/switch/stash/blame/restore/push) against the session cwd repository via the git CLI. Dangerous operations (push --force, reset --hard, rebase, ...) have no op and are unreachable. switch refuses a dirty working tree (pass create:true to create-and-switch a new branch). commit supports amend:true. push (never forced) goes to origin by default and requires approval. restore discards working-tree changes and requires approval.',
+    'Run safe git operations (status/diff/log/show/add/commit/branch/switch/stash/blame/restore/push) against the session cwd repository via the git CLI. Every argument is validated: ref/name/remote must not start with "-", push refs may not contain ":" or "+" and push remotes must be a plain configured remote name (no URLs), so option injection (--force, --mirror, --all, +ref:...) is refused; paths are always passed after "--". commit honours paths (commits only those paths, like `git commit -- <paths>`); commit amend:true rewrites history and is treated as destructive (needs approval in auto mode). switch refuses a dirty working tree (untracked included) unless you pass create:true. push is never forced and goes to origin by default. Operations with no op (reset --hard, clean -fd, rebase, filter-branch, worktree, bisect) are unreachable.',
   params: ToolParams.git,
   version: TOOL_VERSION,
   // readonly 是静态属性；只读 op 由 readonlyFor 按参数表达
@@ -18,6 +142,8 @@ export const gitTool: ToolDef = {
     return GIT_READONLY_OPS.has(argv.op)
   },
   destructiveFor(argv: Args) {
+    // GIT_DESTRUCTIVE_OPS 在 schema 里是静态集合；amend 改写历史在这里按参数补判
+    if (argv.op === 'commit' && argv.amend) return true
     return GIT_DESTRUCTIVE_OPS.has(argv.op)
   },
   resourceKeys(argv: Args, ctx: ToolContext): string[] {
@@ -41,73 +167,14 @@ export const gitTool: ToolDef = {
     const paths = (argv.paths ?? []).map((p) => absPath(ctx, p))
     const timeoutMs = ctx.deadlineMs > 0 ? ctx.deadlineMs : 120_000
 
-    let args: string[]
-    switch (argv.op) {
-      case 'status':
-        args = ['status', '--porcelain=v1', '-b', ...(paths.length ? ['--', ...paths] : [])]
-        break
-      case 'diff':
-        // 默认完整 diff；staged → --cached
-        args = ['diff', ...(argv.staged ? ['--cached'] : []), ...(paths.length ? ['--', ...paths] : [])]
-        break
-      case 'log':
-        args = [
-          'log',
-          '--oneline',
-          '-n',
-          String(argv.limit ?? 20),
-          ...(argv.ref ? [argv.ref] : []),
-          ...(paths.length ? ['--', ...paths] : []),
-        ]
-        break
-      case 'show':
-        args = ['show', argv.ref ?? 'HEAD', ...(paths.length ? ['--', ...paths] : [])]
-        break
-      case 'add':
-        args = paths.length ? ['add', '--', ...paths] : ['add', '-A']
-        break
-      case 'commit':
-        args = ['commit', ...(argv.amend ? ['--amend'] : []), ...(argv.message ? ['-m', argv.message] : ['--no-edit'])]
-        break
-      case 'branch':
-        // 无 name = 列出；有 name = 创建
-        args = argv.name ? ['branch', argv.name] : ['branch', ...(argv.all ? ['-a'] : [])]
-        break
-      case 'switch': {
-        if (argv.create) {
-          args = ['switch', '-c', argv.name ?? argv.ref!]
-          break
-        }
-        // 工作区脏 → 拒绝（脏树上切分支可能丢改动）
-        const st = await runProc(['git', 'status', '--porcelain'], ctx.cwd, timeoutMs, ctx.signal)
-        if (st.exitCode !== 0) {
-          return errResult(`git switch failed: cannot inspect working tree:\n${(st.stderr || st.stdout).trim()}`)
-        }
-        if (st.stdout.trim().length > 0) {
-          return errResult(
-            'git switch refused: working tree has uncommitted changes. Commit them (git commit) or stash (git stash) before switching branches.\nDirty entries:\n' +
-              st.stdout.trim(),
-          )
-        }
-        args = ['switch', argv.name ?? argv.ref!]
-        break
-      }
-      case 'stash':
-        // 无参 push；ref==='pop' 时 pop
-        args = argv.ref === 'pop' ? ['stash', 'pop'] : ['stash', 'push']
-        break
-      case 'blame':
-        args = ['blame', ...(paths.length ? ['--', paths[0]] : [])]
-        break
-      case 'restore':
-        args = ['restore', ...(argv.staged ? ['--staged'] : []), '--', ...paths]
-        break
-      case 'push':
-        // 永不 force；默认 origin + 当前分支
-        args = ['push', argv.remote ?? 'origin', ...(argv.ref ? [argv.ref] : [])]
-        break
-      default:
-        return errResult(`Unsupported git op: ${(argv as any).op}`)
+    const built = buildGitArgs(argv, paths)
+    if (!built.ok) return errResult(built.error)
+    let args = built.args
+
+    if (argv.op === 'switch' && !argv.create) {
+      // 工作区脏 → 拒绝（脏树上切分支可能丢改动）
+      const dirty = await dirtyTreeError(ctx, timeoutMs)
+      if (dirty) return errResult(dirty)
     }
 
     const r = await runProc(['git', ...args], ctx.cwd, timeoutMs, ctx.signal)

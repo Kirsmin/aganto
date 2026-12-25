@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue'
 import { PROVIDER_PRESETS, BUILTIN_TOOL_NAMES, DEFAULT_SYSTEM_PROMPT } from '@aganto/schema'
+import { copyTextSafe } from '../clipboard'
 import { store, toast } from '../store'
 import { api } from '../api'
 import {
@@ -39,6 +40,10 @@ interface PRow {
   contextWindow: any; defaultMaxTokens: any
   ignored: string
   _preset: string; _new: boolean; _open: boolean; _probe: { ok: boolean; report: string } | null
+  /** 服务端回传的掩码（****xxxx），仅用于占位显示，不作为输入值绑回 */
+  _keyMask: string
+  /** 用户是否真的改过密钥；没改过就保持原样提交（服务端按掩码回填） */
+  _keyDirty: boolean
 }
 interface ProfRow {
   id: string; name: string; systemPrompt: string; tools: string[]; providerId: string
@@ -60,27 +65,92 @@ const confirmRevokeAll = ref(false)
 
 // ---------- 规范化与序列化（不含 _ui 字段） ----------
 function normProvider(p: any): PRow {
+  const key = String(p.apiKey ?? '')
   return {
-    id: p.id ?? '', baseURL: p.baseURL ?? '', apiKey: p.apiKey ?? '', model: p.model ?? '',
+    id: p.id ?? '', baseURL: p.baseURL ?? '', apiKey: key, model: p.model ?? '',
     thinking: p.thinking ?? 'off', reasoningPassback: p.reasoningPassback ?? 'always',
     supportsTools: p.supportsTools ?? true, vision: p.vision ?? false, cacheUsageFields: p.cacheUsageFields ?? 'none',
     apiStyle: p.apiStyle ?? 'chat',
     contextWindow: p.contextWindow ?? '', defaultMaxTokens: p.defaultMaxTokens ?? '',
     ignored: [...(p.ignoredParams || [])].join(', '),
     _preset: '', _new: false, _open: false, _probe: null,
+    _keyMask: /^\*\*\*\*/.test(key) ? key : (key ? `****${key.slice(-4)}` : ''),
+    _keyDirty: !/^\*\*\*\*/.test(key),
   }
 }
 function serializeProvider(p: PRow) {
   return {
-    id: p.id.trim(), baseURL: p.baseURL.trim(), apiKey: p.apiKey, model: p.model.trim(),
+    id: p.id.trim(), baseURL: p.baseURL.trim(),
+    // 未改动密钥时原样回传掩码（服务端据此保留旧 key）；改动了才提交明文
+    apiKey: p._keyDirty ? p.apiKey : p._keyMask,
+    model: p.model.trim(),
     thinking: p.thinking, reasoningPassback: p.reasoningPassback, supportsTools: p.supportsTools, vision: p.vision,
     cacheUsageFields: p.cacheUsageFields, apiStyle: p.apiStyle,
-    contextWindow: p.contextWindow === '' || p.contextWindow == null ? undefined : Number(p.contextWindow),
-    defaultMaxTokens: p.defaultMaxTokens === '' || p.defaultMaxTokens == null ? undefined : Number(p.defaultMaxTokens),
+    contextWindow: intOr(p.contextWindow, { min: 0 }) ?? undefined,
+    defaultMaxTokens: intOr(p.defaultMaxTokens, { min: 1 }) ?? undefined,
     ignoredParams: p.ignored.split(',').map(s => s.trim()).filter(Boolean),
   }
 }
 function forSaveProvider(p: PRow) { return serializeProvider(p) }
+
+/** 输入框数字 → 合法整数（否则返回 null）；避免 NaN / 负数 / 小数被静默保存 */
+function intOr(v: any, opts: { min?: number; max?: number } = {}): number | null {
+  if (v === '' || v == null) return null
+  const n = Number(v)
+  if (!Number.isFinite(n) || !Number.isInteger(n)) return null
+  if (opts.min != null && n < opts.min) return null
+  if (opts.max != null && n > opts.max) return null
+  return n
+}
+
+/** 保存前校验：返回人类可读的问题列表（空 = 可保存） */
+function validateAll(): string[] {
+  const errs: string[] = []
+  providers.value.forEach((p, i) => {
+    const tag = `模型服务 #${i + 1}（${p.id || '未命名'}）`
+    if (!p.id.trim()) errs.push(`${tag}：服务标识不能为空`)
+    if (intOr(p.contextWindow, { min: 0 }) === null && p.contextWindow !== '' && p.contextWindow != null) {
+      errs.push(`${tag}：上下文窗口必须是非负整数`)
+    }
+    if (intOr(p.defaultMaxTokens, { min: 1 }) === null && p.defaultMaxTokens !== '' && p.defaultMaxTokens != null) {
+      errs.push(`${tag}：默认输出上限必须是正整数`)
+    }
+  })
+  const ids = new Set<string>()
+  profiles.value.forEach((p, i) => {
+    const tag = `工作模式 #${i + 1}（${p.id || '未命名'}）`
+    if (!p.id.trim()) errs.push(`${tag}：模式标识不能为空`)
+    if (ids.has(p.id)) errs.push(`${tag}：模式标识重复`)
+    ids.add(p.id)
+    const temp = p.params?.temperature
+    if (temp !== '' && temp != null) {
+      const n = Number(temp)
+      if (!Number.isFinite(n) || n < 0 || n > 2) errs.push(`${tag}：温度需在 0~2 之间`)
+    }
+    if (p.params?.maxTokens !== '' && p.params?.maxTokens != null && intOr(p.params.maxTokens, { min: 1 }) === null) {
+      errs.push(`${tag}：最大输出 Token 必须是正整数`)
+    }
+  })
+  if (settings.value) {
+    const num = (v: any) => (v === '' || v == null ? null : Number(v))
+    const check = (label: string, v: any, min: number, integer = true) => {
+      const n = num(v)
+      if (n == null || !Number.isFinite(n) || n < min) { errs.push(`${label}需为不小于 ${min} 的数字`); return }
+      if (integer && !Number.isInteger(n)) errs.push(`${label}需为整数`)
+    }
+    check('确认超时时间', settings.value.approval?.timeoutSec, 0)
+    check('授权记忆有效期', settings.value.approvalMemory?.ttlSec, 0)
+    check('授权记忆最大次数', settings.value.approvalMemory?.maxUses, 1)
+    check('子代理最大层级', settings.value.subagent?.maxDepth, 1)
+    check('子代理并发上限', settings.value.subagent?.maxActive, 1)
+    check('单文件历史保留', settings.value.journal?.retainPerPath, 1)
+    check('修改历史保留时间', settings.value.journal?.ttlDays, 1)
+    check('插件闲置关闭时间', settings.value.plugin?.idleKillSec, 10)
+    check('插件内存上限', settings.value.plugin?.maxHeapMB, 64)
+    check('单次工具执行超时', settings.value.tool?.deadlineSec, 5)
+  }
+  return errs
+}
 
 function serializeProfiles() {
   return JSON.stringify(profiles.value.map(p => ({
@@ -179,6 +249,11 @@ async function saveSettingsInner() {
 
 async function saveAll() {
   if (!dirty.value || saving.value) return
+  const errs = validateAll()
+  if (errs.length) {
+    toast(`有 ${errs.length} 处填写不合法：${errs[0]}${errs.length > 1 ? ` 等` : ''}`, true)
+    return
+  }
   busy.value = 'save'
   let ok = true
   try {
@@ -195,7 +270,16 @@ const presetNames = Object.keys(PROVIDER_PRESETS)
 function addProvider() {
   providers.value.push({ ...normProvider({ id: 'provider-' + (providers.value.length + 1) }), _new: true, _open: true })
 }
-function delProvider(i: number) { providers.value.splice(i, 1) }
+function delProvider(i: number) {
+  const id = providers.value[i]?.id
+  const used = profiles.value.some(p => p.providerId === id)
+  if (used) { toast(`模型服务「${id}」仍被工作模式引用，请先修改工作模式`, true); return }
+  providers.value.splice(i, 1)
+}
+function onKeyInput(p: PRow, e: Event) {
+  p.apiKey = (e.target as HTMLInputElement).value
+  p._keyDirty = true
+}
 function applyPreset(row: PRow, name: string) {
   const pre = (PROVIDER_PRESETS as any)[name]
   row._preset = name
@@ -207,6 +291,8 @@ function applyPreset(row: PRow, name: string) {
   if (pre.contextWindow != null) row.contextWindow = pre.contextWindow
   if (pre.defaultMaxTokens != null) row.defaultMaxTokens = pre.defaultMaxTokens
   if (pre.apiStyle != null) row.apiStyle = pre.apiStyle
+  if (pre.vision != null) row.vision = pre.vision
+  if (pre.supportsTools != null) row.supportsTools = pre.supportsTools
   if (row._new && /^provider-/.test(row.id)) row.id = name
 }
 async function probe(row: PRow) {
@@ -222,13 +308,15 @@ const curProfile = computed(() => profiles.value.find(p => p.id === selProfile.v
 function addProfile() {
   const id = 'profile-' + (profiles.value.length + 1)
   profiles.value.push({
-    id, name: '新模式', systemPrompt: '', tools: [...BUILTIN_TOOL_NAMES],
+    id, name: '新模式', systemPrompt: DEFAULT_SYSTEM_PROMPT, tools: [...BUILTIN_TOOL_NAMES],
     providerId: providers.value[0]?.id ?? '', injectAgentsMd: true, params: {}, _new: true,
   })
   selProfile.value = id
 }
 function delProfile(i: number) {
   const id = profiles.value[i].id
+  const usedBySession = (store.allSessions || []).some((s: any) => s.profileId === id)
+  if (usedBySession) { toast(`工作模式「${id}」仍被现有会话引用，不能删除`, true); return }
   profiles.value.splice(i, 1)
   if (selProfile.value === id) selProfile.value = profiles.value[0]?.id ?? ''
 }
@@ -259,7 +347,7 @@ async function copyLink() {
   try {
     const r = await api.link()
     linkUrl.value = r.url || ''
-    try { await navigator.clipboard.writeText(r.url); toast('登录链接已复制') }
+    try { await copyTextSafe(r.url); toast('登录链接已复制') }
     catch { toast('已生成链接，请手动复制') }
   } catch (e: any) { toast('获取链接失败：' + e.message, true) }
 }
@@ -412,7 +500,7 @@ const FONT_OPTS = [
                       </div>
                       <div class="field"><label>模型名称</label><input type="text" v-model="p.model" placeholder="例如 deepseek-chat" /></div>
                       <div class="field span2"><label>接口地址</label><input type="text" v-model="p.baseURL" placeholder="https://api.example.com/v1" /></div>
-                      <div class="field span2"><label>API 密钥</label><input type="password" v-model="p.apiKey" placeholder="sk-…" /></div>
+                      <div class="field span2"><label>API 密钥</label><input type="password" :value="p._keyDirty ? p.apiKey : ''" :placeholder="p._keyMask || 'sk-…'" autocomplete="new-password" @input="onKeyInput(p, $event)" /></div>
                     </div>
 
                     <details class="adv">
@@ -570,7 +658,7 @@ const FONT_OPTS = [
                 </div>
               </details>
 
-              <p class="meta-line bind-line">监听地址由启动参数决定：<span class="mono">{{ settings.bind }}:{{ settings.port }}</span></p>
+              <p class="meta-line bind-line">监听地址由启动参数决定：<span class="mono">{{ store.runtime?.bind || settings.bind }}:{{ store.runtime?.port || settings.port }}</span></p>
             </section>
 
             <!-- ============ 敏感规则 ============ -->

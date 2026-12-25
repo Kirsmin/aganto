@@ -3,7 +3,7 @@ import * as path from 'node:path'
 import { ToolParams, TOOL_VERSION } from '@aganto/schema'
 import type { z } from 'zod'
 import type { ToolDef, ToolContext, ToolResultValue } from './types.js'
-import { absPath, errResult } from './util.js'
+import { absPath, errResult, contentHash } from './util.js'
 
 type Args = z.infer<typeof ToolParams.Write>
 
@@ -23,6 +23,12 @@ export const writeTool: ToolDef = {
   },
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     const p = absPath(ctx, argv.file_path)
+    // 覆盖已存在文件前必须 Read（与系统提示词一致；新建文件不受限）
+    let existing: string | null = null
+    try { existing = await fs.readFile(p, 'utf8') } catch { existing = null }
+    if (existing !== null && !ctx.services.hasRead(p, contentHash(existing))) {
+      return errResult(`Write refused: ${p} already exists and has not been read in this session (or changed since the last Read). Use the Read tool first before overwriting it.`)
+    }
     // 自动建父目录；原子写由 services.fs.writeFile 负责
     try {
       await fs.mkdir(path.dirname(p), { recursive: true })
@@ -34,7 +40,7 @@ export const writeTool: ToolDef = {
     } catch (e: any) {
       return errResult(`Write failed for ${p}: ${e?.message ?? e}`)
     }
-    ctx.services.markRead(p)
+    ctx.services.markRead(p, contentHash(argv.content))
     return { content: `Wrote ${Buffer.byteLength(argv.content)} bytes to ${p}` }
   },
 }

@@ -20,11 +20,20 @@ export const jobOutputTool: ToolDef = {
   },
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     try {
-      const r = ctx.services.jobs.output(argv.job_id, argv.offset ?? 0)
-      const header = `job ${argv.job_id} (${r.command}) — ${r.done ? `done (exit ${r.exitCode})` : 'running'}, ${r.total} chars total`
-      const body = r.output || '(no new output)'
-      const tail = r.output.length ? `\n[next offset=${r.nextOffset}${r.done ? '' : '; poll again for more'}]` : ''
-      return { content: await inlineOrBlob(`${header}\n${body}${tail}`, ctx.services.blobPut) }
+      const offset = argv.offset ?? 0
+      const r = ctx.services.jobs.output(argv.job_id, offset)
+      const MAX_BODY = 24_000
+      let body = r.output || '(no new output)'
+      let next = r.nextOffset
+      let clipped = false
+      if (body.length > MAX_BODY) {
+        body = body.slice(0, MAX_BODY)
+        next = offset + MAX_BODY
+        clipped = true
+      }
+      const gap = (r.droppedChars ?? 0) > 0 ? `\n[gap] 中间 ${r.droppedChars} 个字符已因 200KB 环形缓冲上限被丢弃` : ''
+      const header = `job ${argv.job_id} (${r.command}) — ${r.done ? `done (exit ${r.exitCode})` : 'running'}, ${r.total} chars total\n[next offset=${next}${r.done && !clipped ? '' : '; poll again for more'}]${gap}`
+      return { content: await inlineOrBlob(`${header}\n${body}`, ctx.services.blobPut) }
     } catch (e: any) {
       return errResult(`job_output failed: ${e?.message ?? e}`)
     }

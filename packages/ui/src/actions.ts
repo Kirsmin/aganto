@@ -2,6 +2,7 @@ import { store, resetEvents, pushEvents, clearDelta, toast, currentProject, draf
 import { api } from './api'
 import { connect, subscribe } from './ws'
 import { permissionLabel, sessionTitle } from './utils'
+import { pickRestorableSessionId } from './sessionRestore'
 
 const LS = {
   project: 'aganto.projectId',
@@ -41,8 +42,13 @@ export async function refreshAllSessions(): Promise<void> {
 }
 
 export function resubscribe() {
-  const ids = [store.sessionId, ...store.agents.map((a: any) => a.id || a.childId)].filter(Boolean)
-  subscribe(ids)
+  // 当前会话 + 已知子代理会话（含之后新增的：refreshAgents 后会再调一次）
+  const ids = [
+    store.sessionId,
+    ...(store.agents || []).map((a: any) => a.id || a.childId),
+    ...store.allSessions.filter(s => s.parentSession && s.parentSession === store.sessionId).map(s => s.id),
+  ].filter(Boolean)
+  subscribe(Array.from(new Set(ids)))
 }
 
 function clearSessionState() {
@@ -70,14 +76,8 @@ function applyProjectSelection(pid: string) {
 }
 
 function pickRestorableSession(pid: string): string {
-  const candidates = store.allSessions
-    .filter(s => s.projectId === pid && !s.parentSession && !s.retiredAt && (s.eventCount ?? 0) > 0)
-    .sort((a, b) => b.createdAt - a.createdAt)
-  const savedS = localStorage.getItem(LS.session(pid))
-  // '' 表示用户显式新建草稿：刷新/重连后仍保持草稿，不跳回上一会话
-  if (savedS === '') return ''
-  if (savedS && candidates.some(s => s.id === savedS)) return savedS
-  return candidates[0]?.id || ''
+  // localStorage 里存的可能是子会话：存在且未归档就恢复到它
+  return pickRestorableSessionId(store.allSessions as unknown as import('./sessionRestore').RestorableSession[], pid, localStorage.getItem(LS.session(pid)))
 }
 
 export async function bootstrap() {
@@ -92,6 +92,7 @@ export async function bootstrap() {
     store.profiles = b.profiles || []
     store.plugins = b.plugins || []
     store.devices = b.devices || []
+    if (b.runtime) store.runtime = { bind: b.runtime.bind || '', port: b.runtime.port || 0 }
     store.authFailed = false
     store.ready = true
   } catch (e: any) {
@@ -109,10 +110,24 @@ export async function bootstrap() {
         refreshAllSessions()
         refreshProjectUsage()
         refreshContextEstimate()
+        void refreshAgents()
       }, 500)
     })
+    // 子代理目录变化：刷新 agents 并把新增子会话加进 ws 订阅
+    let agentTimer: any = null
+    window.addEventListener('aganto:agents-changed', () => {
+      clearTimeout(agentTimer)
+      agentTimer = setTimeout(async () => {
+        await refreshAgents()
+        resubscribe()
+      }, 250)
+    })
     window.addEventListener('aganto:ws-open', () => {
-      if (store.ready) refreshAllSessions()
+      if (!store.ready) return
+      // 重连后不能只靠广播：主动拉一次会话列表 / 子代理 / 当前运行状态
+      void refreshAllSessions()
+      void refreshAgents().then(resubscribe)
+      void refreshRunState()
     })
     window.addEventListener('aganto:session-deleted', (ev: Event) => {
       const sid = (ev as CustomEvent).detail?.sessionId
@@ -189,6 +204,7 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     pushEvents(st.events || [])
     store.hasMore = !!st.hasMore
     store.run = st.run ? { runId: st.run.runId ?? null, status: (st.run.status as any) || 'idle' } : null
+    store.queueHold = !!st.queueHold
     if (st.run?.runId || st.run?.status) {
       store.sessionRuns[id] = { runId: st.run.runId ?? null, status: st.run.status || 'idle' }
     }
@@ -199,6 +215,7 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     store.serverApproval = st.pendingApproval || null
     store.modal = ''
     refreshContextEstimate()
+    void refreshAgents() // sessionState 只给 children，这里补齐整棵子树（并扩展订阅）
     if (st.session?.profileId) {
       store.profileId = st.session.profileId
       localStorage.setItem(LS.profile, st.session.profileId)
@@ -319,11 +336,41 @@ export async function renameSession(id: string, name: string): Promise<boolean> 
 }
 
 export async function refreshAgents() {
-  if (!store.sessionId) return
+  if (!store.sessionId) { store.agents = []; return }
+  const sid = store.sessionId
   try {
-    const r = await api.agents(store.sessionId, 'descendants')
+    const r = await api.agents(sid, 'descendants')
+    if (store.sessionId !== sid) return
     store.agents = r?.agents || []
+    // 新出现的子会话立刻进入订阅，否则它的运行状态永远看不到
+    if (store.agents.length) resubscribe()
   } catch { /* ignore */ }
+}
+
+/**
+ * 轻量刷新运行状态（重连后 store.run 可能永久停在 running）。
+ * 复用已有的 sessionState 接口，只取尾部 1 条事件，不重建时间线。
+ */
+export async function refreshRunState() {
+  const sid = store.sessionId
+  if (!sid) return
+  try {
+    const st = await api.sessionState(sid, 0, 1)
+    if (store.sessionId !== sid) return
+    const status = st?.run?.status
+    if (status) {
+      store.run = { runId: st.run.runId ?? null, status }
+      store.sessionRuns[sid] = { runId: st.run.runId ?? null, status }
+      if (status === 'idle' || status === 'paused') clearDelta()
+    } else {
+      store.run = null
+      delete store.sessionRuns[sid]
+    }
+    if (Array.isArray(st?.queue)) store.queue = st.queue
+    if (typeof st?.queueHold === 'boolean') store.queueHold = st.queueHold
+    if (st && 'pendingApproval' in st) store.serverApproval = st.pendingApproval || null
+    if (Array.isArray(st?.agents) && st.agents.length) store.agents = st.agents
+  } catch { /* 刷新失败不影响主流程 */ }
 }
 
 export async function setPermission(mode: 'manual' | 'auto' | 'full') {

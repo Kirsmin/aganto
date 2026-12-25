@@ -53,10 +53,8 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return next()
   })
 
-  const requireGrant = (c: any, sessionId: string): boolean => {
-    const device = (c as any).get('device')
-    return host.store.hasGrant(device.id, sessionId)
-  }
+  // 配对设备 = 全权（设备 cookie 是唯一鉴权边界；per-session grant 仅作历史兼容字段保留）
+  const requireGrant = (_c: any, sessionId: string): boolean => !!host.store.getSession(sessionId)
 
   const maskProviders = (list: ProviderProfile[]) =>
     list.map((p) => ({ ...p, apiKey: p.apiKey ? `****${p.apiKey.slice(-4)}` : '' }))
@@ -69,6 +67,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     profiles: host.config.profiles,
     plugins: host.supervisor.list(),
     devices: host.store.deviceList(),
+    runtime: { bind: opts.bind, port: opts.port },
   }))
 
   // ---------- projects / sessions ----------
@@ -218,11 +217,13 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({
       session, events, hasMore,
       run: { runId: rt.activeRun?.runId ?? null, status: rt.activeRun?.status ?? 'idle' },
+      queueHold: rt.queueHold,
       queue: host.store.queueList(session.projectId),
       permission: host.sessionPermission(id),
       agents: host.agentList(id, 'children'),
       todos: proj.todos,
       pendingApproval: pending ? { approvalId: pending.approvalId, planId: pending.planId, items: pending.items, reasons: pending.reasons } : null,
+      pendingApprovals: proj.pendingApprovals.map((a) => ({ approvalId: a.approvalId, planId: a.planId, items: a.items, reasons: a.reasons })),
       usage: proj.usage,
       usageSeq: proj.events.length ? proj.events[proj.events.length - 1].seq : 0,
     })
@@ -242,8 +243,11 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const body = InterruptRequest.parse(await c.req.json())
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
     if (body.level === 'hard' && body.text) {
+      // 空闲时直接发新 run；运行中用持久化 abort-insert 队列项，run 结束后最高优先消费
       const rt = host.runtime(body.sessionId)
-      rt.pendingInsert = { text: body.text }
+      if (rt.activeRun) host.enqueueOrStart(body.sessionId, body.text, 'abort-insert')
+      else host.enqueueOrStart(body.sessionId, body.text, 'queue')
+      return c.json({ ok: true })
     }
     host.interrupt(body.sessionId, body.level)
     return c.json({ ok: true })
@@ -263,6 +267,11 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     host.store.queueRemove(item.id)
     host.broadcastQueue(item.projectId)
     return c.json({ ok: true })
+  })
+  app.post('/api/session/:id/queue/resume', (c) => {
+    const id = c.req.param('id')
+    if (!host.store.getSession(id)) return c.json({ error: '未知 session' }, 404)
+    return c.json(host.resumeQueue(id))
   })
   app.post('/api/queue/:id/send', (c) => {
     const item = host.store.queueGet(c.req.param('id'))
@@ -296,7 +305,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   // ---------- approval / permission ----------
   app.post('/api/approval', async (c) => {
     const body = ApprovalDecision.parse(await c.req.json())
-    const r = host.decideApproval(body.approvalId, body.decision, body.modifiedPlan as any, body.remember ?? false, 'user')
+    const r = host.decideApproval(body.approvalId, body.decision, undefined, body.remember ?? false, 'user')
     return c.json(r, r.ok ? 200 : 400)
   })
 
@@ -306,13 +315,14 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (!project) return c.json({ error: '未知 project' }, 404)
     if (!['manual', 'auto', 'full'].includes(mode)) return c.json({ error: '非法档位' }, 400)
     const from = host.permission(projectId)
-    const lead = host.store.listSessions(projectId).find((s) => !s.parentSession)
-    if (lead) {
-      host.commit([{ t: 'permission.change', projectId, sessionId: lead.id, payload: { from, to: mode, by: 'user' } }])
-    } else {
-      project.permission = mode
-      host.store.putProject(project)
+    project.permission = mode
+    host.store.putProject(project)
+    const leads = host.store.listSessions(projectId).filter((s) => !s.parentSession)
+    if (leads.length) {
+      // 事件写进所有根会话（审计 + 兼容 latestPermission），并广播项目级权限消息给所有设备
+      host.commit(leads.map((lead) => ({ t: 'permission.change' as const, projectId, sessionId: lead.id, payload: { from, to: mode, by: 'user' as const } })))
     }
+    host.broadcast({ type: 'permission', projectId, mode })
     return c.json({ ok: true })
   })
 
@@ -334,10 +344,14 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const ref = c.req.param('ref')
     if (!host.store.blobExists(ref)) return c.json({ error: '无此 blob' }, 404)
     const content = host.store.blobGet(ref)
-    const offset = Number(c.req.query('offset') ?? 1)
-    const limit = Number(c.req.query('limit') ?? 2000)
     const lines = content.split('\n')
-    return c.json({ content: lines.slice(offset - 1, offset - 1 + limit).join('\n'), size: content.length, offset })
+    const hasLimit = c.req.query('limit') !== undefined || c.req.query('offset') !== undefined
+    const offset = Math.max(1, Number(c.req.query('offset') ?? 1))
+    const limit = Math.max(1, Number(c.req.query('limit') ?? lines.length))
+    // 显式分页时切片并告知 total/truncated；不传分页参数时返回完整内容（UI「加载完整结果」）
+    const slice = hasLimit ? lines.slice(offset - 1, offset - 1 + limit) : lines
+    const shownEnd = hasLimit ? Math.min(lines.length, offset - 1 + slice.length) : lines.length
+    return c.json({ content: slice.join('\n'), size: content.length, offset, totalLines: lines.length, truncated: shownEnd < lines.length, nextOffset: shownEnd < lines.length ? shownEnd + 1 : null })
   })
 
   // 图片 blob：UI <img> 直接引用（cookie 认证）；mime 白名单防注入
@@ -354,9 +368,13 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   app.get('/api/jobs/:id', (c) => {
     const job = host.jobs.get(c.req.param('id'))
     if (!job) return c.json({ error: '无此 job' }, 404)
-    return c.json({ command: job.command, output: job.buf.slice(-30000), done: job.done, exitCode: job.exitCode })
+    return c.json({ command: job.command, sessionId: (job as any).sessionId, output: job.buf.slice(-30000), done: job.done, exitCode: job.exitCode })
   })
-  app.get('/api/jobs', (c) => c.json({ jobs: [...host.jobs.entries()].map(([id, j]) => ({ id, command: j.command, done: j.done, exitCode: j.exitCode })) }))
+  app.get('/api/jobs', (c) => {
+    const sid = c.req.query('sessionId')
+    const entries = [...host.jobs.entries()].filter(([, j]) => !sid || (j as any).sessionId === sid)
+    return c.json({ jobs: entries.map(([id, j]) => ({ id, command: j.command, sessionId: (j as any).sessionId, done: j.done, exitCode: j.exitCode })) })
+  })
 
   // ---------- 上下文编辑 / 报价 / 分叉 ----------
   const renderEventsFor = (sessionId: string, events: Event[]) => {
@@ -377,11 +395,27 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   }
   const renderFor = (sessionId: string) => renderEventsFor(sessionId, host.store.sessionEvents(sessionId))
 
+  app.get('/api/context/estimate/:sessionId', (c) => {
+    const id = c.req.param('sessionId')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    const events = host.store.sessionEvents(id)
+    const r = renderEventsFor(id, events)
+    const profile = host.profileFor(id)
+    const provider = host.config.provider(profile.providerId)
+    const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
+    return c.json({
+      estimateTokens: Math.round(r.estimateTokens * calib),
+      rawEstimateTokens: r.estimateTokens,
+      contextWindow: provider?.contextWindow ?? 0,
+      calibrated: calib,
+    })
+  })
+
   app.get('/api/context/:sessionId', (c) => {
     const id = c.req.param('sessionId')
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
-    const r = renderFor(id)
     const events = host.store.sessionEvents(id)
+    const r = renderEventsFor(id, events)
     const edited = applyCtxEdits(baseMessages(events), host.projection(id).ctxEdits) as any[]
     const toolInfo = new Map<string, { tool: string; outcome: string; argv: any }>()
     for (const e of events) {
@@ -445,13 +479,30 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
 
   app.post('/api/ctxedit', async (c) => {
-    const body = CtxEditRequest.parse(await c.req.json())
+    const raw = await c.req.json()
+    // 批量：{ sessionId, ops: [{op, anchorSeq, ...}] } → 一次事务、一次广播
+    if (raw && Array.isArray(raw.ops)) {
+      const sessionId = String(raw.sessionId ?? '')
+      if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
+      const rt = host.runtime(sessionId)
+      if (rt.header.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
+      const events = raw.ops.map((op: any) => {
+        const body = CtxEditRequest.parse({ ...op, sessionId })
+        return {
+          t: 'ctx.edit' as const, projectId: rt.header.projectId, sessionId,
+          payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, inclusive: body.inclusive, message: body.message, order: body.order },
+        }
+      })
+      const committed = host.commit(events)
+      return c.json({ ok: true, seqs: committed.map((e) => e.seq) })
+    }
+    const body = CtxEditRequest.parse(raw)
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
     const rt = host.runtime(body.sessionId)
     if (rt.header.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
     const [ev] = host.commit([{
       t: 'ctx.edit', projectId: rt.header.projectId, sessionId: body.sessionId,
-      payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, message: body.message, order: body.order },
+      payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, inclusive: body.inclusive, message: body.message, order: body.order },
     }])
     return c.json({ ok: true, seq: ev.seq })
   })
@@ -462,7 +513,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const events = host.store.sessionEvents(sessionId)
     const profile = host.profileFor(sessionId)
     const provider = host.config.provider(profile.providerId)
-    const calib = provider ? host.config.calibration(provider.id) : 1
+    const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
     // 基准与虚拟应用都走完整 renderContext（含 system prompt / lint / 预算），保证差值可比
     const baseTokens = Math.round(renderEventsFor(sessionId, events).estimateTokens * calib)
     const pseudo = (ops ?? []).map((op: any, i: number) => ({
@@ -546,8 +597,17 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   app.delete('/api/devices/:id', (c) => { revokeDevice(c.req.param('id')); return c.json({ ok: true }) })
 
   app.get('/api/link', (c) => {
-    const token = auth.newBootstrapToken()
-    return c.json({ url: `http://${opts.bind}:${opts.port}/?token=${token}` })
+    // 复用未消费的 bootstrap token（不废旧链接）；已被消费才生成新的一次性 token
+    const token = auth.peekToken() ?? auth.newBootstrapToken()
+    // 绑定 0.0.0.0 / :: 时用客户端实际访问的 Host 头（否则生成不可达链接）；IPv6 补方括号
+    const reqHost = c.req.header('host')
+    let host = opts.bind
+    if ((host === '0.0.0.0' || host === '::') && reqHost) {
+      host = reqHost.replace(/:\d+$/, '')
+    }
+    if (host.includes(':') && !host.startsWith('[')) host = `[${host}]`
+    const port = reqHost && (opts.bind === '0.0.0.0' || opts.bind === '::') ? `:${reqHost.split(':').pop()}` : `:${opts.port}`
+    return c.json({ url: `http://${host}${port}/?token=${token}` })
   })
 
   // ---------- plugins ----------
@@ -626,14 +686,20 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
           if (!state) return
           try {
             if (msg.type === 'events') {
-              const filtered = msg.events.filter((e: any) => state!.sessions.has(e.sessionId) && host.store.hasGrant(state!.deviceId, e.sessionId))
+              const filtered = msg.events.filter((e: any) => state!.sessions.has(e.sessionId))
               if (!filtered.length) return
               state.cursor = Math.max(state.cursor, ...filtered.map((e: any) => e.seq))
               ws.send(JSON.stringify({ type: 'events', events: filtered }))
             } else if (msg.type === 'delta' || msg.type === 'run' || msg.type === 'session') {
               if (state.sessions.has(msg.sessionId)) ws.send(JSON.stringify(msg))
             } else if (msg.type === 'queue') {
-              ws.send(JSON.stringify(msg))
+              // 仅推送给订阅了该项目会话的设备
+              let interested = false
+              for (const sid of state!.sessions) {
+                const h = host.store.getSession(sid)
+                if (h && h.projectId === msg.projectId) { interested = true; break }
+              }
+              if (interested) ws.send(JSON.stringify(msg))
             }
           } catch {}
         }
@@ -645,7 +711,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
         try { msg = WsClient.parse(JSON.parse(String(evt.data))) } catch { return }
         if (msg.type === 'ping') { ws.send(JSON.stringify({ type: 'pong' })); return }
         if (msg.type === 'subscribe') {
-          const granted = msg.sessionIds.filter((id: string) => host.store.hasGrant(state!.deviceId, id) && !!host.store.getSession(id))
+          const granted = msg.sessionIds.filter((id: string) => !!host.store.getSession(id))
           state.sessions = new Set(granted)
           state.cursor = msg.cursor
           // 断线补齐：仅在订阅了具体会话时按会话过滤补齐；空订阅绝不回传全库事件

@@ -6,7 +6,7 @@ import { fmtTok, blobImageSrc, TOOL_OUTCOME_LABELS } from '../utils'
 import { toolIcon } from '../toolsMeta'
 import {
   ROLE_FILTERS, roleLabel, roleTagClass, filterByRole, countByRole,
-  toolCallSummary, previewText, inclusiveTruncateAnchor, type RoleFilter,
+  toolCallSummary, previewText, type RoleFilter,
 } from '../contextItems'
 import Icon from '../components/Icon.vue'
 import Dialog from '../components/ui/Dialog.vue'
@@ -94,9 +94,8 @@ async function doRemove() {
   if (!s.length || !store.sessionId) { if (!s.length) toast('请先勾选要移除的条目', true); return }
   busy.value = true
   try {
-    for (const seq of [...s].sort((a, b) => b - a)) {
-      await api.ctxEdit({ sessionId: store.sessionId, op: 'remove', anchorSeq: seq })
-    }
+    // 批量移除：一次请求、一个事务、一次广播
+    await api.ctxEditMany(store.sessionId, s.map(seq => ({ op: 'remove', anchorSeq: seq })))
     toast(`已移除 ${s.length} 条记录`)
     await load()
   } catch (e: any) { toast('移除失败：' + e.message, true) }
@@ -106,17 +105,17 @@ async function doRemove() {
 function doTruncate() {
   const s = selectedSeqs.value
   if (!s.length) { toast('请先勾选要保留到哪一条', true); return }
-  runOp({ op: 'truncate', anchorSeq: inclusiveTruncateAnchor(s) }, '截断')
+  // 以当前渲染顺序的“最后一条所选”为锚点，显式 inclusive（不再用 max(seq)+1 的数值 hack）
+  const ordered = items.value.filter((h: any) => sel[h.seq])
+  const anchorSeq = ordered[ordered.length - 1]?.seq ?? s[s.length - 1]
+  runOp({ op: 'truncate', anchorSeq, inclusive: true }, '截断')
 }
 
 function doInsert() {
   const a = anchor()
   if (a == null) { toast('当前没有可插入的位置', true); return }
-  let content: any = insContent.value
-  const trimmed = insContent.value.trim()
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-    try { content = JSON.parse(trimmed) } catch { /* 保留字符串 */ }
-  }
+  // 不再自动 JSON.parse：粘贴进去的文本原样作为纯文本内容插入（结构化内容需要后端协议支持）
+  const content = insContent.value
   showInsert.value = false
   insContent.value = ''
   runOp({ op: 'insert', anchorSeq: a, position: insPos.value, message: { role: insRole.value, content } }, '插入')
@@ -295,14 +294,16 @@ onUnmounted(() => clearTimeout(quoteTimer))
                 <option value="user">用户</option>
                 <option value="assistant">助手</option>
                 <option value="system">系统提示</option>
-                <option value="tool">工具结果</option>
+                <!-- TODO(后端): tool 角色需要同时提供 tool_call_id 配对与多段 content，
+                     当前 ctx.edit 协议只支持纯文本 message，先禁用该选项避免插入非法上下文 -->
+                <option value="tool" disabled>工具结果（需后端支持）</option>
               </select>
               <select v-model="insPos" aria-label="插入位置">
                 <option value="after">在所选之后</option>
                 <option value="before">在所选之前</option>
               </select>
             </div>
-            <textarea v-model="insContent" rows="3" placeholder="输入文本，或粘贴 JSON 格式的多段内容"></textarea>
+            <textarea v-model="insContent" rows="3" placeholder="输入要插入的纯文本内容（原样发送，不会解析为 JSON）"></textarea>
             <div class="ie-foot">
               <span class="dim">锚点：#{{ anchor() ?? 0 }}</span>
               <span class="sp"></span>

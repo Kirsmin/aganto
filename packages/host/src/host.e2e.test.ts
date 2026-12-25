@@ -22,12 +22,12 @@ function setup(handler: (body: any, i: number) => ScriptStep) {
   host.config.saveProviders([{
     id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model',
     thinking: 'off', reasoningPassback: 'always', supportsTools: true,
-    cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false,
+    cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat',
   }])
   host.config.saveProfiles([{
     id: 'default', name: '默认', systemPrompt: '你是测试助手',
     tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash', 'git', 'Delete', 'Move', 'TodoWrite', 'expand', 'subagent', 'send_message', 'list_agents'],
-    providerId: 'mock', params: {},
+    providerId: 'mock', injectAgentsMd: true, params: {},
   }])
   const project: Project = { id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() }
   host.store.putProject(project)
@@ -224,7 +224,7 @@ describe('崩溃恢复', () => {
     const pre = fs.readFileSync(path.join(dir, 'f.txt'))
     const { hashBytes } = await import('./fsjournal.js')
     host1.store.commit([
-      { t: 'tool.started', projectId: 'p1', sessionId: 's1', runId: 'r1', payload: { callId: 'c1', tool: 'Write', toolVersion: '1', argv: { file_path: 'f.txt', content: 'after' }, resourceKeys: [path.join(dir, 'f.txt')], undo: { kind: 'restore', fidelity: 'exact' }, intent: { kind: 'write-file', resourceKeys: [path.join(dir, 'f.txt')], summary: '写' } } },
+      { t: 'tool.started', projectId: 'p1', sessionId: 's1', runId: 'r1', payload: { callId: 'c1', tool: 'Write', toolVersion: '1', argv: { file_path: 'f.txt', content: 'after' }, resourceKeys: [path.join(dir, 'f.txt')], readonly: false, destructive: false, intent: { kind: 'write-file', resourceKeys: [path.join(dir, 'f.txt')], summary: '写' } } },
     ], [{ callId: 'c1', txId: 'tx', projectId: 'p1', sessionId: 's1', kind: 'intent', path: path.join(dir, 'f.txt'), resourceKey: path.join(dir, 'f.txt'), preHash: hashBytes(pre), preBlobRef: host1.store.blobPut(pre), existed: true }])
     host1.close()
     // 模拟写入已应用但结果未记录
@@ -267,7 +267,7 @@ describe('SubAgent', () => {
     // 退役 tombstone
     host.retire(childId, 'done')
     expect(host.projection('s1').agents.get(childId)?.retired).toBe('done')
-    expect(host.agentList('s1', 'children').length).toBe(0)
+    expect(host.agentList('s1', 'children').find((a) => a.id === childId)?.status).toBe('retired')
   })
 
   test('send_message：inbox 先落盘；相邻血缘限制', async () => {

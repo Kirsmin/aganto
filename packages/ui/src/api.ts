@@ -91,6 +91,8 @@ export const api = {
   },
 
   ctxEdit: (body: any) => req('POST', '/api/ctxedit', body),
+  ctxEditMany: (sessionId: string, ops: any[]) => req('POST', '/api/ctxedit', { sessionId, ops }),
+  resumeQueue: (sessionId: string) => req('POST', `/api/session/${encodeURIComponent(sessionId)}/queue/resume`),
   context: (sessionId: string) => req('GET', `/api/context/${encodeURIComponent(sessionId)}`),
   ctxQuote: (body: { sessionId: string; ops: any[] }) => req('POST', '/api/ctx/quote', body),
   fork: (sessionId: string, fromSeq: number) => req('POST', '/api/fork', { sessionId, fromSeq }),

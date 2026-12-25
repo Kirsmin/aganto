@@ -5,7 +5,7 @@ import { api } from '../../api'
 import { createSession, setPermission, startNewSession, retireSession, restoreSession } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
 import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, permissionLabel } from '../../utils'
-import { slashQuery, matchCommands, type SlashCommand } from '../../commands'
+import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
 import type { UserAttachment } from '@aganto/schema'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
@@ -17,8 +17,12 @@ const draft = ref('')
 const sending = ref(false)
 const mode = ref<'queue' | 'insert' | 'abort-insert'>(store.settings?.messaging?.defaultMode || 'queue')
 watch(() => store.settings?.messaging?.defaultMode, (m) => { if (m) mode.value = m })
+// 模型覆盖按会话记忆：切换会话（含草稿）时不沿用上一个项目的选择
+const overrideBySession = new Map<string, string>()
 const overrideProvider = ref('')
-const running = computed(() => store.run?.status === 'running')
+const awaitingApproval = computed(() => store.run?.status === 'waiting-approval')
+// waiting-approval 同样是“这一轮还没跑完”：停止按钮、发送模式、/stop 都必须可用
+const running = computed(() => store.run?.status === 'running' || awaitingApproval.value)
 const paused = computed(() => store.run?.status === 'paused')
 const isRetired = computed(() => !!store.session?.retiredAt)
 
@@ -51,6 +55,7 @@ const permIcon = computed(() => store.permission === 'manual' ? 'shield' : store
 const permissionLabelShort = computed(() => permissionLabel(store.permission))
 const placeholder = computed(() => {
   if (isRetired.value) return '该会话已归档'
+  if (awaitingApproval.value) return '等待操作确认中，可继续输入（消息将排队）…'
   if (running.value || paused.value) {
     if (mode.value === 'insert') return '运行中，消息将在当前步骤结束后插入…'
     if (mode.value === 'abort-insert') return '运行中，发送将中断当前任务…'
@@ -75,8 +80,9 @@ const slashQueryText = computed(() => slashQuery(draft.value))
 const slashDismissed = ref(false)
 watch(draft, () => { slashDismissed.value = false })
 const slashOpen = computed(() => slashQueryText.value !== null && !slashDismissed.value)
+const slashScope = computed(() => ({ session: !!store.sessionId, running: running.value }))
 const slashItems = computed<SlashCommand[]>(() => slashOpen.value
-  ? matchCommands(slashQueryText.value || '', { session: !!store.sessionId, running: running.value })
+  ? matchCommands(slashQueryText.value || '', slashScope.value)
   : [])
 const slashIdx = ref(0)
 watch(slashItems, (list) => { if (slashIdx.value >= list.length) slashIdx.value = Math.max(0, list.length - 1) })
@@ -84,6 +90,11 @@ function moveSlash(d: number) {
   const n = slashItems.value.length
   if (!n) return
   slashIdx.value = (slashIdx.value + d + n) % n
+}
+// TODO(后端): /compact 需要 host 提供主动压缩接口（把早期历史折叠成摘要事件）；
+// 目前只在命令表/菜单里露出，触发时给出说明，不改动现有发送逻辑。
+function doCompact() {
+  toast('压缩上下文尚未开放：可在「上下文裁切」中手动移除或截断历史')
 }
 function runSlash(c: SlashCommand) {
   draft.value = ''
@@ -94,6 +105,7 @@ function runSlash(c: SlashCommand) {
     case 'stop': doInterrupt('hard'); break
     case 'usage': store.infoOpen = true; break
     case 'context': emit('openContext'); store.modal = 'context'; break
+    case 'compact': doCompact(); break
     case 'permission': openMenu.value = 'perm'; break
     case 'model': openMenu.value = 'model'; break
     case 'settings': store.modal = 'settings'; break
@@ -157,10 +169,18 @@ function onKeydown(e: KeyboardEvent) {
   if (slashOpen.value) {
     if (e.key === 'ArrowDown') { e.preventDefault(); moveSlash(1); return }
     if (e.key === 'ArrowUp') { e.preventDefault(); moveSlash(-1); return }
-    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-      if (slashItems.value.length) { e.preventDefault(); runSlash(slashItems.value[slashIdx.value]); return }
+    if (e.key === 'Tab') {
+      // Tab 只做补全，不执行命令；补全后再按 Enter 才是“明确选择”
+      const c = slashItems.value[slashIdx.value]
+      if (c) { e.preventDefault(); draft.value = slashCompletion(c); nextTick(() => { autosize(); focus() }) }
+      return
     }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); slashDismissed.value = true; return }
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      const act = slashEnterAction(draft.value, slashScope.value)
+      if (act.kind === 'run' && act.cmd) { e.preventDefault(); runSlash(act.cmd); return }
+      // 无匹配 / 只输入了前缀（如 `/u`）：不劫持，按普通消息发送
+    }
   }
   if (openMenu.value && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenus(); return }
   if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); send() }
@@ -180,6 +200,10 @@ watch(() => store.sessionId, (newId, oldId) => {
   draftCache.set(oldId || '', draft.value)
   draft.value = draftCache.get(newId || '') || ''
   draftCache.delete(newId || '')
+  // 模型覆盖按会话记忆（草稿态 → 新建会话时继承草稿的选择）
+  overrideBySession.set(oldId || '', overrideProvider.value)
+  const inherited = newId && !oldId ? overrideBySession.get('') : undefined
+  overrideProvider.value = newId ? (overrideBySession.get(newId) ?? inherited ?? '') : ''
   clearAttachments()
   slashDismissed.value = true
   closeMenus()

@@ -16,10 +16,13 @@ export const ProviderProfile = z.object({
   ignoredParams: z.array(z.string()).default([]),
   // API 方言：chat = OpenAI Chat Completions；responses = OpenAI Responses API
   apiStyle: z.enum(['chat', 'responses']).default('chat'),
+  // 企业网关可选：自定义请求头 / URL query（如 api-version）
+  headers: z.record(z.string(), z.string()).optional(),
+  query: z.record(z.string(), z.string()).optional(),
   // 上下文窗口（token），用于 UI 占用提示（自动 compact 暂未实现）
-  contextWindow: z.number().optional(),
+  contextWindow: z.number().int().positive().optional(),
   // 未显式配置 maxTokens 时的默认输出上限（避免长 tool_call 被截断）
-  defaultMaxTokens: z.number().optional(),
+  defaultMaxTokens: z.number().int().positive().optional(),
 })
 export type ProviderProfile = z.infer<typeof ProviderProfile>
 
@@ -105,9 +108,10 @@ export const DEFAULT_SENSITIVE_RULES: SensitiveRule[] = [
   { id: 'ssh', kind: 'path-glob', pattern: '**/.ssh/**', enabled: true },
   { id: 'shellrc', kind: 'path-glob', pattern: '**/{.bashrc,.zshrc,.profile,.bash_profile,.zprofile}', enabled: true },
   { id: 'hooks', kind: 'path-glob', pattern: '**/.git/hooks/**', enabled: true },
-  { id: 'ci', kind: 'path-glob', pattern: '**/{.github/workflows,.gitlab-ci.yml,.circleci}/**', enabled: true },
+  { id: 'ci', kind: 'path-glob', pattern: '**/.github/workflows/**', enabled: true },
+  { id: 'ci-gitlab', kind: 'path-glob', pattern: '**/.gitlab-ci.yml', enabled: true },
+  { id: 'ci-circle', kind: 'path-glob', pattern: '**/.circleci/**', enabled: true },
   { id: 'deps', kind: 'path-glob', pattern: '**/{package.json,pnpm-lock.yaml,package-lock.json,yarn.lock,Cargo.toml,Cargo.lock,requirements.txt,pyproject.toml,go.mod,go.sum,bun.lockb}', enabled: true },
-  { id: 'execbit', kind: 'exec-bit', enabled: true },
   { id: 'destructive', kind: 'destructive', enabled: true },
   { id: 'network', kind: 'network', enabled: true },
 ]
@@ -115,18 +119,18 @@ export const DEFAULT_SENSITIVE_RULES: SensitiveRule[] = [
 // ---------- 设置 ----------
 export const Settings = z.object({
   bind: z.string().default('127.0.0.1'),
-  port: z.number().default(7887),
+  port: z.number().int().min(0).max(65535).default(7887),
   permission: z.object({ mode: z.enum(['manual', 'auto', 'full']).default('auto') }),
   approval: z.object({
-    timeoutSec: z.number().default(0),
+    timeoutSec: z.number().min(0).default(0),
     onTimeout: z.enum(['wait', 'execute', 'reviewer']).default('wait'),
     reviewerProviderId: z.string().optional(),
   }),
-  approvalMemory: z.object({ ttlSec: z.number().default(1800), maxUses: z.number().default(20) }),
-  subagent: z.object({ maxDepth: z.number().default(1), maxActive: z.number().default(8) }),
-  journal: z.object({ retainPerPath: z.number().default(20), ttlDays: z.number().default(7) }),
-  plugin: z.object({ idleKillSec: z.number().default(300), maxHeapMB: z.number().default(512) }),
-  tool: z.object({ deadlineSec: z.number().default(120), parallel: z.number().default(8) }),
+  approvalMemory: z.object({ ttlSec: z.number().min(0).default(1800), maxUses: z.number().int().min(1).default(20) }),
+  subagent: z.object({ maxDepth: z.number().int().min(0).default(1), maxActive: z.number().int().min(1).default(8) }),
+  journal: z.object({ retainPerPath: z.number().int().min(1).default(20), ttlDays: z.number().min(0).default(7) }),
+  plugin: z.object({ idleKillSec: z.number().min(0).default(300), maxHeapMB: z.number().int().min(64).default(512) }),
+  tool: z.object({ deadlineSec: z.number().positive().default(120), parallel: z.number().int().min(1).default(8) }),
   messaging: z.object({
     defaultMode: z.enum(['queue', 'insert', 'abort-insert']).default('queue'),
   }).default({ defaultMode: 'queue' }),

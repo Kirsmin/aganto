@@ -7,5 +7,5 @@
     "packages/tools/src/**/*.ts",
     "packages/host/src/**/*.ts"
   ],
-  "exclude": ["**/*.test.ts", "packages/ui"]
+  "exclude": ["packages/ui"]
 }

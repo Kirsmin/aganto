@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { pendingApproval, store, toast } from '../../store'
+import { pendingApproval, pendingApprovals, approvalReviewFailures, store, toast } from '../../store'
 import { api } from '../../api'
 import { translateGateReason } from '../../utils'
 import { previewRows, argSummary, toolLabel, toolIcon, type DiffRow } from '../../toolsMeta'
+import { ACTIVATABLE_SELECTOR, approvalKeyAction, isApplePlatform, type ApprovalKeyAction } from '../../approvalKeys'
+import { isDialogOpen } from '../../dialogStack'
 import Icon from '../Icon.vue'
 
 const deciding = ref(false)
@@ -16,6 +18,24 @@ const reasons = computed<string[]>(() => {
   const rs = (pendingApproval.value?.reasons || []).map(translateGateReason)
   return Array.from(new Set(rs.filter(Boolean)))
 })
+const queueTotal = computed(() => pendingApprovals.value.length)
+const reviewFailure = computed<string>(() => {
+  const id = pendingApproval.value?.approvalId
+  return (id && approvalReviewFailures.value.get(id)) || ''
+})
+
+// “记住”是项目级授权记忆（settings.approvalMemory），不是本会话
+const rememberMinutes = computed(() => {
+  const ttl = Number(store.settings?.approvalMemory?.ttlSec ?? 1800)
+  if (!Number.isFinite(ttl) || ttl <= 0) return 0
+  return Math.max(1, Math.round(ttl / 60))
+})
+const rememberLabel = computed(() => (rememberMinutes.value ? `在本项目中记住 ${rememberMinutes.value} 分钟` : '在本项目中记住此类操作'))
+const rememberTip = computed(() =>
+  rememberMinutes.value
+    ? `批准并在本项目内记住同类操作 ${rememberMinutes.value} 分钟（Ctrl/⌘+Enter）`
+    : '批准并在本项目内记住同类操作（Ctrl/⌘+Enter）',
+)
 
 const title = computed(() => {
   const n = items.value.length
@@ -41,36 +61,54 @@ function itemCmd(it: any): string { return String(it?.argv?.command ?? argSummar
 async function decide(decision: 'approve' | 'reject', remember = false) {
   const pa = pendingApproval.value
   if (!pa || deciding.value) return
+  const approvalId = pa.approvalId
   deciding.value = true
   try {
-    await api.approval({ approvalId: pa.approvalId, decision, remember: remember || undefined })
-    store.serverApproval = null
+    await api.approval({ approvalId, decision, remember: remember || undefined })
+    if (store.serverApproval && (store.serverApproval.approvalId === approvalId || !store.serverApproval.approvalId)) {
+      store.serverApproval = null
+    }
   } catch (e: any) { toast('提交确认失败：' + e.message, true) }
   finally { deciding.value = false }
 }
 defineExpose({ decide })
 
-function onKey(e: KeyboardEvent) {
-  if (e.isComposing || e.defaultPrevented) return
-  const pa = pendingApproval.value
-  if (!pa) return
-  // 有其它模态框打开时不拦截快捷键
-  if (document.querySelector('.ui-dialog__overlay')) return
-  if (document.querySelector('.menu, .slash-menu')) return
-  const el = e.target as HTMLElement | null
-  const tag = el?.tagName
-  const inText = tag === 'TEXTAREA' || (el as any)?.isContentEditable
-  if (inText && ((el as HTMLTextAreaElement).value || '').trim()) return
+function menuOpen(): boolean {
+  return !!document.querySelector('.menu, .slash-menu, .dock-panel')
+}
 
-  if (e.key === 'Enter') {
-    e.preventDefault()
-    e.stopPropagation()
-    decide('approve', e.metaKey || e.ctrlKey)
-  } else if (e.key === 'Escape') {
-    e.preventDefault()
-    e.stopPropagation()
-    decide('reject')
-  }
+function resolveAction(e: KeyboardEvent): ApprovalKeyAction {
+  const el = (document.activeElement || e.target) as HTMLElement | null
+  return approvalKeyAction({
+    key: e.key,
+    isComposing: e.isComposing,
+    keyCode: e.keyCode,
+    repeat: e.repeat,
+    metaKey: e.metaKey,
+    ctrlKey: e.ctrlKey,
+    shiftKey: e.shiftKey,
+    altKey: e.altKey,
+    defaultPrevented: e.defaultPrevented,
+    activeTag: el?.tagName || '',
+    activeContentEditable: !!(el as any)?.isContentEditable,
+    activeIsActivatable: typeof el?.closest === 'function' ? !!el.closest(ACTIVATABLE_SELECTOR) : false,
+    dialogOpen: isDialogOpen(),
+    menuOpen: menuOpen(),
+    hasPending: !!pendingApproval.value,
+    busy: deciding.value,
+    minimized: minimized.value,
+    apple: isApplePlatform(),
+  })
+}
+
+function onKey(e: KeyboardEvent) {
+  const act = resolveAction(e)
+  if (act === 'none') return
+  e.preventDefault()
+  e.stopPropagation()
+  if (act === 'approve') void decide('approve', false)
+  else if (act === 'approve-remember') void decide('approve', true)
+  else void decide('reject')
 }
 
 onMounted(() => window.addEventListener('keydown', onKey, true))
@@ -82,6 +120,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
     <div class="ah" :class="{ clickable: minimized }" @click="minimized && (minimized = false)">
       <span class="adot" aria-hidden="true"></span>
       <span class="akind">{{ title }}</span>
+      <span v-if="queueTotal > 1" class="aq-count" :title="`还有 ${queueTotal - 1} 项待确认`">1/{{ queueTotal }}</span>
       <span v-if="minimized" class="apeek">{{ argSummary(items[0]?.tool, items[0]?.argv) }}</span>
       <button class="icon-btn xs amin" type="button" :title="minimized ? '展开' : '最小化'" @click.stop="minimized = !minimized">
         <Icon :name="minimized ? 'chevron-up' : 'minus'" size="sm" />
@@ -89,6 +128,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
     </div>
 
     <div v-if="!minimized" class="ab">
+      <div v-if="reviewFailure" class="appr-review-failed" role="alert">
+        <Icon name="alert-triangle" size="sm" class="arf-ic" />
+        <span class="arf-main">
+          <span class="arf-title">审核失败</span>
+          <span class="arf-sub">辅助审核未完成，请人工确认。{{ reviewFailure }}</span>
+        </span>
+      </div>
       <div v-if="reasons.length" class="appr-reasons">
         <div v-for="(r, i) in reasons" :key="i" class="appr-reason">{{ r }}</div>
       </div>
@@ -116,17 +162,18 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
           <div v-if="(it.resourceKeys || []).length" class="res mono">{{ it.resourceKeys.slice(0, 4).join('、') }}{{ it.resourceKeys.length > 4 ? ` 等 ${it.resourceKeys.length} 项` : '' }}</div>
         </template>
       </div>
+      <div v-if="!items.length" class="appr-nopreview">该计划的操作详情不在已加载的历史里，仍可直接允许或拒绝。</div>
     </div>
 
     <div class="af">
       <div class="abtns">
-        <button v-if="items.length > 0" class="btn sec" type="button" :disabled="deciding" title="本次会话内记住此类授权（Ctrl/⌘+Enter）" @click="decide('approve', true)">
-          本会话内批准
+        <button v-if="items.length > 0" class="btn sec" type="button" :disabled="deciding" :title="rememberTip" @click="decide('approve', true)">
+          {{ rememberLabel }}
         </button>
-        <button class="btn sec" type="button" :disabled="deciding" @click="decide('reject')">
+        <button class="btn sec" type="button" :disabled="deciding" title="仅拒绝本次操作（Esc）" @click="decide('reject')">
           拒绝 <span class="btn-cap">Esc</span>
         </button>
-        <button class="btn pri" type="button" :disabled="deciding" @click="decide('approve', false)">
+        <button class="btn pri" type="button" :disabled="deciding" title="仅批准本次操作（Enter）" @click="decide('approve', false)">
           允许 <span class="btn-cap">↵</span>
         </button>
       </div>
@@ -148,13 +195,25 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
 .adot { width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .adot::before { content: ''; width: 6px; height: 6px; border-radius: var(--radius-full); background: var(--color-warning); }
 .akind { flex: none; color: var(--color-text); font-size: var(--text-lg); line-height: var(--leading-normal); font-weight: var(--weight-medium); }
+.aq-count { flex: none; font-size: var(--text-2xs); color: var(--color-text-muted); background: var(--color-fill-2); border-radius: var(--radius-full); padding: 1px 7px; }
 .apeek { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-faint); font-size: var(--text-xs); font-family: var(--font-mono); margin-left: var(--space-2); }
 .amin { margin-left: auto; }
 
 .ab { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: var(--space-2) var(--space-4) 0; gap: var(--space-2); }
+.appr-review-failed {
+  display: flex; align-items: flex-start; gap: var(--space-2);
+  padding: 8px 10px; border-radius: var(--radius-md);
+  background: var(--color-danger-soft); border: var(--p-hairline) solid var(--color-danger-bd);
+  color: var(--color-text-muted); font-size: var(--text-xs); line-height: var(--leading-normal);
+}
+.arf-ic { color: var(--color-danger); flex: none; margin-top: 2px; }
+.arf-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.arf-title { color: var(--color-danger); font-weight: var(--weight-medium); }
+.arf-sub { overflow-wrap: anywhere; }
 .appr-reasons { display: flex; flex-direction: column; gap: 2px; }
 .appr-reason { color: var(--color-warning); font-size: var(--text-xs); line-height: var(--leading-normal); }
 .appr-item { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.appr-nopreview { color: var(--color-text-faint); font-size: var(--text-xs); padding: var(--space-2) 0; }
 .body-shell {
   font-size: var(--code-font-size); line-height: 1.55; color: var(--color-text);
   background: var(--color-fill-1); border-radius: var(--radius-md); padding: 8px 12px;

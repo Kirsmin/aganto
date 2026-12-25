@@ -3,6 +3,7 @@ import { ToolParams, TOOL_VERSION } from '@aganto/schema'
 import type { z } from 'zod'
 import type { ToolDef, ToolContext, ToolResultValue } from './types.js'
 import { errResult, inlineOrBlob } from './util.js'
+import { sandboxAvailable, sandboxedBashArgv } from './sandbox.js'
 
 type Args = z.infer<typeof ToolParams.Bash>
 
@@ -37,7 +38,7 @@ export function bashResourceKeys(command: string, cwd: string): string[] {
 export const bashTool: ToolDef = {
   name: 'Bash',
   description:
-    'Execute a bash command (`bash -c`) in the session cwd and return combined stdout+stderr. Commands operating inside the project workspace run without approval; touching paths outside the workspace or making outbound network calls requires user approval. Timeout defaults to 120s (max 600s, argv.timeout in ms); on timeout or abort the whole process group is SIGKILL-ed. Non-zero exit code returns isError but still includes the output. cwd/env never persist across calls. run_in_background returns a job id; read its output later with job_output and stop it with job_kill.',
+    'Execute a bash command (`bash -c`) in the session cwd and return combined stdout+stderr. In auto mode commands run inside an OS sandbox (no network, workspace writable only) when available; the permission gate decides whether a command requires approval (paths outside workspace, network, or no sandbox). Timeout defaults to 120s (max 600s, argv.timeout in ms); on timeout or abort the whole process group is SIGKILL-ed. Non-zero exit code returns isError but still includes the output. cwd/env never persist across calls. run_in_background returns a job id; read its output later with job_output and stop it with job_kill.',
   params: ToolParams.Bash,
   version: TOOL_VERSION,
   readonly: false,
@@ -53,10 +54,12 @@ export const bashTool: ToolDef = {
     const timeoutMs = Math.min(argv.timeout ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
 
     if (argv.run_in_background) {
-      const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
+      // 后台任务默认不设超时（仅显式 argv.timeout 时生效，单位 ms，上限 24h）
+      const timeoutSec = argv.timeout ? Math.max(1, Math.round(Math.min(argv.timeout, 86_400_000) / 1000)) : 0
       try {
-        const job = await ctx.services.jobs.start(argv.command, ctx.cwd, timeoutSec)
-        return { content: `Started background job ${job.jobId} (timeout ${timeoutSec}s). Use job_output with this job_id to read output, job_kill to stop it.\n${job.preview}` }
+        const useSandbox = ctx.sandbox === true && sandboxAvailable()
+        const job = await ctx.services.jobs.start(argv.command, ctx.cwd, timeoutSec, useSandbox)
+        return { content: `Started background job ${job.jobId} (${timeoutSec > 0 ? `timeout ${timeoutSec}s` : 'no timeout'}). Use job_output with this job_id to read output, job_kill to stop it.\n${job.preview}` }
       } catch (e: any) {
         return errResult(`Failed to start background job: ${e?.message ?? e}`)
       }
@@ -64,7 +67,11 @@ export const bashTool: ToolDef = {
 
     let proc: Bun.Subprocess
     try {
-      proc = Bun.spawn(['bash', '-c', argv.command], {
+      const useSandbox = ctx.sandbox === true && sandboxAvailable()
+      const spawnArgv = useSandbox
+        ? sandboxedBashArgv(argv.command, ctx.cwd, ctx.workspaceRoot)
+        : ['bash', '-c', argv.command]
+      proc = Bun.spawn(spawnArgv, {
         cwd: ctx.cwd,
         stdout: 'pipe',
         stderr: 'pipe',

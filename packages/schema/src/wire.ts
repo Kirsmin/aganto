@@ -32,6 +32,7 @@ export const WsServer = z.discriminatedUnion('type', [
     type: z.literal('session'), sessionId: z.string(),
     name: z.string().optional(), retiredAt: z.number().nullable().optional(), deleted: z.boolean().optional(),
   }),
+  z.object({ type: z.literal('permission'), projectId: z.string(), mode: z.enum(['manual', 'auto', 'full']) }),
   z.object({ type: z.literal('revoked') }),
   z.object({ type: z.literal('pong') }),
 ])
@@ -61,6 +62,7 @@ export const CtxEditRequest = z.object({
   op: z.enum(['remove', 'insert', 'truncate', 'reorder']),
   anchorSeq: z.number(),
   position: z.enum(['before', 'after']).optional(),
+  inclusive: z.boolean().optional(),
   message: z.any().optional(),
   order: z.array(z.number()).optional(),
 })

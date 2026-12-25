@@ -11,7 +11,12 @@ function argOf(name: string): string | undefined {
   return i >= 0 ? process.argv[i + 1] : undefined
 }
 
-const command = process.argv[2]?.startsWith('-') ? 'serve' : (process.argv[2] ?? 'serve')
+const first = process.argv[2] ?? 'serve'
+if (first === '--help' || first === '-h' || first === 'help') {
+  console.log('用法: aganto [serve|link] [--data-dir DIR] [--bind ADDR] [--port N]')
+  process.exit(0)
+}
+const command = first.startsWith('-') ? 'serve' : first
 const dataDir = argOf('--data-dir') ?? process.env.AGANTO_DATA_DIR ?? path.join(os.homedir(), '.aganto')
 fs.mkdirSync(dataDir, { recursive: true })
 
@@ -99,12 +104,15 @@ console.log(`Agento 已启动`)
 console.log(`http://${bind}:${port}/?token=${token}`)
 
 host.recoverOnStartup()
-host.supervisor.warmAutoStart()
+await host.supervisor.warmAutoStart()
 
-const shutdown = () => {
+let shuttingDown = false
+const shutdown = async () => {
+  if (shuttingDown) return
+  shuttingDown = true
   try { fs.unlinkSync(path.join(dataDir, 'instance.json')) } catch {}
-  host.close()
+  try { await host.shutdown(5000) } catch { try { host.close() } catch {} }
   process.exit(0)
 }
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
+process.on('SIGINT', () => { void shutdown() })
+process.on('SIGTERM', () => { void shutdown() })

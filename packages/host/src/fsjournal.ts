@@ -11,6 +11,13 @@ export function hashBytes(buf: Uint8Array | string): string {
   return bytesToHex(blake3(typeof buf === 'string' ? new TextEncoder().encode(buf) : buf))
 }
 
+function realTarget(p: string): string {
+  try {
+    if (fs.lstatSync(p).isSymbolicLink()) return fs.realpathSync(p)
+  } catch { /* 不存在 → 用原路径 */ }
+  return p
+}
+
 function statMeta(p: string): { mode: number; uid: number; mtime: number; inode: number } | null {
   try {
     const s = fs.statSync(p)
@@ -29,7 +36,7 @@ function fsyncDir(dir: string) {
 export function makeFsService(store: Store): FsJournalService {
   return {
     async writeFile(p: string, content: string): Promise<FileOpMeta> {
-      p = path.resolve(p)
+      p = realTarget(path.resolve(p))
       const existed = fs.existsSync(p)
       let preHash: string | null = null, preBlobRef: string | null = null
       let preMode: number | undefined
@@ -55,7 +62,9 @@ export function makeFsService(store: Store): FsJournalService {
     },
 
     async deleteFile(p: string): Promise<FileOpMeta> {
-      p = path.resolve(p)
+      // 删除符号链接本身，不删除其指向的目标
+      const lexical = path.resolve(p)
+      p = fs.existsSync(lexical) && fs.lstatSync(lexical).isSymbolicLink() ? lexical : path.resolve(p)
       if (!fs.existsSync(p)) throw new Error(`文件不存在: ${p}`)
       const pre = fs.readFileSync(p)
       const meta = statMeta(p)!
@@ -88,15 +97,16 @@ export function scanIntent(
   if (!['write-file', 'delete-file', 'move-file'].includes(kind)) return out
   for (const rk of resourceKeys) {
     if (rk === 'unknown' || !path.isAbsolute(rk)) continue
-    const existed = fs.existsSync(rk)
-    const st = existed ? statMeta(rk) : null
+    const target = realTarget(rk)
+    const existed = fs.existsSync(target)
+    const st = existed ? statMeta(target) : null
     let preHash: string | null = null, preBlobRef: string | null = null
-    if (existed && st && fs.statSync(rk).isFile()) {
-      const pre = fs.readFileSync(rk)
+    if (existed && st && fs.statSync(target).isFile()) {
+      const pre = fs.readFileSync(target)
       preHash = hashBytes(pre); preBlobRef = store.blobPut(pre)
     }
     out.push({
-      ...base, kind: 'intent', path: rk, resourceKey: rk,
+      ...base, kind: 'intent', path: target, resourceKey: rk,
       preHash, preBlobRef, existed, ...st, ts: Date.now(),
     })
   }

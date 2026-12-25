@@ -16,6 +16,8 @@ export interface CommitResult { events: Event[] }
 export class Store {
   db: Database
   blobDir: string
+  private blobCache = new Map<string, string>()
+  private static BLOB_CACHE_MAX = 256
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true })
@@ -56,9 +58,17 @@ export class Store {
     CREATE TABLE IF NOT EXISTS approval_memory(
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, tool TEXT NOT NULL,
       resource_prefix TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS session_counts(session_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
     `)
     try { this.db.exec('ALTER TABLE journal ADD COLUMN post_blob_ref TEXT') } catch { /* 已存在 */ }
     try { this.db.exec('ALTER TABLE queue ADD COLUMN attachments TEXT') } catch { /* 已存在 */ }
+    try { this.db.exec('ALTER TABLE queue ADD COLUMN meta TEXT') } catch { /* 已存在 */ }
+    try {
+      const cnt = (this.db.query('SELECT COUNT(*) AS n FROM session_counts').get() as any).n
+      if (Number(cnt) === 0) {
+        this.db.exec('INSERT OR REPLACE INTO session_counts(session_id,n) SELECT session_id, COUNT(*) FROM events GROUP BY session_id')
+      }
+    } catch { /* ignore */ }
     // sessions 增加 project_id 列（真 WHERE 过滤，避免全表读 JSON）
     try {
       this.db.exec('ALTER TABLE sessions ADD COLUMN project_id TEXT')
@@ -83,7 +93,20 @@ export class Store {
     return ref
   }
   blobGet(ref: string): string {
-    return fs.readFileSync(this.blobPath(ref), 'utf8')
+    const hit = this.blobCache.get(ref)
+    if (hit !== undefined) {
+      // LRU：命中后移到队尾
+      this.blobCache.delete(ref)
+      this.blobCache.set(ref, hit)
+      return hit
+    }
+    const text = fs.readFileSync(this.blobPath(ref), 'utf8')
+    this.blobCache.set(ref, text)
+    if (this.blobCache.size > Store.BLOB_CACHE_MAX) {
+      const oldest = this.blobCache.keys().next().value
+      if (oldest !== undefined) this.blobCache.delete(oldest)
+    }
+    return text
   }
   blobGetBytes(ref: string): Uint8Array<ArrayBuffer> {
     const b = fs.readFileSync(this.blobPath(ref))
@@ -97,8 +120,8 @@ export class Store {
     return path.join(this.blobDir, ref.slice(0, 2), ref)
   }
 
-  // ---------- 唯一写入口：事件 + journal 单事务 ----------
-  commit(events: NewEvent[], journal: JournalEntry[] = []): CommitResult {
+  // ---------- 唯一写入口：事件 + journal（+ 队列出/入）单事务 ----------
+  commit(events: NewEvent[], journal: JournalEntry[] = [], opts: { queueDelete?: string[]; queueInsert?: QueueItem[] } = {}): CommitResult {
     const out: Event[] = []
     const ts = Date.now()
     const tx = this.db.transaction(() => {
@@ -125,18 +148,39 @@ export class Store {
           j.preHash ?? null, j.postHash ?? null, j.preBlobRef ?? null, j.postBlobRef ?? null, j.existed === undefined ? null : (j.existed ? 1 : 0),
           j.mode ?? null, j.uid ?? null, j.mtime ?? null, j.inode ?? null, j.ts ?? ts)
       }
+      for (const id of opts.queueDelete ?? []) this.db.query('DELETE FROM queue WHERE id=?').run(id)
+      for (const item of opts.queueInsert ?? []) this.insertQueueRow(item)
+      const counts = new Map<string, number>()
+      for (const e of out) counts.set(e.sessionId, (counts.get(e.sessionId) ?? 0) + 1)
+      for (const [sid, n] of counts) {
+        this.db.query('INSERT INTO session_counts(session_id,n) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET n=n+excluded.n').run(sid, n)
+      }
     })
     tx()
     return { events: out }
   }
 
-  private hydrate(r: any): Event {
+  private insertQueueRow(item: QueueItem) {
+    const ord = (this.db.query('SELECT COALESCE(MAX(ord),0)+1 AS o FROM queue').get() as any).o
+    const meta = item.providerIdOverride ? JSON.stringify({ providerIdOverride: item.providerIdOverride }) : null
+    this.db.query('INSERT INTO queue(id,project_id,session_id,text,mode,created_at,ord,attachments,meta) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(item.id, item.projectId, item.sessionId, item.text, item.mode, item.createdAt, ord,
+        item.attachments?.length ? JSON.stringify(item.attachments) : null, meta)
+  }
+
+  private hydrate(r: any, opts: { requestRaw?: boolean } = {}): Event {
     let payload = JSON.parse(r.payload)
     if (payload && payload.$blob) payload = JSON.parse(this.blobGet(payload.$blob))
-    // llm.request 逐消息 blob 去重：相同消息跨 step 共享同一 CAS 块
+    // llm.request 的逐消息 blob 去重：默认**不**还原历史请求报文（模型上下文/UI 都不需要它），
+    // 避免每次 sessionEvents 触发 O(N²) 同步文件读取；需要审计/导出时传 { requestRaw: true }。
     if (payload?.raw?.messages && Array.isArray(payload.raw.messages)) {
-      payload.raw.messages = payload.raw.messages.map((m: any) =>
-        m && m.$blob ? JSON.parse(this.blobGet(m.$blob)) : m)
+      if (r.t === 'llm.request' && !opts.requestRaw) {
+        const count = payload.raw.messages.length
+        payload.raw = { ...payload.raw, messages: [], messageCount: count, messagesOmitted: true }
+      } else {
+        payload.raw.messages = payload.raw.messages.map((m: any) =>
+          m && m.$blob ? JSON.parse(this.blobGet(m.$blob)) : m)
+      }
     }
     return upcast({
       seq: r.seq, ts: r.ts, projectId: r.project_id, sessionId: r.session_id,
@@ -145,7 +189,7 @@ export class Store {
     })
   }
 
-  eventsSince(cursor: number, sessionIds?: string[], limit = 5000): Event[] {
+  eventsSince(cursor: number, sessionIds?: string[], limit = 5000, opts: { requestRaw?: boolean } = {}): Event[] {
     if (sessionIds && !sessionIds.length) return []
     let rows: any[]
     if (sessionIds?.length) {
@@ -154,29 +198,30 @@ export class Store {
     } else {
       rows = this.db.query('SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?').all(cursor, limit)
     }
-    return rows.map((r) => this.hydrate(r))
+    return rows.map((r) => this.hydrate(r, opts))
   }
 
-  sessionEvents(sessionId: string): Event[] {
-    return (this.db.query('SELECT * FROM events WHERE session_id=? ORDER BY seq').all(sessionId) as any[]).map((r) => this.hydrate(r))
+  sessionEvents(sessionId: string, opts: { requestRaw?: boolean } = {}): Event[] {
+    return (this.db.query('SELECT * FROM events WHERE session_id=? ORDER BY seq').all(sessionId) as any[]).map((r) => this.hydrate(r, opts))
   }
 
   /** 尾部窗口：最近 limit 条（长会话首屏懒加载），hasMore=还有更早事件 */
-  sessionEventsTail(sessionId: string, limit: number): { events: Event[]; hasMore: boolean } {
+  sessionEventsTail(sessionId: string, limit: number, opts: { requestRaw?: boolean } = {}): { events: Event[]; hasMore: boolean } {
     const rows = this.db.query('SELECT * FROM events WHERE session_id=? ORDER BY seq DESC LIMIT ?').all(sessionId, limit + 1) as any[]
     const hasMore = rows.length > limit
-    return { events: rows.slice(0, limit).reverse().map((r) => this.hydrate(r)), hasMore }
+    return { events: rows.slice(0, limit).reverse().map((r) => this.hydrate(r, opts)), hasMore }
   }
 
   /** 向前翻页：seq < before 的最近 limit 条（按 seq 升序返回） */
-  eventsBefore(sessionId: string, before: number, limit: number): { events: Event[]; hasMore: boolean } {
+  eventsBefore(sessionId: string, before: number, limit: number, opts: { requestRaw?: boolean } = {}): { events: Event[]; hasMore: boolean } {
     const rows = this.db.query('SELECT * FROM events WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(sessionId, before, limit + 1) as any[]
     const hasMore = rows.length > limit
-    return { events: rows.slice(0, limit).reverse().map((r) => this.hydrate(r)), hasMore }
+    return { events: rows.slice(0, limit).reverse().map((r) => this.hydrate(r, opts)), hasMore }
   }
 
   sessionEventCounts(): Record<string, number> {
-    const rows = this.db.query('SELECT session_id, COUNT(*) AS n FROM events GROUP BY session_id').all() as any[]
+    // 维护表（commit 时增量更新），避免每次列表刷新全表 GROUP BY
+    const rows = this.db.query('SELECT session_id, n FROM session_counts').all() as any[]
     const out: Record<string, number> = {}
     for (const r of rows) out[r.session_id] = Number(r.n) || 0
     return out
@@ -218,7 +263,8 @@ export class Store {
         this.db.query('DELETE FROM queue WHERE session_id=?').run(id)
         this.db.query('DELETE FROM grants WHERE session_id=?').run(id)
         this.db.query('DELETE FROM sessions WHERE id=?').run(id)
-        this.db.query("DELETE FROM kv WHERE key='fixedPerm:' || ? OR key='settledConsumed:' || ?").run(id, id)
+        this.db.query('DELETE FROM session_counts WHERE session_id=?').run(id)
+        this.db.query("DELETE FROM kv WHERE key='fixedPerm:' || ? OR key LIKE 'settledConsumed:' || ? || ':%'").run(id, id)
       }
     })
     tx()
@@ -244,12 +290,64 @@ export class Store {
   journalForPath(p: string): JournalEntry[] {
     return (this.db.query('SELECT * FROM journal WHERE path=? ORDER BY id').all(p) as any[]).map(rowToJournal)
   }
+  /** 清理 journal：按 call 成对删除（不留孤立 intent/result）；分组维度 project+session+path；TTL 按整 call 判断 */
   pruneJournal(retainPerPath: number, ttlDays: number) {
     const cutoff = Date.now() - ttlDays * 86400_000
-    this.db.query('DELETE FROM journal WHERE ts<?').run(cutoff)
-    this.db.query(`DELETE FROM journal WHERE id IN (
-      SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY path ORDER BY id DESC) AS rn FROM journal) WHERE rn>?
-    )`).run(retainPerPath)
+    const rows = this.db.query(
+      `SELECT call_id, project_id, session_id, path, MIN(ts) AS min_ts, MAX(id) AS mid
+       FROM journal GROUP BY call_id, project_id, session_id, path ORDER BY mid DESC`,
+    ).all() as any[]
+    const del: string[] = []
+    const groups = new Map<string, number>()
+    for (const r of rows) {
+      if (Number(r.min_ts) < cutoff) { del.push(r.call_id); continue }
+      const key = `${r.project_id}\u0000${r.session_id}\u0000${r.path}`
+      const keep = (groups.get(key) ?? 0) + 1
+      groups.set(key, keep)
+      if (keep > retainPerPath) del.push(r.call_id)
+    }
+    if (!del.length) return
+    const tx = this.db.transaction(() => {
+      for (const callId of del) this.db.query('DELETE FROM journal WHERE call_id=?').run(callId)
+    })
+    tx()
+  }
+
+  /** blob 垃圾回收：扫描 DB 内所有 64 位 hex 引用（事件/日志附件/队列/项目/会话），删除无引用且超过 minAge 的 blob 文件 */
+  gcBlobs(minAgeMs = 24 * 3600_000): number {
+    const refs = new Set<string>()
+    const re = /[0-9a-f]{64}/g
+    const scan = (text: string | null | undefined) => {
+      if (!text) return
+      for (const m of String(text).matchAll(re)) refs.add(m[0])
+    }
+    for (const r of this.db.query('SELECT payload FROM events').all() as any[]) scan(r.payload)
+    for (const r of this.db.query('SELECT pre_blob_ref, post_blob_ref FROM journal').all() as any[]) { scan(r.pre_blob_ref); scan(r.post_blob_ref) }
+    for (const r of this.db.query('SELECT attachments FROM queue').all() as any[]) scan(r.attachments)
+    for (const r of this.db.query('SELECT json FROM sessions').all() as any[]) scan(r.json)
+    for (const r of this.db.query('SELECT json FROM projects').all() as any[]) scan(r.json)
+    for (const r of this.db.query('SELECT value FROM kv').all() as any[]) scan(r.value)
+    let removed = 0
+    const now = Date.now()
+    try {
+      for (const d of fs.readdirSync(this.blobDir)) {
+        const dir = path.join(this.blobDir, d)
+        let st: fs.Stats
+        try { st = fs.statSync(dir) } catch { continue }
+        if (!st.isDirectory()) continue
+        for (const f of fs.readdirSync(dir)) {
+          if (!/^[0-9a-f]{64}$/.test(f) || refs.has(f)) continue
+          const fp = path.join(dir, f)
+          try {
+            const fst = fs.statSync(fp)
+            if (now - fst.mtimeMs < minAgeMs) continue
+            fs.unlinkSync(fp)
+            removed++
+          } catch { /* ignore */ }
+        }
+      }
+    } catch { /* blobDir 不存在 */ }
+    return removed
   }
 
   // ---------- queue ----------
@@ -260,13 +358,23 @@ export class Store {
     if (r.attachments) {
       try { item.attachments = JSON.parse(r.attachments) } catch { /* 忽略损坏的附件列 */ }
     }
+    if (r.meta) {
+      try {
+        const meta = JSON.parse(r.meta)
+        if (typeof meta?.providerIdOverride === 'string') item.providerIdOverride = meta.providerIdOverride
+      } catch { /* 忽略损坏的 meta 列 */ }
+    }
     return item
   }
   queuePush(item: QueueItem) {
-    const ord = (this.db.query('SELECT COALESCE(MAX(ord),0)+1 AS o FROM queue').get() as any).o
-    this.db.query('INSERT INTO queue(id,project_id,session_id,text,mode,created_at,ord,attachments) VALUES(?,?,?,?,?,?,?,?)')
-      .run(item.id, item.projectId, item.sessionId, item.text, item.mode, item.createdAt, ord,
-        item.attachments?.length ? JSON.stringify(item.attachments) : null)
+    this.insertQueueRow(item)
+  }
+  queueSetMode(id: string, mode: QueueItem['mode'], providerIdOverride?: string) {
+    if (providerIdOverride !== undefined) {
+      this.db.query('UPDATE queue SET mode=?, meta=? WHERE id=?').run(mode, JSON.stringify({ providerIdOverride }), id)
+    } else {
+      this.db.query('UPDATE queue SET mode=? WHERE id=?').run(mode, id)
+    }
   }
   queueList(projectId: string): QueueItem[] {
     return (this.db.query('SELECT * FROM queue WHERE project_id=? ORDER BY ord').all(projectId) as any[])
@@ -329,17 +437,19 @@ export class Store {
     const rows = this.db.query('SELECT * FROM approval_memory WHERE project_id=? AND tool=? AND expires_at>? AND uses_left>0')
       .all(projectId, tool, Date.now()) as any[]
     if (!rows.length || !resourceKeys.length) return false
-    // cmd: 键（Bash 命令记忆）要求精确相等，防止前缀命令放大授权
-    const covers = (k: string, prefix: string) => k.startsWith('cmd:') ? k === prefix : k.startsWith(prefix)
-    return resourceKeys.every((k) => rows.some((r) => covers(k, r.resource_prefix)))
+    return resourceKeys.every((k) => rows.some((r) => memoryCoversKey(k, r.resource_prefix)))
   }
   memoryConsume(projectId: string, tool: string, resourceKeys: string[]) {
     const rows = this.db.query('SELECT * FROM approval_memory WHERE project_id=? AND tool=? AND expires_at>? AND uses_left>0')
       .all(projectId, tool, Date.now()) as any[]
-    const covers = (k: string, prefix: string) => k.startsWith('cmd:') ? k === prefix : k.startsWith(prefix)
+    // 每个记忆行在一次审批里最多扣减一次（多资源键命中同一目录记忆时不重复扣）
+    const consumed = new Set<string>()
     for (const k of resourceKeys) {
-      const r = rows.find((x) => covers(k, x.resource_prefix))
-      if (r) this.db.query('UPDATE approval_memory SET uses_left=uses_left-1 WHERE id=?').run(r.id)
+      const r = rows.find((x) => !consumed.has(x.id) && memoryCoversKey(k, x.resource_prefix))
+      if (r) {
+        consumed.add(r.id)
+        this.db.query('UPDATE approval_memory SET uses_left=uses_left-1 WHERE id=?').run(r.id)
+      }
     }
   }
   memoryList(projectId: string) {
@@ -347,7 +457,15 @@ export class Store {
   }
   memoryClear(projectId: string) { this.db.query('DELETE FROM approval_memory WHERE project_id=?').run(projectId) }
 
-  close() { this.db.close() }
+  close() { this.blobCache.clear(); this.db.close() }
+}
+
+// 记忆覆盖判定：cmd: 精确相等；目录前缀必须以 / 结尾或按路径边界匹配，避免 /ws/a.ts 覆盖 /ws/a.ts.bak
+function memoryCoversKey(key: string, prefix: string): boolean {
+  if (key.startsWith('cmd:')) return key === prefix
+  if (key === prefix) return true
+  if (prefix.endsWith('/')) return key.startsWith(prefix)
+  return key.startsWith(prefix + '/')
 }
 
 function rowToJournal(r: any): JournalEntry {

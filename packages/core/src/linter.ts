@@ -31,12 +31,16 @@ export const SYNTHETIC_RESULT = '[synthetic] 工具未返回结果（中断或�
 
 export function lintMessages(input: OpenAIMessage[], cap: LintCapability): OpenAIMessage[] {
   const out: OpenAIMessage[] = []
-  // tool result 池：callId → 第一条 result（first wins，支持中插替换）
-  const pool = new Map<string, OpenAIMessage>()
+  // tool result 池：callId → 结果 FIFO 队列。provider 复用 call_0 等重复 id 时，
+  // 每轮 assistant 调用按出现顺序各自取一条结果，绝不因全局 used 集合而漏补 synthetic result。
+  const pool = new Map<string, OpenAIMessage[]>()
   for (const m of input) {
-    if (m.role === 'tool' && m.tool_call_id && !pool.has(m.tool_call_id)) pool.set(m.tool_call_id, m)
+    if (m.role === 'tool' && m.tool_call_id) {
+      const list = pool.get(m.tool_call_id) ?? []
+      list.push(m)
+      pool.set(m.tool_call_id, list)
+    }
   }
-  const used = new Set<string>()
   for (const m of input) {
     if (m.role === 'tool') continue // 由 assistant 消费，孤儿 result 丢弃
     if (m.role === 'assistant') {
@@ -44,13 +48,12 @@ export function lintMessages(input: OpenAIMessage[], cap: LintCapability): OpenA
       if (a.tool_calls?.length) {
         out.push(a)
         for (const tc of a.tool_calls) {
-          const r = pool.get(tc.id)
-          if (r && !used.has(tc.id)) {
+          const list = pool.get(tc.id)
+          const r = list?.shift()
+          if (r) {
             out.push({ ...r })
-            used.add(tc.id)
-          } else if (!used.has(tc.id)) {
+          } else {
             out.push({ role: 'tool', tool_call_id: tc.id, content: SYNTHETIC_RESULT, _seq: a._seq })
-            used.add(tc.id)
           }
         }
       } else {

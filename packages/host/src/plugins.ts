@@ -14,6 +14,7 @@ export const PluginToolMeta = z.object({
   // 不可逆声明；缺省时非只读工具视为不可逆（auto 档人审，安全默认）
   destructive: z.boolean().optional(),
   resourceKeys: z.array(z.string()).default(['unknown']),
+  version: z.string().default('1'),
 })
 export type PluginToolMeta = z.infer<typeof PluginToolMeta>
 
@@ -29,6 +30,7 @@ interface Child {
   idleTimer: Timer | null
   stderrTail: string
   starting: Promise<void> | null
+  inflight: number
 }
 
 export class PluginSupervisor {
@@ -55,8 +57,11 @@ export class PluginSupervisor {
     if (!m) throw new Error(`未知插件 ${id}`)
     let c = this.children.get(id)
     if (!c) {
-      c = { manifest: m, proc: null, pending: new Map(), tools: [], status: 'stopped', restarts: 0, idleTimer: null, stderrTail: '', starting: null }
+      c = { manifest: m, proc: null, pending: new Map(), tools: [], status: 'stopped', restarts: 0, idleTimer: null, stderrTail: '', starting: null, inflight: 0 }
       this.children.set(id, c)
+    } else {
+      // 配置热更新：reload/后续调用必须使用最新 manifest（否则改了脚本仍在跑旧配置）
+      c.manifest = m
     }
     if (c.status === 'ready' && c.proc) { this.touchIdle(c); return c.tools }
     if (c.starting) { await c.starting; return c.tools }
@@ -89,10 +94,18 @@ export class PluginSupervisor {
       this.onCrash(m.id, err, c.restarts)
       c.proc = null
     })
-    const init = await this.rpc(c, 'initialize', { protocol: 'aganto-plugin/1' }, 15000)
-    c.tools = PluginToolMeta.array().parse(init?.tools ?? [])
-    c.status = 'ready'
-    this.touchIdle(c)
+    try {
+      const init = await this.rpc(c, 'initialize', { protocol: 'aganto-plugin/1' }, 15000)
+      c.tools = PluginToolMeta.array().parse(init?.tools ?? [])
+      c.status = 'ready'
+      this.touchIdle(c)
+    } catch (err) {
+      // 初始化失败：复位状态并杀掉已 spawn 进程，避免下次调用泄漏旧进程
+      try { proc.kill('SIGKILL') } catch { /* ignore */ }
+      if (c.proc === proc) c.proc = null
+      c.status = 'stopped'
+      throw err
+    }
   }
 
   private async readLoop(c: Child, proc: ReturnType<typeof Bun.spawn>) {
@@ -104,6 +117,7 @@ export class PluginSupervisor {
         const { done, value } = await reader.read()
         if (done) break
         buf += dec.decode(value, { stream: true })
+        if (buf.length > 8 * 1024 * 1024) { buf = ''; continue } // 防御无换行超大帧
         let nl: number
         while ((nl = buf.indexOf('\n')) !== -1) {
           const line = buf.slice(0, nl).trim()
@@ -140,6 +154,8 @@ export class PluginSupervisor {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         c.pending.delete(id)
+        // tools/call 超时：杀并重启插件进程，防止旧调用仍在进程内执行与新调用重叠
+        if (method === 'tools/call') { try { this.kill(c.manifest.id) } catch { /* ignore */ } }
         reject(Object.assign(new Error(`plugin ${method} 超时`), { indeterminate: method === 'tools/call' }))
       }, timeoutMs)
       c.pending.set(id, {
@@ -159,7 +175,8 @@ export class PluginSupervisor {
   }
 
   private touchIdle(c: Child) {
-    if (c.idleTimer) clearTimeout(c.idleTimer)
+    if (c.idleTimer) { clearTimeout(c.idleTimer); c.idleTimer = null }
+    if (c.inflight > 0) return // 有在途调用时不算空闲
     c.idleTimer = setTimeout(() => this.kill(c.manifest.id), this.opts.idleKillSec * 1000)
   }
 
@@ -168,14 +185,17 @@ export class PluginSupervisor {
     const meta = tools.find((t) => t.name === toolName)
     if (!meta) throw new Error(`插件 ${pluginId} 无工具 ${toolName}`)
     const c = this.children.get(pluginId)!
-    this.touchIdle(c)
+    c.inflight++
+    if (c.idleTimer) { clearTimeout(c.idleTimer); c.idleTimer = null }
     const p = this.rpc(c, 'tools/call', { name: toolName, argv }, deadlineMs)
     const onAbort = () => { /* 调用中 abort：杀进程 = indeterminate */ this.kill(pluginId) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       return CallResult.parse(await p)
     } finally {
+      c.inflight = Math.max(0, c.inflight - 1)
       signal.removeEventListener('abort', onAbort)
+      if (c.status === 'ready') this.touchIdle(c)
     }
   }
 
@@ -200,17 +220,19 @@ export class PluginSupervisor {
   killAll() { for (const id of this.children.keys()) this.kill(id) }
 
   /** 全部已就绪插件的工具（不唤醒冷插件；autoStart 的由 host 启动时预热） */
+  /** 已知工具目录：含已初始化但当前 stopped/crashed 的插件工具（调用时懒启动），保证模型可发现 */
   readyTools(): { pluginId: string; meta: PluginToolMeta }[] {
     const out: { pluginId: string; meta: PluginToolMeta }[] = []
     for (const [id, c] of this.children) {
-      if (c.status === 'ready') for (const meta of c.tools) out.push({ pluginId: id, meta })
+      for (const meta of c.tools) out.push({ pluginId: id, meta })
     }
     return out
   }
 
+  /** 启动时初始化所有已配置插件以发现工具（autoStart 保留为兼容字段）；调用时仍可懒重启 */
   async warmAutoStart(): Promise<void> {
     for (const m of this.getManifests()) {
-      if (m.autoStart) await this.ensureStarted(m.id).catch(() => {})
+      await this.ensureStarted(m.id).catch(() => {})
     }
   }
 

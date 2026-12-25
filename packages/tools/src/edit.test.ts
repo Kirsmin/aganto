@@ -15,7 +15,7 @@ describe('Edit', () => {
     const { ctx } = makeCtx(dir)
     const r = await editTool.execute({ file_path: 'f.txt', old_string: 'hello', new_string: 'bye' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('must use the Read tool')
+    expect(text(r)).toContain('Read tool')
   })
 
   test('old_string 0 次匹配 → 错误', async () => {

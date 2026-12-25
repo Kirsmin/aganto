@@ -48,17 +48,24 @@ describe('Read', () => {
     expect(t).toContain('offset=5')
   })
 
-  test('超过 256KB → PARTIAL 字节截断提示', async () => {
+  test('大文件按字符预算分页：真实总行数 + 下一页 offset，整页不超过模型可见上限', async () => {
     const dir = await makeTmpDir()
-    const big = Array.from({ length: 40000 }, (_, i) => `row-${i}-padding-padding`).join('\n') // >256KB
+    const big = Array.from({ length: 40000 }, (_, i) => `row-${i}-padding-padding`).join('\n')
     await fs.writeFile(path.join(dir, 'big.txt'), big)
     const { ctx } = makeCtx(dir)
     const r = await readTool.execute({ file_path: 'big.txt' }, ctx)
     const t = text(r)
     expect(t).toContain('[PARTIAL]')
-    expect(t).toContain('256KB')
-    // 默认 2000 行上限也生效
-    expect(t.split('\n').filter((l) => /^\s+\d+→/.test(l)).length).toBeLessThanOrEqual(2001)
+    expect(t).toContain('of 40000')
+    expect(t).toContain('Next: Read offset=')
+    expect(t.length).toBeLessThanOrEqual(27000)
+    const page = t.match(/Next: Read offset=(\d+)/)!
+    const r2 = await readTool.execute({ file_path: 'big.txt', offset: Number(page[1]) }, ctx)
+    expect(text(r2)).toMatch(/^\s+\d+→/)
+    // 越界 offset 明确报错（不再给无效翻页建议）
+    const r3 = await readTool.execute({ file_path: 'big.txt', offset: 999999 }, ctx)
+    expect(r3.isError).toBe(true)
+    expect(text(r3)).toContain('40000')
   })
 
   test('文件不存在 → isError', async () => {

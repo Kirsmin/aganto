@@ -25,11 +25,11 @@ function setup(vision: boolean) {
   host.config.saveProviders([{
     id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model',
     thinking: 'off', reasoningPassback: 'always', supportsTools: true, vision,
-    cacheUsageFields: 'none', ignoredParams: [],
+    cacheUsageFields: 'none', ignoredParams: [], apiStyle: 'chat',
   } as any])
   host.config.saveProfiles([{
     id: 'default', name: '默认', systemPrompt: '你是测试助手',
-    tools: ['Read'], providerId: 'mock', params: {},
+    tools: ['Read'], providerId: 'mock', injectAgentsMd: true, params: {},
   }])
   const project: Project = { id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() }
   host.store.putProject(project)
@@ -63,7 +63,7 @@ describe('e2e：Read 图片多模态', () => {
     const part = imgMsg.content.find((p: any) => p.type === 'image_url')
     expect(part.image_url.url).toBe('data:image/png;base64,' + Buffer.from(PNG).toString('base64'))
     // 事件日志：tool.finished 存图片引用；llm.request 存占位而非 base64
-    const events = host.store.sessionEvents('s1')
+    const events = host.store.sessionEvents('s1', { requestRaw: true })
     const fin = events.find((e) => e.t === 'tool.finished')!
     expect((fin.payload as any).result.kind).toBe('image')
     const req = events.filter((e) => e.t === 'llm.request').pop()!

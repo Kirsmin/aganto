@@ -2,17 +2,18 @@
 // 主循环、工具执行、审批门、子代理树分别拆至 runloop / toolexecutor / approvalgate / agenttree。
 import * as path from 'node:path'
 import * as fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   NewEvent, JournalEntry, SessionHeader, QueueItem, PlanItem,
   PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, newId, isUntitledSessionName, type Event, type UserAttachment,
 } from '@aganto/schema'
 import { Store } from '@aganto/store'
-import { Folder, emptyProjection, type SessionProjection } from '@aganto/core'
+import { Folder, emptyProjection, seedEvents, type SessionProjection } from '@aganto/core'
 import { createBuiltinTools, type ToolDef, type ToolContext, type FileOpMeta } from '@aganto/tools'
 import { Config } from './settings.js'
 import { makeFsService, hashBytes } from './fsjournal.js'
-import { buildRequestBody, type ChatTool } from './llm.js'
+import { buildRequestBody, providerEndpoint, providerHeaders, type ChatTool } from './llm.js'
 import { PluginSupervisor } from './plugins.js'
 import { RunLoop } from './runloop.js'
 import { ToolExecutor } from './toolexecutor.js'
@@ -24,6 +25,7 @@ export interface ActiveRun {
   runId: string
   abort: AbortController
   soft: boolean
+  stopIntent: 'none' | 'soft' | 'hard' | 'shutdown'
   status: 'running' | 'waiting-approval'
   providerId?: string
   done: Promise<void>
@@ -35,6 +37,7 @@ export interface Injection { text: string; source: 'user' | 'agent-message' | 's
 export interface Job {
   command: string
   cwd: string
+  sessionId?: string
   buf: string // 保留的输出（上限截尾）
   base: number // 已丢弃的前缀字符数
   done: boolean
@@ -49,10 +52,13 @@ export interface Runtime {
   injections: Injection[]
   approvalWaiters: Map<string, (d: ApprovalDecisionInternal) => void>
   reads: Set<string>
+  readHashes: Map<string, string>
+  contextCache: Event[] | null
   folder: Folder | null
   projCache: SessionProjection | null
   pinnedTools: HostTool[] | null // run 期间钉住整个工具集（成员 + schema）
   pendingInsert: { text: string; providerIdOverride?: string; attachments?: UserAttachment[] } | null
+  queueHold: boolean // 用户硬停后暂停队列自动推进（直到新发送/继续队列）
   lastEnv: string // 最近一次 run 的环境上下文（system prompt 尾部）
   fixedPermission: PermissionMode | null // 子 Session 创建时永久固定
 }
@@ -86,10 +92,11 @@ export class Host {
   runtimes = new Map<string, Runtime>()
   deletedSessions = new Set<string>()
   listeners = new Set<(msg: WsServer) => void>()
-  settleWaiters = new Map<string, ((r: { stopReason: string; finalText: string }) => void)[]>()
+  settleWaiters = new Map<string, ((r: { runId: string; stopReason: string; finalText: string }) => void)[]>()
   jobs = new Map<string, Job>()
   builtin = new Map<string, ToolDef>()
   closed = false
+  shuttingDown = false
   retryDelays: number[]
   reviewerFn: (providerId: string, prompt: string) => Promise<string>
   fsService: ReturnType<typeof makeFsService>
@@ -124,11 +131,17 @@ export class Host {
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 60_000) // 审核模型挂死不得卡住审批
       try {
-        const res = await fetch(provider.baseURL.replace(/\/$/, '') + '/chat/completions', {
-          method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${provider.apiKey}` },
+        const path = provider.apiStyle === 'responses' ? '/responses' : '/chat/completions'
+        const res = await fetch(providerEndpoint(provider, path), {
+          method: 'POST', headers: providerHeaders(provider, { 'content-type': 'application/json' }),
           body: JSON.stringify(body), signal: ctrl.signal,
         })
+        if (!res.ok) throw new Error(`审核模型 HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`)
         const j: any = await res.json()
+        if (provider.apiStyle === 'responses') {
+          const out = Array.isArray(j.output) ? j.output : []
+          return out.flatMap((o: any) => Array.isArray(o.content) ? o.content.map((c: any) => c.text ?? '') : []).join('')
+        }
         return j.choices?.[0]?.message?.content ?? ''
       } finally { clearTimeout(timer) }
     })
@@ -137,6 +150,7 @@ export class Host {
     this.approvalGate = new ApprovalGate(this)
     this.agentTree = new AgentTree(this)
     this.titleGen = new TitleGenerator(this)
+    this.maintenance()
     // 迁移历史占位会话名（lead / session-N）：根会话置空 → UI 显示「无会话」，首条消息后自动生成标题
     for (const s of this.store.listSessions()) {
       if (!s.parentSession && s.name.trim() && isUntitledSessionName(s.name)) {
@@ -146,14 +160,34 @@ export class Host {
     }
   }
 
+  /** 启动/定期维护：journal 保留策略 + 孤儿 blob 回收（均在后台，不阻塞请求） */
+  private maintenance() {
+    try {
+      const j = this.config.settings.journal
+      this.store.pruneJournal(j.retainPerPath, j.ttlDays)
+    } catch { /* 忽略维护失败 */ }
+    const run = () => {
+      if (this.closed) return
+      try { this.store.gcBlobs() } catch { /* ignore */ }
+    }
+    const t1 = setTimeout(run, 60_000)
+    ;(t1 as any)?.unref?.()
+    const t2 = setInterval(() => {
+      if (this.closed) { clearInterval(t2); return }
+      try { const j = this.config.settings.journal; this.store.pruneJournal(j.retainPerPath, j.ttlDays) } catch {}
+      run()
+    }, 6 * 3600_000)
+    ;(t2 as any)?.unref?.()
+  }
+
   // ---------- 基础设施 ----------
   broadcast(msg: WsServer) { for (const l of this.listeners) { try { l(msg) } catch {} } }
 
-  commit(events: NewEvent[], journal: JournalEntry[] = []): Event[] {
+  commit(events: NewEvent[], journal: JournalEntry[] = [], opts: { queueDelete?: string[]; queueInsert?: QueueItem[] } = {}): Event[] {
     if (this.closed) return []
     const alive = this.deletedSessions.size ? events.filter((e) => !this.deletedSessions.has(e.sessionId)) : events
     if (!alive.length) return []
-    const { events: committed } = this.store.commit(alive, journal)
+    const { events: committed } = this.store.commit(alive, journal, opts)
     const bySession = new Map<string, Event[]>()
     for (const e of committed) {
       const list = bySession.get(e.sessionId) ?? []
@@ -177,8 +211,8 @@ export class Host {
       const header = this.store.getSession(sessionId)
       if (!header) throw new Error(`未知 session ${sessionId}`)
       rt = {
-        header, activeRun: null, injections: [], approvalWaiters: new Map(), reads: new Set(),
-        folder: null, projCache: null, pinnedTools: null, pendingInsert: null, lastEnv: '',
+        header, activeRun: null, injections: [], approvalWaiters: new Map(), reads: new Set(), readHashes: new Map(), contextCache: null,
+        folder: null, projCache: null, pinnedTools: null, pendingInsert: null, queueHold: false, lastEnv: '',
         fixedPermission: header.parentSession ? this.store.kvGet(`fixedPerm:${sessionId}`, null) : null,
       }
       this.runtimes.set(sessionId, rt)
@@ -205,7 +239,7 @@ export class Host {
 
   sessionPermission(sessionId: string): PermissionMode {
     const rt = this.runtime(sessionId)
-    if (rt.fixedPermission) return rt.fixedPermission
+    // 子会话跟随项目权限档位（人类可通过 /api/permission 调整整棵树，代理自身无权修改）
     return this.permission(rt.header.projectId)
   }
 
@@ -227,11 +261,19 @@ export class Host {
         readonly: def.readonly, version: def.version, def,
       })
     }
+    const used = new Set(out.map((t) => t.name))
     for (const { pluginId, meta } of this.supervisor.readyTools()) {
-      const name = `${pluginId}_${meta.name}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+      const baseName = `${pluginId}_${meta.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+      // 插件工具同样受工作模式 tools 白名单约束（支持 '*' 全放行）
+      const allowed = profile.tools.includes('*') || profile.tools.includes(baseName)
+      if (!allowed) continue
+      let name = baseName
+      for (let n = 2; used.has(name); n++) name = `${baseName.slice(0, 60)}_${n}`
+      used.add(name)
+      const schemaHash = createHash('sha256').update(JSON.stringify(meta.parameters ?? {})).digest('hex').slice(0, 8)
       out.push({
         name, description: meta.description, jsonSchema: meta.parameters,
-        readonly: meta.readonly, version: '1',
+        readonly: meta.readonly, version: `${meta.version ?? '1'}:${schemaHash}`,
         plugin: { id: pluginId, tool: meta.name, resourceKeys: meta.resourceKeys, destructive: this.supervisor.defaultDestructive(meta) },
       })
     }
@@ -252,8 +294,8 @@ export class Host {
   }
 
   // ---------- 模块委托（公开 API 保持不变） ----------
-  makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[]): ToolContext {
-    return this.toolExecutor.makeToolContext(sessionId, signal, deadlineMs, metaSink)
+  makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[], opts: { sandbox?: boolean } = {}): ToolContext {
+    return this.toolExecutor.makeToolContext(sessionId, signal, deadlineMs, metaSink, opts)
   }
   executeToolCalls(sessionId: string, runId: string, toolCalls: any[], active: ActiveRun) {
     return this.toolExecutor.executeToolCalls(sessionId, runId, toolCalls, active)
@@ -270,7 +312,7 @@ export class Host {
   decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user'): { ok: boolean; error?: string } {
     return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by)
   }
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[] } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[]; queueDeleteIds?: string[] } = {}): string {
     return this.runLoop.startRun(sessionId, text, opts)
   }
 
@@ -348,11 +390,12 @@ export class Host {
       const waiters = this.settleWaiters.get(id)
       if (waiters?.length) {
         this.settleWaiters.delete(id)
-        for (const w of waiters) { try { w({ stopReason: 'aborted', finalText: '会话已删除' }) } catch {} }
+        for (const w of waiters) { try { w({ runId: '', stopReason: 'aborted', finalText: '会话已删除' }) } catch {} }
       }
       this.runtimes.delete(id)
     }
     this.store.deleteSessions(ids)
+    try { this.store.gcBlobs() } catch { /* 尽力回收该会话独占 blob（24h 保护在途上传） */ }
     for (const id of ids) this.broadcast({ type: 'session', sessionId: id, deleted: true })
     this.broadcastQueue(root.projectId)
     return ids
@@ -364,21 +407,28 @@ export class Host {
     if (rt.header.retiredAt || this.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
     const attachments = this.runLoop.prepareAttachments(attachmentsIn)
     if (mode === 'abort-insert' && rt.activeRun) {
-      // 打断后由 drainQueue 优先启动，避免与队列推进竞态
-      rt.pendingInsert = { text, providerIdOverride, attachments }
-      this.interrupt(sessionId, 'hard')
-      if (!rt.activeRun) this.drainQueue(sessionId) // run 恰好已结束的兜底
-      return {}
+      // 持久化为 abort-insert 队列项，再中断当前 run；run 结束后由 drainQueue 最高优先消费
+      const item: QueueItem = {
+        id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: 'abort-insert', createdAt: Date.now(),
+        ...(attachments?.length ? { attachments } : {}),
+        ...(providerIdOverride ? { providerIdOverride } : {}),
+      }
+      this.store.queuePush(item)
+      this.broadcastQueue(rt.header.projectId)
+      this.interrupt(sessionId, 'hard', { tree: false })
+      return { queued: item }
     }
     if (rt.activeRun) {
       const item: QueueItem = {
         id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: mode === 'insert' ? 'insert' : 'queue', createdAt: Date.now(),
         ...(attachments?.length ? { attachments } : {}),
+        ...(providerIdOverride ? { providerIdOverride } : {}),
       }
       this.store.queuePush(item)
       this.broadcast({ type: 'queue', projectId: rt.header.projectId, items: this.store.queueList(rt.header.projectId) })
       return { queued: item }
     }
+    rt.queueHold = false
     const runId = this.startRun(sessionId, text, { providerIdOverride, attachments })
     return { runId }
   }
@@ -387,57 +437,117 @@ export class Host {
     this.broadcast({ type: 'queue', projectId, items: this.store.queueList(projectId) })
   }
 
-  /** 将队列中的消息立即发送：空闲则直接启动；运行中则在当前步骤结束后立即插入 */
+  /** 将队列中的消息立即发送：空闲则直接启动（同一事务出队）；运行中则转为当前步骤结束后插入 */
   sendQueueNow(id: string): { runId?: string; queued?: QueueItem } {
     const item = this.store.queueGet(id)
     if (!item) throw new Error('无此队列项')
-    this.store.queueRemove(id)
+    const rt = this.runtime(item.sessionId)
+    if (rt.activeRun) {
+      this.store.queueSetMode(id, 'insert', item.providerIdOverride)
+      this.broadcastQueue(item.projectId)
+      return { queued: { ...item, mode: 'insert' } }
+    }
+    rt.queueHold = false
+    const runId = this.startRun(item.sessionId, item.text, {
+      providerIdOverride: item.providerIdOverride,
+      attachments: item.attachments,
+      queueDeleteIds: [id],
+    })
     this.broadcastQueue(item.projectId)
-    return this.enqueueOrStart(item.sessionId, item.text, 'insert', undefined, item.attachments)
+    return { runId }
   }
-  // 说明：队列与 pendingInsert 中的附件已在入队时校验/补齐文本；startRun 再校验一次兜底
+
+  /** 队列暂停（硬停）后由用户显式恢复 */
+  resumeQueue(sessionId: string): { ok: boolean } {
+    const rt = this.runtime(sessionId)
+    rt.queueHold = false
+    this.drainQueue(sessionId)
+    return { ok: true }
+  }
 
   drainQueue(sessionId: string) {
     if (this.closed || this.deletedSessions.has(sessionId)) return
     const rt = this.runtime(sessionId)
-    if (rt.activeRun || rt.header.retiredAt) return
-    // abort-insert / 硬停后补发：最高优先
-    if (rt.pendingInsert) {
-      const p = rt.pendingInsert
-      rt.pendingInsert = null
-      this.startRun(sessionId, p.text, { providerIdOverride: p.providerIdOverride, attachments: p.attachments })
+    if (rt.activeRun || rt.header.retiredAt || rt.queueHold) return
+    const all = this.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId)
+    // 优先级：abort-insert > 未消费注入（结算/消息）> 用户 queue/insert 队列
+    const abortInsert = all.find((q) => q.mode === 'abort-insert')
+    if (abortInsert) {
+      try {
+        this.startRun(sessionId, abortInsert.text, {
+          providerIdOverride: abortInsert.providerIdOverride,
+          attachments: abortInsert.attachments,
+          queueDeleteIds: [abortInsert.id],
+        })
+        this.broadcastQueue(rt.header.projectId)
+      } catch (e) { console.error('drainQueue abort-insert failed', e) }
       return
     }
-    // 先投递未消费的注入（结算/消息）
     if (rt.injections.length) {
-      const inj = rt.injections.shift()!
-      this.startRun(sessionId, inj.text, { source: inj.source, causationId: inj.causationId, from: inj.from })
+      const inj = rt.injections[0]
+      try {
+        this.startRun(sessionId, inj.text, { source: inj.source, causationId: inj.causationId, from: inj.from })
+        rt.injections.shift()
+      } catch (e) { console.error('drainQueue injection failed', e) }
       return
     }
-    const items = this.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId && (q.mode === 'queue' || q.mode === 'insert'))
+    const items = all.filter((q) => q.mode === 'queue' || q.mode === 'insert')
     if (items.length) {
       const next = items[0]
-      this.store.queueRemove(next.id)
-      this.broadcastQueue(rt.header.projectId)
-      this.startRun(sessionId, next.text, { attachments: next.attachments })
+      try {
+        this.startRun(sessionId, next.text, {
+          providerIdOverride: next.providerIdOverride,
+          attachments: next.attachments,
+          queueDeleteIds: [next.id],
+        })
+        this.broadcastQueue(rt.header.projectId)
+      } catch (e) { console.error('drainQueue failed', e) }
     }
   }
 
   // ---------- 中断 ----------
-  interrupt(sessionId: string, level: 'soft' | 'hard'): { ok: boolean } {
-    const rt = this.runtime(sessionId)
-    const active = rt.activeRun
-    if (!active) return { ok: true }
-    if (level === 'soft') { active.soft = true; return { ok: true } }
-    active.abort.abort()
+  /** 中断会话；默认沿会话树传播到所有后代（后台子代理随父级停止） */
+  interrupt(sessionId: string, level: 'soft' | 'hard', opts: { tree?: boolean } = {}): { ok: boolean } {
+    const targets = opts.tree === false ? [sessionId] : this.descendantSessionIds(sessionId)
+    for (const sid of targets) {
+      const rt = this.runtimes.get(sid)
+      const active = rt?.activeRun
+      if (!rt || !active) {
+        if (rt && level === 'hard') rt.queueHold = true
+        continue
+      }
+      if (level === 'soft') {
+        active.stopIntent = 'soft'
+        active.soft = true
+        // 待审立即结束（按拒绝处理，由 toolexecutor 标记“软中断未执行”）
+        for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
+      } else {
+        active.stopIntent = 'hard'
+        rt.queueHold = true
+        active.abort.abort()
+        for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
+      }
+    }
     return { ok: true }
   }
 
-  /** 投递：空闲即启动；运行中注入 Step 边界 */
+  private descendantSessionIds(sessionId: string): string[] {
+    const header = this.store.getSession(sessionId)
+    if (!header) return [sessionId]
+    const all = this.store.listSessions(header.projectId)
+    const out: string[] = [sessionId]
+    const walk = (id: string) => {
+      for (const s of all) if (s.parentSession === id && !out.includes(s.id)) { out.push(s.id); walk(s.id) }
+    }
+    walk(sessionId)
+    return out
+  }
+
+  /** 投递：空闲即启动；运行中或队列暂停时进入注入队列（不自动拉起新 run） */
   deliver(sessionId: string, text: string, source: Injection['source'], from?: string, causationId?: string) {
     const rt = this.runtime(sessionId)
     if (rt.header.retiredAt) throw new Error('会话已归档，请先恢复会话')
-    if (rt.activeRun) {
+    if (rt.activeRun || rt.queueHold) {
       rt.injections.push({ text, source, from, causationId })
     } else {
       this.startRun(sessionId, text, { source, from, causationId })
@@ -447,7 +557,9 @@ export class Host {
   // ---------- 分叉 ----------
   fork(sessionId: string, fromSeq: number): { newSessionId: string } {
     const src = this.store.getSession(sessionId)!
-    const events = this.store.sessionEvents(sessionId).filter((e) => e.seq <= fromSeq)
+    const all = this.store.sessionEvents(sessionId).filter((e) => e.seq <= fromSeq)
+    // 只复制到最后一个完整 run 的边界：绝不把半截审批/未完成 tool 复制到新分支
+    const events = seedEvents(all)
     const newSessionId = newId('s')
     const branchId = newId('br')
     const baseName = isUntitledSessionName(src.name) ? '会话' : (src.name.split('/').pop() || '会话').split('-fork-')[0]
@@ -457,10 +569,13 @@ export class Host {
       isSeeded: true, name: `${baseName}-fork-${shortBr}`, branchId, createdAt: Date.now(), retiredAt: null,
     }
     this.store.putSession(header)
-    const copies: NewEvent[] = events.map((e) => ({
-      t: e.t, projectId: src.projectId, sessionId: newSessionId, runId: e.runId, branchId,
-      payload: e.payload, causationId: `fork:${e.seq}`,
-    } as NewEvent))
+    const copies: NewEvent[] = events.map((e) => {
+      let payload: any = e.payload
+      // 复制来的 llm.response 不计入分支用量；message.accepted 的 to 改写到新会话
+      if (e.t === 'llm.response') payload = { ...payload, usage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 } }
+      if (e.t === 'message.accepted') payload = { ...payload, to: newSessionId }
+      return { t: e.t, projectId: src.projectId, sessionId: newSessionId, runId: e.runId, branchId, payload, causationId: `fork:${e.seq}` } as NewEvent
+    })
     copies.push({
       t: 'session.fork', projectId: src.projectId, sessionId: newSessionId, branchId,
       payload: { fromSeq, newBranchId: branchId, fromSessionId: sessionId },
@@ -537,7 +652,15 @@ export class Host {
           }
           this.commit([{ t: 'tool.finished', projectId: header.projectId, sessionId: header.id, runId: lastRun.runId, payload: { callId: tc.callId, outcome: 'indeterminate', error: detail } }])
         }
-        this.commit([{ t: 'run.finished', projectId: header.projectId, sessionId: header.id, runId: lastRun.runId, payload: { stopReason: 'error', error: 'host 重启，运行中断（待审保持待审）' } }])
+        this.commit([{ t: 'run.finished', projectId: header.projectId, sessionId: header.id, runId: lastRun.runId, payload: { stopReason: 'error', error: 'host 重启，运行中断' } }])
+      }
+      // 重启后内存 waiter 已不存在：待审一律终止并落明确终态（不再留幽灵待审）
+      for (const pa of [...proj.pendingApprovals]) {
+        const pendingItems = pa.items.filter((it) => proj.toolCalls.get(it.callId)?.finishedSeq === undefined)
+        if (pendingItems.length) {
+          this.toolExecutor.synthesizeAborted(header.id, lastRun?.runId ?? '', pendingItems, '待审在宿主重启后失效，未执行；请重新发起操作')
+        }
+        this.commit([{ t: 'approval.decided', projectId: header.projectId, sessionId: header.id, payload: { approvalId: pa.approvalId, decision: 'reject', by: 'user' } }])
       }
     }
     // inbox / 结算通知重建：默认只装入注入队列，不自动发起 run（recovery.autoResume 可恢复旧行为）
@@ -552,8 +675,9 @@ export class Host {
         queueOrInject(header.id, m.text, 'agent-message', m.from, m.messageId)
       }
       // 子已结算但父未收到通知（前台已消费的跳过）
-      if (header.parentSession && !this.store.kvGet(`settledConsumed:${header.id}`, false)) {
-        const lastRun = proj.runs[proj.runs.length - 1]
+      const recLastRun = proj.runs[proj.runs.length - 1]
+      if (header.parentSession && recLastRun && !this.store.kvGet(`settledConsumed:${header.id}:${recLastRun.runId}`, false)) {
+        const lastRun = recLastRun
         const parent = this.store.getSession(header.parentSession)
         if (lastRun?.finishedSeq !== undefined && parent && !parent.retiredAt) {
           const parentProj = this.projection(parent.id)
@@ -573,6 +697,31 @@ export class Host {
   }
 
   saveSettingsSafe(s: any) { this.config.saveSettings(s) }
+
+  /** 优雅停机：停止接收新 run → abort 活跃 run → 宽限期等待收尾事件 → 关 DB */
+  async shutdown(graceMs = 5000): Promise<void> {
+    if (this.closed || this.shuttingDown) return
+    this.shuttingDown = true
+    const waits: Promise<void>[] = []
+    for (const rt of this.runtimes.values()) {
+      const active = rt.activeRun
+      if (!active) continue
+      active.stopIntent = 'shutdown'
+      rt.queueHold = true
+      try { active.abort.abort() } catch {}
+      for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
+      waits.push(active.done)
+    }
+    if (waits.length) {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      await Promise.race([
+        Promise.allSettled(waits),
+        new Promise<void>((r) => { timer = setTimeout(r, graceMs) }),
+      ])
+      if (timer) clearTimeout(timer)
+    }
+    this.close()
+  }
 
   close() {
     this.closed = true
@@ -594,11 +743,22 @@ export function diffText(a: string, b: string, label: string): string {
   while (start < al.length && start < bl.length && al[start] === bl[start]) start++
   let endA = al.length, endB = bl.length
   while (endA > start && endB > start && al[endA - 1] === bl[endB - 1]) { endA--; endB-- }
-  const out = [`--- ${label}`, `+++ ${label}`, `@@ -${start + 1},${endA - start} +${start + 1},${endB - start} @@`]
-  for (let i = Math.max(0, start - 2); i < start; i++) out.push(' ' + al[i])
-  for (let i = start; i < Math.min(endA, start + 60); i++) out.push('-' + al[i])
-  for (let i = start; i < Math.min(endB, start + 60); i++) out.push('+' + bl[i])
-  for (let i = endA; i < Math.min(al.length, endA + 2); i++) out.push(' ' + al[i])
+  const ctxBefore = Math.min(2, start)
+  const ctxAfterA = Math.min(2, al.length - endA)
+  const ctxAfterB = Math.min(2, bl.length - endB)
+  const rem = Math.min(endA - start, 60)
+  const add = Math.min(endB - start, 60)
+  const aStart = start - ctxBefore + 1
+  const bStart = start - ctxBefore + 1
+  const aCount = ctxBefore + rem + ctxAfterA
+  const bCount = ctxBefore + add + ctxAfterB
+  const out = [`--- ${label}`, `+++ ${label}`, `@@ -${aStart},${aCount} +${bStart},${bCount} @@`]
+  for (let i = start - ctxBefore; i < start; i++) out.push(' ' + al[i])
+  for (let i = start; i < start + rem; i++) out.push('-' + al[i])
+  for (let i = start; i < start + add; i++) out.push('+' + bl[i])
+  if (endA - start <= 60 && endB - start <= 60) {
+    for (let i = endA; i < endA + ctxAfterA; i++) out.push(' ' + al[i])
+  }
   if (endA - start > 60 || endB - start > 60) out.push('…(diff 截断)')
   return out.join('\n')
 }

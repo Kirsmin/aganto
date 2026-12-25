@@ -27,11 +27,11 @@ function setup(name: string, handler: (body: any) => any) {
   host.config.saveProviders([{
     id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model',
     thinking: 'off', reasoningPassback: 'always', supportsTools: true,
-    cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false,
+    cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat',
   } as any])
   host.config.saveProfiles([{
     id: 'default', name: '默认', systemPrompt: '你是测试助手',
-    tools: [], providerId: 'mock', params: {},
+    tools: [], providerId: 'mock', injectAgentsMd: true, params: {},
   }])
   const project: Project = { id: 'p1', path: dir, name: 'ws', permission: 'auto', createdAt: Date.now() }
   host.store.putProject(project)
@@ -77,7 +77,7 @@ describe('自动生成标题', () => {
   test('未配置可用模型时保留兜底标题，不会停留在空名', async () => {
     const { host } = setup('', () => ({ content: 'unused' }))
     host.config.saveProfiles([{
-      id: 'default', name: '默认', systemPrompt: 'x', tools: [], providerId: 'missing', params: {},
+      id: 'default', name: '默认', systemPrompt: 'x', tools: [], providerId: 'missing', injectAgentsMd: true, params: {},
     }])
     host.titleGen.maybeGenerate('s1', '写一个很长的任务描述'.repeat(4))
     expect(host.store.getSession('s1')?.name).toBe(fallbackTitle('写一个很长的任务描述'.repeat(4)))

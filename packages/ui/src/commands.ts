@@ -8,6 +8,8 @@ export interface SlashCommand {
   icon: string
   kbd?: string
   scope: SlashScope
+  /** 命令是否接受自由参数（如 /model gpt-4）；默认 false：必须完全等于命令名才执行 */
+  takesArgs?: boolean
 }
 
 export const SLASH_COMMANDS: SlashCommand[] = [
@@ -15,6 +17,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { id: 'stop', title: '立即停止', hint: '中止正在运行的任务', icon: 'stop', scope: 'running' },
   { id: 'usage', title: '会话信息', hint: 'Token 用量、缓存命中率与会话详情', icon: 'activity', scope: 'session' },
   { id: 'context', title: '上下文裁切', hint: '上下文管理：裁切发送给模型的历史，支持角色筛选与工具摘要', icon: 'layers', scope: 'session' },
+  { id: 'compact', title: '压缩上下文', hint: '把较早的历史压缩为摘要（待后端接口）', icon: 'collapse', scope: 'session' },
   { id: 'permission', title: '确认方式', hint: '逐步确认 / 敏感操作确认 / 完全自动', icon: 'shield-check', scope: 'always' },
   { id: 'model', title: '选择模型服务', hint: '仅覆盖本次发送使用的服务', icon: 'cpu', scope: 'always' },
   { id: 'archive', title: '归档会话', hint: '归档后可移至「已归档会话」导出、恢复或删除', icon: 'archive', scope: 'session' },
@@ -26,9 +29,11 @@ const BY_ID: Record<string, SlashCommand> = Object.fromEntries(SLASH_COMMANDS.ma
 
 export function commandById(id: string): SlashCommand | undefined { return BY_ID[id] }
 
+export interface SlashState { session: boolean; running: boolean }
+
 /**
- * 逗号分隔的命令查询：只有草稿以 `/` 开头、且尚未输入空格（未进入正文）时才算命令态。
- * 返回 null 表示当前不处于命令态。
+ * 命令补全查询：只有草稿以 `/` 开头、且尚未输入空格（未进入正文）时才算补全态。
+ * 返回 null 表示当前不处于补全态（菜单收起）。
  */
 export function slashQuery(draft: string): string | null {
   if (!draft.startsWith('/')) return null
@@ -37,7 +42,46 @@ export function slashQuery(draft: string): string | null {
   return first.slice(1)
 }
 
-export function matchCommands(q: string, opts: { session: boolean; running: boolean }): SlashCommand[] {
+/** 首段里写出来的命令名（不含参数）；不是 `/xxx` 形态时返回 '' */
+export function slashWord(draft: string): string {
+  if (!draft.startsWith('/')) return ''
+  const first = draft.split('\n')[0].trim()
+  const m = first.match(/^\/([\w-]+)(\s[\s\S]*)?$/)
+  return m ? m[1].toLowerCase() : ''
+}
+
+/** 按当前状态解析出可执行的命令（scope 不满足时视为不可用） */
+export function resolveCommand(draft: string, st: SlashState): SlashCommand | null {
+  const name = slashWord(draft)
+  if (!name) return null
+  const cmd = BY_ID[name]
+  if (!cmd) return null
+  if (cmd.scope === 'session' && !st.session) return null
+  if (cmd.scope === 'running' && !st.running) return null
+  return cmd
+}
+
+/**
+ * Enter 该做什么：
+ *  - 'run'  : 输入完全等于命令名（或命令名 + 空格参数且该命令支持参数）→ 执行命令
+ *  - 'send' : 其它一切（`/u` 这类路径、未知命令、带额外文本）→ 按普通消息发送
+ * 绝不因为“模糊匹配到了某个命令”就劫持 Enter。
+ */
+export function slashEnterAction(draft: string, st: SlashState): { kind: 'run' | 'send'; cmd?: SlashCommand } {
+  const cmd = resolveCommand(draft, st)
+  if (!cmd) return { kind: 'send' }
+  const flat = draft.trim().toLowerCase()
+  if (flat === '/' + cmd.id) return { kind: 'run', cmd }
+  if (cmd.takesArgs && flat.startsWith('/' + cmd.id + ' ')) return { kind: 'run', cmd }
+  return { kind: 'send' }
+}
+
+/** Tab 补全：把输入补成选中命令名（不执行） */
+export function slashCompletion(cmd: SlashCommand): string {
+  return '/' + cmd.id + (cmd.takesArgs ? ' ' : '')
+}
+
+export function matchCommands(q: string, opts: SlashState): SlashCommand[] {
   const needle = q.trim().toLowerCase()
   return SLASH_COMMANDS.filter((c) => {
     if (c.scope === 'session' && !opts.session) return false

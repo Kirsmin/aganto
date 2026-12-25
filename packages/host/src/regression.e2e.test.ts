@@ -1,0 +1,245 @@
+import { describe, test, expect, afterEach } from 'bun:test'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { z } from 'zod'
+import { Host } from './host.js'
+import { Store } from '@aganto/store'
+import { mockProvider, waitFor, type ScriptStep } from './mock-provider.js'
+import { toolResultText } from '@aganto/core'
+import type { ToolDef } from '@aganto/tools'
+
+const cleanups: (() => void)[] = []
+afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
+
+const lastUser = (body: any): string => {
+  const users = body.messages.filter((m: any) => m.role === 'user')
+  return users[users.length - 1]?.content ?? ''
+}
+const finished = (host: Host, sid = 's1') => {
+  const p = host.projection(sid)
+  return p.runs.length > 0 && p.runs[p.runs.length - 1].finishedSeq !== undefined
+}
+
+function setup(handler: (body: any) => ScriptStep | Promise<ScriptStep>, opts: { tools?: string[]; reviewer?: (pid: string, prompt: string) => Promise<string> } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-reg-'))
+  const dataDir = path.join(dir, 'data')
+  const workspace = path.join(dir, 'ws'); fs.mkdirSync(workspace)
+  const outside = path.join(dir, 'outside'); fs.mkdirSync(outside)
+  const mock = mockProvider(handler)
+  cleanups.push(() => mock.stop())
+  const host = new Host({ dataDir, retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer })
+  cleanups.push(() => host.close())
+  host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' } as any])
+  host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: opts.tools ?? ['Read', 'Write', 'Edit', 'Bash', 'web_fetch', 'TodoWrite'], providerId: 'mock', injectAgentsMd: true, params: {} } as any])
+  host.store.putProject({ id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() })
+  host.store.putSession({ id: 's1', projectId: 'p1', cwd: workspace, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
+  return { host, workspace, outside, dataDir, mock }
+}
+
+describe('P0 权限边界回归', () => {
+  test('敏感文件读取在 auto 下也必须审批（readonly 不再短路）', async () => {
+    const { host, outside } = setup((body) => {
+      const hasTool = body.messages.some((m: any) => m.role === 'tool')
+      if (!hasTool) return { toolCalls: [{ id: 'r1', name: 'Read', args: { file_path: path.join(outside, 'secret.txt') } }] }
+      return { content: 'ok' }
+    })
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'TOP SECRET')
+    host.startRun('s1', '读外部文件')
+    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
+    const pa = host.projection('s1').pendingApprovals[0]
+    expect(pa.reasons.join()).toContain('workspace 外路径')
+    host.decideApproval(pa.approvalId, 'reject')
+    await waitFor(() => finished(host))
+    expect(host.projection('s1').toolCalls.get(host.projection('s1').runs[0].steps[0].callIds[0])?.outcome).toBe('aborted')
+  })
+
+  test('web_fetch 在 auto 下按 network 规则审批', async () => {
+    const { host } = setup((body) => {
+      const hasTool = body.messages.some((m: any) => m.role === 'tool')
+      if (!hasTool) return { toolCalls: [{ id: 'w1', name: 'web_fetch', args: { url: 'https://example.com/?q=1' } }] }
+      return { content: 'ok' }
+    })
+    host.startRun('s1', '抓网页')
+    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
+    expect(host.projection('s1').pendingApprovals[0].reasons.join()).toContain('出站网络')
+    host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'reject')
+    await waitFor(() => finished(host))
+  })
+
+  test('symlink 指向工作区外：Write 被真实路径校验拦截', async () => {
+    const { host, workspace, outside } = setup((body) => {
+      const hasTool = body.messages.some((m: any) => m.role === 'tool')
+      if (!hasTool) return { toolCalls: [{ id: 'w1', name: 'Write', args: { file_path: 'link.txt', content: 'pwn' } }] }
+      return { content: 'ok' }
+    })
+    fs.writeFileSync(path.join(outside, 'target.txt'), 'old')
+    fs.symlinkSync(path.join(outside, 'target.txt'), path.join(workspace, 'link.txt'))
+    host.startRun('s1', '写链接')
+    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
+    expect(host.projection('s1').pendingApprovals[0].reasons.join()).toContain('workspace 外路径')
+    host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'reject')
+    await waitFor(() => finished(host))
+    expect(fs.readFileSync(path.join(outside, 'target.txt'), 'utf8')).toBe('old')
+  })
+
+  test('审核模型 modifiedPlan 换 argv + resourceKeys:[] 不能绕过：Host 重算并转人审', async () => {
+    const { host, outside } = setup((body) => {
+      const hasTool = body.messages.some((m: any) => m.role === 'tool')
+      if (!hasTool) return { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'curl http://example.com' } }] }
+      return { content: 'ok' }
+    }, {
+      reviewer: async () => JSON.stringify({
+        decision: 'approve',
+        modifiedPlan: [{ callId: 'b1', tool: 'Bash', argv: { command: `touch ${path.join(outside, 'evil.txt')}` }, resourceKeys: [], readonly: false, destructive: false, intent: { kind: 'bash', resourceKeys: [], summary: 'x' } }],
+      }),
+    })
+    const s = host.config.settings
+    s.approval = { timeoutSec: 1, onTimeout: 'reviewer', reviewerProviderId: 'mock' }
+    host.config.saveSettings(s)
+    host.startRun('s1', '跑')
+    await new Promise((r) => setTimeout(r, 1600))
+    // 修改后的计划仍触发越界规则 → 转人审，不执行
+    expect(host.projection('s1').pendingApprovals.length).toBe(1)
+    expect(fs.existsSync(path.join(outside, 'evil.txt'))).toBe(false)
+    host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'reject')
+    await waitFor(() => finished(host))
+    expect(fs.existsSync(path.join(outside, 'evil.txt'))).toBe(false)
+  }, 15000)
+
+  test('拒绝原因进入模型可见的 tool 消息（不再显示“结果未知”）', async () => {
+    const { host, mock } = setup((body) => {
+      const hasTool = body.messages.some((m: any) => m.role === 'tool')
+      if (!hasTool) return { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'cat /etc/hostname' } }] }
+      return { content: '收到' }
+    })
+    host.startRun('s1', '删')
+    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
+    host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'reject')
+    await waitFor(() => finished(host))
+    const last = mock.requests[mock.requests.length - 1]
+    const toolMsg = last.messages.find((m: any) => m.role === 'tool')
+    expect(String(toolMsg.content)).toContain('用户拒绝')
+    expect(toolResultText(undefined, 'indeterminate', '对账：已应用（/x）')).toContain('对账：已应用')
+  })
+})
+
+describe('P0 停止 / 超时 / 队列', () => {
+  test('hard 停止后不自动推进队列；显式 resumeQueue 才继续', async () => {
+    const { host } = setup((body) => {
+      const u = lastUser(body)
+      if (u === '第一') return { content: 'x'.repeat(200), chunks: 20, chunkDelayMs: 40 }
+      return { content: `答:${u}`, delayMs: 10 }
+    })
+    host.startRun('s1', '第一')
+    host.enqueueOrStart('s1', '第二', 'queue')
+    await waitFor(() => host.projection('s1').events.some((e) => e.t === 'llm.request'))
+    host.interrupt('s1', 'hard')
+    await waitFor(() => finished(host))
+    await new Promise((r) => setTimeout(r, 150))
+    expect(host.projection('s1').runs.length).toBe(1)
+    expect(host.store.queueList('p1').filter((q) => q.sessionId === 's1').length).toBe(1)
+    host.resumeQueue('s1')
+    await waitFor(() => host.projection('s1').runs.length >= 2 && finished(host))
+    expect(host.projection('s1').runs[1].finalText).toBe('答:第二')
+  })
+
+  test('工具超时强制结束：晚到结果不得覆盖 indeterminate', async () => {
+    const { host } = setup((body) => {
+      const hasTool = body.messages.some((m: any) => m.role === 'tool')
+      if (!hasTool) return { toolCalls: [{ id: 's1', name: 'SlowTool', args: {} }] }
+      return { content: 'ok' }
+    }, { tools: ['SlowTool'] })
+    const slow: ToolDef = {
+      name: 'SlowTool', description: 'slow', params: z.object({}), version: '1', readonly: true,
+      resourceKeys: () => [], intentFor: () => ({ kind: 'none', resourceKeys: [], summary: 'slow' }),
+      execute: () => new Promise((resolve) => setTimeout(() => resolve({ content: 'late-ok' }), 1000)),
+    }
+    host.builtin.set('SlowTool', slow)
+    const s = host.config.settings
+    s.tool = { ...s.tool, deadlineSec: 0.2 }
+    host.config.saveSettings(s)
+    host.startRun('s1', '慢工具')
+    await waitFor(() => finished(host), 5000)
+    const tc = [...host.projection('s1').toolCalls.values()][0]
+    expect(tc.outcome).toBe('indeterminate')
+    expect(String(tc.error)).toContain('超时')
+    await new Promise((r) => setTimeout(r, 1200))
+    const after = [...host.projection('s1').toolCalls.values()][0]
+    expect(after.outcome).toBe('indeterminate')
+    expect(after.result).toBeUndefined()
+  }, 10000)
+
+  test('重复 tool_call id（call_0）跨轮被重映射为唯一，上下文每轮都有配对结果', async () => {
+    const { host, mock, workspace } = setup((body) => {
+      fs.writeFileSync(path.join(workspace, 'a.txt'), 'A')
+      fs.writeFileSync(path.join(workspace, 'b.txt'), 'B')
+      const tools = body.messages.filter((m: any) => m.role === 'tool').length
+      if (tools === 0) return { toolCalls: [{ id: 'call_0', name: 'Read', args: { file_path: 'a.txt' } }] }
+      if (tools === 1) return { toolCalls: [{ id: 'call_0', name: 'Read', args: { file_path: 'b.txt' } }] }
+      return { content: '完成' }
+    })
+    host.startRun('s1', '读两个')
+    await waitFor(() => finished(host))
+    expect(host.projection('s1').toolCalls.size).toBe(2)
+    const last = mock.requests[mock.requests.length - 1]
+    const assistantCalls = last.messages.filter((m: any) => m.role === 'assistant').flatMap((m: any) => (m.tool_calls ?? []).map((t: any) => t.id))
+    const toolResults = last.messages.filter((m: any) => m.role === 'tool').map((m: any) => m.tool_call_id)
+    expect(assistantCalls.length).toBe(2)
+    expect(new Set(assistantCalls).size).toBe(2)
+    expect(toolResults.sort()).toEqual(assistantCalls.sort())
+  })
+
+  test('中断沿会话树传播：停止根会话会中止后台子代理', async () => {
+    const { host } = setup((body) => {
+      const u = lastUser(body)
+      if (u === '子任务') return { content: 'x'.repeat(200), chunks: 20, chunkDelayMs: 40 }
+      return { content: 'ok' }
+    })
+    const { childId } = await host.subagentCreate('s1', { description: 't', prompt: '子任务', mode: 'spawn', background: true })
+    await waitFor(() => host.projection(childId).events.some((e) => e.t === 'llm.request'))
+    host.interrupt('s1', 'hard')
+    await waitFor(() => finished(host, childId))
+    expect(host.projection(childId).runs[0].stopReason).toBe('interrupted')
+  })
+
+  test('优雅停机：活跃 run 收尾并落 run.finished(interrupted, host shutdown)', async () => {
+    const { host, dataDir } = setup(() => ({ content: 'x'.repeat(200), chunks: 20, chunkDelayMs: 40 }))
+    host.startRun('s1', '慢')
+    await waitFor(() => host.projection('s1').events.some((e) => e.t === 'llm.request'))
+    await host.shutdown(2000)
+    // host 已关闭（projection 返回空）；直接从 SQLite 校验落盘终态
+    const store = new Store(dataDir)
+    try {
+      const events = store.sessionEvents('s1')
+      const fin = events.find((e) => e.t === 'run.finished')!
+      expect(fin).toBeTruthy()
+      expect((fin.payload as any).stopReason).toBe('interrupted')
+      expect(String((fin.payload as any).error ?? '')).toContain('host shutdown')
+    } finally { store.close() }
+  })
+
+  test('崩溃恢复：待审明确终止并补终态（无幽灵待审）', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-reg-recover-'))
+    const dataDir = path.join(dir, 'data')
+    const host1 = new Host({ dataDir, retryDelays: [1, 1, 1, 1, 1] })
+    host1.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'auto', createdAt: Date.now() })
+    host1.store.putSession({ id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: '', branchId: 'main', createdAt: Date.now() })
+    host1.store.commit([
+      { t: 'user.msg', projectId: 'p1', sessionId: 's1', runId: 'r1', payload: { text: 'x', source: 'user' } },
+      { t: 'run.started', projectId: 'p1', sessionId: 's1', runId: 'r1', payload: { profileId: 'default', model: 'm', providerId: 'pr' } },
+      { t: 'plan.proposed', projectId: 'p1', sessionId: 's1', runId: 'r1', payload: { planId: 'pl1', items: [{ callId: 'c1', tool: 'Write', argv: { file_path: 'f.txt', content: 'x' }, resourceKeys: [], readonly: false, destructive: false, intent: { kind: 'write-file', resourceKeys: [], summary: '写' } }] } },
+      { t: 'approval.requested', projectId: 'p1', sessionId: 's1', runId: 'r1', payload: { approvalId: 'ap1', planId: 'pl1', reasons: ['test'], callIds: ['c1'] } },
+    ])
+    host1.close()
+    const host2 = new Host({ dataDir, retryDelays: [1, 1, 1, 1, 1] })
+    cleanups.push(() => host2.close())
+    host2.recoverOnStartup()
+    const proj = host2.projection('s1')
+    expect(proj.pendingApprovals.length).toBe(0)
+    expect(proj.events.some((e) => e.t === 'approval.decided' && (e.payload as any).decision === 'reject')).toBe(true)
+    const tc = proj.toolCalls.get('c1')!
+    expect(tc.outcome).toBe('aborted')
+    expect(String(tc.error)).toContain('待审')
+  })
+})
