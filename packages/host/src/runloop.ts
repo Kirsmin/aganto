@@ -38,7 +38,7 @@ export class RunLoop {
   }
 
   // ---------- 环境上下文（run 开始时计算一次，保 cache 前缀稳定） ----------
-  private buildEnvContext(rt: Runtime): string {
+  private buildEnvContext(rt: Runtime, injectAgentsMd = true): string {
     const lines = [
       `工作目录: ${rt.header.cwd}`,
       `平台: ${process.platform} (${os.arch()})`,
@@ -48,14 +48,16 @@ export class RunLoop {
       const branch = Bun.spawnSync(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rt.header.cwd }).stdout.toString().trim()
       if (branch) lines.push(`git 分支: ${branch}`)
     } catch { /* 非 git 仓库 */ }
-    // 项目约定：AGENTS.md（工作目录 + 项目根，去重）
-    const roots = [...new Set([rt.header.cwd, this.host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd])]
-    for (const dir of roots) {
-      const p = path.join(dir, 'AGENTS.md')
-      try {
-        const text = fs.readFileSync(p, 'utf8').slice(0, 16_000)
-        if (text.trim()) lines.push(`\n项目约定（${p}，必须遵守）：\n${text}`)
-      } catch { /* 无 AGENTS.md */ }
+    // 项目约定：AGENTS.md（工作目录 + 项目根，去重；由工作模式 injectAgentsMd 控制）
+    if (injectAgentsMd) {
+      const roots = [...new Set([rt.header.cwd, this.host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd])]
+      for (const dir of roots) {
+        const p = path.join(dir, 'AGENTS.md')
+        try {
+          const text = fs.readFileSync(p, 'utf8').slice(0, 16_000)
+          if (text.trim()) lines.push(`\n项目约定（${p}，必须遵守）：\n${text}`)
+        } catch { /* 无 AGENTS.md */ }
+      }
     }
     return `\n\n[环境]\n${lines.join('\n')}`
   }
@@ -82,6 +84,7 @@ export class RunLoop {
   startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[] } = {}): string {
     const host = this.host
     const rt = host.runtime(sessionId)
+    if (rt.header.retiredAt || host.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
     if (rt.activeRun) throw new Error('session busy')
     const attachments = this.prepareAttachments(opts.attachments)
     const runId = newId('run')
@@ -92,7 +95,7 @@ export class RunLoop {
     const active: ActiveRun = { runId, abort: new AbortController(), soft: false, status: 'running', providerId: provider?.id, done, resolveDone }
     rt.activeRun = active
     rt.pinnedTools = host.buildToolList(sessionId)
-    rt.lastEnv = this.buildEnvContext(rt)
+    rt.lastEnv = this.buildEnvContext(rt, profile.injectAgentsMd !== false)
 
     const base = { projectId: rt.header.projectId, sessionId, runId }
     const source = opts.source ?? 'user'
@@ -170,8 +173,10 @@ export class RunLoop {
           stopReason = 'error'
           errorText = String(err?.message ?? err)
         }
-        // 补合成 result：所有 started 未 finished 的 tool
-        if (!host.closed) this.synthesizeUnfinished(sessionId, runId, 'aborted')
+        // 补合成 result：所有 started 未 finished 的 tool（会话已删除则跳过）
+        if (!host.closed) {
+          try { if (host.store.getSession(sessionId)) this.synthesizeUnfinished(sessionId, runId, 'aborted') } catch {}
+        }
       } finally {
         rt.activeRun = null
         rt.pinnedTools = null
