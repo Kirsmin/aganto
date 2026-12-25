@@ -510,6 +510,16 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({ baseTokens, estimateTokens: est, deltaTokens: est - baseTokens })
   })
 
+  app.post('/api/checkpoint/undo', async (c) => {
+    const { sessionId, runId } = await c.req.json()
+    if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
+    try {
+      const r = host.undoRun(sessionId, { runId: runId ? String(runId) : undefined })
+      if (!r.ok) return c.json(r, r.conflicts?.length ? 409 : 400)
+      return c.json(r)
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
   app.post('/api/compact/:sessionId', async (c) => {
     const id = c.req.param('sessionId')
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
