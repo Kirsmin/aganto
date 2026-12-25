@@ -53,20 +53,19 @@ async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name
   ok('fork created', (await page.locator('.ch-ses').textContent()).includes('fork'))
   ok('fork has user msg', await page.locator('.u-bub').count() >= 1)
 
-  // 改文件 → 撤销
+  // 改文件 → diff 查看（Undo 机制已移除，journal 仅用于 diff/对账）
   await page.fill('.ph', '改文件')
   await page.press('.ph', 'Enter')
   await page.waitForTimeout(3500)
   const file = '/tmp/aganto-ui-e2e/ws/hello.txt'
   const afterEdit = fs.readFileSync(file, 'utf8')
   ok('file edited', afterEdit.includes('你好'))
-  await page.locator('.chat-header .icon-btn[title="更多操作"]').click()
-  await page.waitForTimeout(200)
-  await page.locator('.menu-item', { hasText: '撤销上次修改' }).click()
-  await page.waitForTimeout(1200)
-  const afterUndo = fs.readFileSync(file, 'utf8')
-  ok('file restored by undo', afterUndo.includes('hello') && !afterUndo.includes('你好'))
-  ok('undo toast', (await page.locator('#toast').textContent()).includes('撤销'))
+  const diffBtn = page.locator('.tool-line .lnk', { hasText: '查看变更' }).first()
+  if (await diffBtn.count()) {
+    await diffBtn.click()
+    await page.waitForTimeout(600)
+    ok('diff view shows change', (await page.locator('.diff-view').first().textContent()).includes('你好'))
+  }
 
   // 回放
   await page.locator('.chat-header .icon-btn[title="更多操作"]').click()
@@ -100,16 +99,12 @@ async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name
   await page.locator('.queue-item .icon-btn.danger').last().click()
   await page.waitForTimeout(400)
   ok('queue item removed', await page.locator('.queue-inline .queue-item').count() === 1)
-  // 停止并撤销（菜单 → 确认对话框）
+  // 完成后停止（软中断）
   await page.locator('.stop-caret').click()
   await page.waitForTimeout(200)
-  await page.locator('.menu-item', { hasText: '停止并撤销' }).click()
-  await page.waitForTimeout(250)
-  ok('rewind dialog', await page.locator('.ui-dialog').isVisible())
-  await shot(page, '23c-rewind-dialog')
-  await page.locator('.ui-dialog .btn.pri').click()
-  await page.waitForTimeout(1500)
-  ok('rewind stopped', await page.locator('.stop').count() === 0)
+  await page.locator('.menu-item', { hasText: '完成后停止' }).click()
+  await page.waitForTimeout(2500)
+  ok('soft stop ended run', await page.locator('.stop').count() === 0)
 
   // 思考块展开
   const think = page.locator('.think').first()
