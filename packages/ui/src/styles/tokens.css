@@ -1,0 +1,317 @@
+/* Kimi Code (app-ui) 设计令牌：中性灰阶 + 单一品牌蓝、alpha 文字、0.5px hairline、同心圆角 */
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --color-bg: #ffffff;
+  --color-surface: #f5f5f5;
+  --color-surface-raised: #ffffff;
+  --color-surface-overlay: #ffffff;
+  --color-surface-sunken: #f5f5f5;
+  --color-well: #f5f5f5;
+  --color-inline-code-bg: rgba(0, 0, 0, 0.03);
+  --color-sidebar-bg: #f9fbfc;
+  --color-user-bubble-bg: #f5f5f5;
+  --color-composer-bg: #ffffff;
+  --color-menu-bg: rgba(255, 255, 255, 0.95);
+  --color-menu-bg-frost: color-mix(in srgb, var(--color-bg) 70%, transparent);
+  --color-topbar-bg-frost: color-mix(in srgb, var(--color-bg) 82%, transparent);
+  --color-panel2: rgba(0, 0, 0, 0.05);
+
+  /* Labels (alpha ink) */
+  --color-text: rgba(0, 0, 0, 0.9);
+  --color-text-strong: #000000;
+  --color-text-muted: rgba(0, 0, 0, 0.6);
+  --color-text-faint: rgba(0, 0, 0, 0.45);
+  --color-text-quaternary: rgba(0, 0, 0, 0.3);
+  --color-text-on-accent: #ffffff;
+
+  /* Lines / fills */
+  --color-line: rgba(0, 0, 0, 0.2);
+  --color-line-strong: rgba(0, 0, 0, 0.24);
+  --color-subtle: rgba(0, 0, 0, 0.05);
+  --color-hover: rgba(0, 0, 0, 0.03);
+  --color-selected: rgba(0, 0, 0, 0.05);
+  --color-selected-hover: rgba(0, 0, 0, 0.08);
+  --color-fill-1: rgba(0, 0, 0, 0.03);
+  --color-fill-2: rgba(0, 0, 0, 0.05);
+  --color-fill-3: rgba(0, 0, 0, 0.15);
+  --color-fill-4: rgba(0, 0, 0, 0.25);
+  --color-fill-on-inverted: rgba(255, 255, 255, 0.08);
+  --color-scrim: rgba(0, 0, 0, 0.4);
+  --color-dialog-scrim: rgba(13, 17, 23, 0.28);
+
+  /* Accent & semantic */
+  --color-accent: #1783ff;
+  --color-accent-hover: #167ff7;
+  --color-accent-soft: #e8f3ff;
+  --color-accent-bd: rgba(23, 131, 255, 0.25);
+  --color-success: #0e7a38;
+  --color-success-soft: #e7f6ee;
+  --color-success-bd: #bfe3cc;
+  --color-warning: #96590a;
+  --color-warning-soft: #fbf1e0;
+  --color-warning-bd: #f0d9b8;
+  --color-orange: #bc4c00;
+  --color-danger: #c0392b;
+  --color-danger-soft: #fbeaea;
+  --color-danger-bd: #f0cccc;
+  --color-done: #8250df;
+  --color-done-soft: #f3e8ff;
+  --color-info: var(--color-link);
+
+  /* Diff / link / context roles */
+  --color-diff-add-bg: #dafbe1;
+  --color-diff-del-bg: #ffebe9;
+  --color-diff-add-fg: var(--color-success);
+  --color-diff-del-fg: var(--color-danger);
+  --color-link: #0a5ad0;
+  --color-link-hover: #084aa8;
+  --color-context-definition: #84649a;
+  --color-context-assistant: #087f8c;
+  --color-context-reminder: #8a6d00;
+  --color-context-skill: #1a7f37;
+  --color-context-compaction: #b3407a;
+  --color-switch-thumb-disabled: #ffffff;
+
+  /* Composer / send / stop */
+  --color-composer-line: rgba(0, 0, 0, 0.13);
+  --color-composer-focus-line: rgba(0, 0, 0, 0.25);
+  --color-send-bg: rgba(0, 0, 0, 0.9);
+  --color-send-bg-hover: #252525;
+  --color-send-icon: #ffffff;
+  --color-stop-glyph: var(--color-danger);
+  --color-send-bg-disabled: rgba(0, 0, 0, 0.05);
+  --color-send-icon-disabled: rgba(0, 0, 0, 0.27);
+  --shadow-send: 0 7px 16px -13px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.07);
+  --shadow-send-hover: 0 8px 18px -13px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.09);
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05), 0 1px 3px rgba(16, 24, 40, 0.06);
+  --shadow-md: 0 4px 12px rgba(16, 24, 40, 0.07), 0 2px 4px rgba(16, 24, 40, 0.05);
+  --shadow-lg: 0 12px 32px rgba(16, 24, 40, 0.12), 0 4px 10px rgba(16, 24, 40, 0.08);
+  --shadow-xl: 0 24px 64px rgba(16, 24, 40, 0.18), 0 8px 20px rgba(16, 24, 40, 0.1);
+  --shadow-menu: 0 6px 18px rgba(0, 0, 0, 0.02), 0 3px 9px rgba(0, 0, 0, 0.04), 0 1px 1px rgba(0, 0, 0, 0.04);
+  --shadow-input: 0 5px 16px -4px rgba(0, 0, 0, 0.07);
+
+  /* Markdown */
+  --markdown-text-color: var(--color-text);
+  --markdown-secondary-icon-color: var(--color-text-faint);
+  --markdown-link-color: var(--color-link);
+  --markdown-border-color: rgba(0, 0, 0, 0.13);
+  --markdown-quote-rule-color: rgba(0, 0, 0, 0.15);
+  --markdown-inline-code-background: var(--color-selected);
+  --markdown-code-background: #ffffff;
+  --markdown-code-header-background: rgba(255, 255, 255, 0.92);
+  --markdown-code-action-hover-bg: rgba(0, 0, 0, 0.04);
+  --markdown-image-background: #f5f5f5;
+  --markdown-body-font-size: var(--content-font-size);
+  --markdown-body-line-height: 1.625;
+
+  /* Scrollbar */
+  --color-scrollbar: rgba(0, 0, 0, 0.12);
+  --color-scrollbar-hover: rgba(0, 0, 0, 0.25);
+
+  /* Radius (concentric) */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-button: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-composer: 28px;
+  --corner-shape-composer: superellipse(1.5);
+  --radius-dock-pill: 10px;
+  --radius-full: 999px;
+  --menu-pad: 3.5px;
+  --radius-menu-item: calc(var(--radius-lg) - var(--menu-pad) - var(--p-hairline));
+
+  /* Spacing (4px grid) */
+  --space-05: 2px;
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* Z-index */
+  --z-raised: 1;
+  --z-sticky: 100;
+  --z-dropdown: 200;
+  --z-overlay: 300;
+  --z-modal: 400;
+  --z-modal-dropdown: 500;
+  --z-toast: 600;
+  --z-tooltip: 650;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --duration-fast: 120ms;
+  --duration-base: 160ms;
+  --duration-slow: 260ms;
+  --duration-spin: 700ms;
+  --duration-flash: 1200ms;
+  --p-menu-backdrop: blur(24px) saturate(1.8);
+
+  /* Font & type scale */
+  --base-font: 14px;
+  --ui-shift: calc(var(--base-font) - 14px);
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui,
+    "Ubuntu Sans", Ubuntu, "Adwaita Sans", Cantarell, "Noto Sans", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
+    "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji", "Noto Color Emoji";
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Mono", Consolas, monospace;
+  --font-transcript: var(--font-ui);
+  --text-2xs: calc(11px + var(--ui-shift));
+  --text-xs: calc(12px + var(--ui-shift));
+  --text-sm: calc(13px + var(--ui-shift));
+  --text-base: calc(14px + var(--ui-shift));
+  --text-lg: calc(16px + var(--ui-shift));
+  --text-xl: calc(18px + var(--ui-shift));
+  --text-2xl: calc(20px + var(--ui-shift));
+  --content-font-size: var(--text-base);
+  --code-font-size: calc(var(--content-font-size) - 2px);
+  --leading-solid: 1;
+  --leading-tight: 1.25;
+  --leading-caption: 1.4;
+  --leading-normal: 1.5;
+  --leading-prose: 1.625;
+  --weight-regular: 400;
+  --weight-caption: 450;
+  --weight-medium: 500;
+  --weight-ui-strong: 525;
+  --weight-section-label: 600;
+  --weight-semibold: 700;
+
+  /* Focus / selection / hairline */
+  --p-hairline: 0.5px;
+  --p-focus-ring: 0 0 0 3px var(--color-accent-soft);
+  --p-focus-ring-strong: 0 0 0 3px var(--color-accent-soft), 0 0 0 1px var(--color-accent);
+  --p-selection: rgba(23, 131, 255, 0.2);
+
+  /* Icon / layout */
+  --p-ic-sm: 14px;
+  --p-ic-md: 16px;
+  --p-ic-lg: 20px;
+  --p-empty-ico: 28px;
+  --icon-button-sm: 26px;
+  --panel-head-h: 48px;
+  --p-content-max: 780px;
+  --sidebar-w: 256px;
+  --kbd-height: 18px;
+}
+
+html[data-font-scale="small"] { --base-font: 12.5px; }
+html[data-font-scale="medium"] { --base-font: 14px; }
+html[data-font-scale="large"] { --base-font: 15.5px; }
+
+@media (max-resolution: 1.1dppx) {
+  :root { --p-hairline: 1px; }
+  :root {
+    --color-text: rgba(0, 0, 0, 0.95);
+    --color-text-muted: rgba(0, 0, 0, 0.68);
+    --color-text-faint: rgba(0, 0, 0, 0.53);
+  }
+}
+
+html[data-color-scheme="dark"] {
+  color-scheme: dark;
+  --color-bg: #121212;
+  --color-surface: #1f1f1f;
+  --color-surface-raised: #292929;
+  --color-surface-overlay: rgba(255, 255, 255, 0.1);
+  --color-surface-sunken: #121212;
+  --color-well: #1f1f1f;
+  --color-inline-code-bg: rgba(255, 255, 255, 0.1);
+  --color-sidebar-bg: #0d0d0d;
+  --color-user-bubble-bg: #292929;
+  --color-composer-bg: #1f1f1f;
+  --color-menu-bg: rgba(41, 41, 41, 0.95);
+  --color-topbar-bg-frost: color-mix(in srgb, var(--color-bg) 82%, transparent);
+  --color-panel2: rgba(255, 255, 255, 0.08);
+
+  --color-text: rgba(255, 255, 255, 0.84);
+  --color-text-strong: #ffffff;
+  --color-text-muted: rgba(255, 255, 255, 0.56);
+  --color-text-faint: rgba(255, 255, 255, 0.42);
+  --color-text-quaternary: rgba(255, 255, 255, 0.26);
+
+  --color-line: rgba(255, 255, 255, 0.18);
+  --color-line-strong: rgba(255, 255, 255, 0.26);
+  --color-subtle: rgba(255, 255, 255, 0.05);
+  --color-hover: rgba(255, 255, 255, 0.05);
+  --color-selected: rgba(255, 255, 255, 0.1);
+  --color-selected-hover: rgba(255, 255, 255, 0.14);
+  --color-fill-1: rgba(255, 255, 255, 0.05);
+  --color-fill-2: rgba(255, 255, 255, 0.1);
+  --color-fill-3: rgba(255, 255, 255, 0.15);
+  --color-fill-4: rgba(255, 255, 255, 0.25);
+  --color-fill-on-inverted: rgba(0, 0, 0, 0.08);
+  --color-scrim: rgba(0, 0, 0, 0.6);
+  --color-dialog-scrim: rgba(0, 0, 0, 0.5);
+
+  --color-accent: #1a88ff;
+  --color-accent-hover: #258eff;
+  --color-accent-soft: rgba(26, 136, 255, 0.12);
+  --color-accent-bd: rgba(26, 136, 255, 0.28);
+  --color-success: #3fb950;
+  --color-success-soft: rgba(63, 185, 80, 0.14);
+  --color-success-bd: rgba(63, 185, 80, 0.28);
+  --color-warning: #d29922;
+  --color-warning-soft: rgba(210, 153, 34, 0.14);
+  --color-warning-bd: rgba(210, 153, 34, 0.28);
+  --color-orange: #f0883e;
+  --color-danger: #f85149;
+  --color-danger-soft: rgba(248, 81, 73, 0.14);
+  --color-danger-bd: rgba(248, 81, 73, 0.28);
+  --color-done: #a371f7;
+  --color-done-soft: rgba(163, 113, 247, 0.14);
+
+  --color-diff-add-bg: rgba(46, 160, 67, 0.15);
+  --color-diff-del-bg: rgba(248, 81, 73, 0.1);
+  --color-link: #47a0ff;
+  --color-link-hover: #66adff;
+  --color-context-assistant: #54bdc5;
+  --color-switch-thumb-disabled: #292929;
+
+  --color-composer-line: rgba(255, 255, 255, 0.12);
+  --color-composer-focus-line: rgba(255, 255, 255, 0.25);
+  --color-send-bg: rgba(255, 255, 255, 0.84);
+  --color-send-bg-hover: rgba(255, 255, 255, 0.92);
+  --color-send-icon: #1f1f1f;
+  --color-stop-glyph: color-mix(in srgb, var(--color-danger) 72%, transparent);
+  --color-send-bg-disabled: rgba(255, 255, 255, 0.1);
+  --color-send-icon-disabled: rgba(255, 255, 255, 0.28);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.18);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.3), 0 2px 4px rgba(0, 0, 0, 0.24);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.34), 0 4px 10px rgba(0, 0, 0, 0.28);
+  --shadow-xl: 0 24px 64px rgba(0, 0, 0, 0.42), 0 8px 20px rgba(0, 0, 0, 0.32);
+  --shadow-menu: 0 6px 18px rgba(0, 0, 0, 0.2), 0 3px 9px rgba(0, 0, 0, 0.24), 0 1px 1px rgba(0, 0, 0, 0.24);
+
+  --markdown-border-color: rgba(255, 255, 255, 0.12);
+  --markdown-quote-rule-color: rgba(255, 255, 255, 0.18);
+  --markdown-code-background: #292929;
+  --markdown-code-header-background: rgba(41, 41, 41, 0.92);
+  --markdown-code-action-hover-bg: rgba(255, 255, 255, 0.05);
+  --markdown-image-background: #1f1f1f;
+
+  --color-scrollbar: rgba(255, 255, 255, 0.12);
+  --color-scrollbar-hover: rgba(255, 255, 255, 0.25);
+  --p-selection: rgba(26, 136, 255, 0.25);
+}
+
+html[data-color-scheme="dark"] {
+  --p-focus-ring: 0 0 0 3px var(--color-accent-soft);
+  --p-focus-ring-strong: 0 0 0 3px var(--color-accent-soft), 0 0 0 1px var(--color-accent);
+}

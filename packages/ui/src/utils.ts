@@ -23,9 +23,8 @@ export function fmtBytes(n: number | undefined | null): string {
 export function fmtTok(n: number | undefined | null): string {
   if (n == null || isNaN(n as number)) return '—'
   const v = n as number
-  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M'
-  if (v >= 10000) return (v / 1000).toFixed(1) + 'k'
-  if (v >= 1000) return (v / 1000).toFixed(2) + 'k'
+  if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1).replace(/\.0$/, '') + 'M'
+  if (v >= 1024) return (v >= 102400 ? String(Math.round(v / 1024)) : (v / 1024).toFixed(1)) + 'k'
   return String(Math.round(v))
 }
 
@@ -69,9 +68,7 @@ export function respText(raw: any): string {
   if (Array.isArray(c)) {
     return c.map((p: any) => {
       if (typeof p === 'string') return p
-      if (p?.type === 'text') return p.text ?? ''
-      if (p?.type === 'output_text') return p.text ?? ''
-      if (p?.type === 'tool_use') return `[tool_use ${p.name}]`
+      if (p?.type === 'text' || p?.type === 'output_text') return p.text ?? ''
       return ''
     }).join('')
   }
@@ -92,28 +89,7 @@ export function respReasoning(raw: any): string {
   return ''
 }
 
-// ---------- 工具参数摘要 ----------
-export function argSummary(tool: string, argv: any): string {
-  const a = argv || {}
-  switch (tool) {
-    case 'Read': case 'Edit': case 'Write': case 'Delete': return a.file_path ?? ''
-    case 'Move': return `${a.source ?? ''} → ${a.destination ?? ''}`
-    case 'Glob': return a.pattern ?? ''
-    case 'Grep': return String(a.pattern ?? '') + (a.path ? ' @' + a.path : '')
-    case 'Bash': return oneLine(a.command ?? '', 70)
-    case 'git': return [a.op, a.name ?? a.ref ?? '', a.message ? oneLine(a.message, 30) : '', (a.paths || []).join(' ')].filter(Boolean).join(' ')
-    case 'TodoWrite': return `${a.todos?.length ?? 0} 项`
-    case 'expand': return String(a.ref ?? '') + (a.offset != null ? ` @${a.offset}` : '')
-    case 'subagent': return oneLine(a.description ?? a.prompt ?? '', 50)
-    case 'send_message': return `→ ${a.agent_id ?? ''}：${oneLine(a.message ?? '', 36)}`
-    case 'list_agents': return a.scope ?? 'children'
-    case 'MultiEdit': return `${a.file_path ?? ''} · ${a.edits?.length ?? 0} 处`
-    case 'job_output': return String(a.job_id ?? '') + (a.offset != null ? ` @${a.offset}` : '')
-    case 'job_kill': return String(a.job_id ?? '')
-    case 'web_fetch': return oneLine(a.url ?? '', 60)
-    default: return oneLine(JSON.stringify(a), 60)
-  }
-}
+// 工具参数摘要 / 动词标签 / 图标见 toolsMeta.ts（单一来源）
 
 // 工具结果是否被截断为 blob 引用
 export function isBlob(result: any): boolean {
@@ -141,13 +117,6 @@ export const MESSAGE_MODE_OPTIONS = [
   { id: 'insert', label: '立即插入', short: '立即插入', desc: '不打断当前任务，在当前步骤结束后立即插入对话。' },
   { id: 'abort-insert', label: '停止并发送', short: '停止并发送', desc: '立即停止当前任务，并发送新消息。' },
 ] as const
-
-export const TOOL_LABELS: Record<string, string> = {
-  Read: '读取文件', Edit: '修改文件', MultiEdit: '批量修改', Write: '写入文件', Delete: '删除文件', Move: '移动文件',
-  Glob: '查找文件', Grep: '搜索内容', Bash: '执行命令', git: 'Git 操作', TodoWrite: '更新待办',
-  expand: '读取完整结果', subagent: '调用子代理', send_message: '发送代理消息', list_agents: '查看代理列表',
-  job_output: '读取任务输出', job_kill: '终止后台任务', web_fetch: '抓取网页',
-}
 
 export const STOP_REASON_LABELS: Record<string, string> = {
   stop: '已完成', tool_calls: '调用工具', length: '达到长度上限', aborted: '已中止', interrupted: '已中断', error: '执行出错',
@@ -187,7 +156,7 @@ export const PASSBACK_OPTIONS = [
   { id: 'always', label: '始终回传' }, { id: 'when-tools', label: '仅工具调用时' }, { id: 'never', label: '不回传' },
 ]
 export const CACHE_OPTIONS = [
-  { id: 'none', label: '不统计' }, { id: 'deepseek', label: 'DeepSeek 格式' }, { id: 'openai', label: 'OpenAI 格式' },
+  { id: 'none', label: '自动识别' }, { id: 'deepseek', label: 'DeepSeek 格式' }, { id: 'openai', label: 'OpenAI 格式' },
 ]
 export const TIMEOUT_OPTIONS = [
   { id: 'wait', label: '继续等待确认' }, { id: 'execute', label: '直接执行' }, { id: 'reviewer', label: '交由辅助模型审核' },
@@ -195,10 +164,6 @@ export const TIMEOUT_OPTIONS = [
 
 export function permissionLabel(mode: string): string {
   return PERMISSION_OPTIONS.find(p => p.id === mode)?.label || mode || '—'
-}
-
-export function toolLabel(tool: string): string {
-  return TOOL_LABELS[tool] || tool || '未知工具'
 }
 
 export function stopReasonLabel(sr: string): string {
@@ -290,19 +255,6 @@ export function fmtRelative(ts: number | undefined | null, now = Date.now()): st
   if (diff < 2 * 86_400_000) return '昨天'
   if (d.getFullYear() === today.getFullYear()) return `${d.getMonth() + 1}-${p2(d.getDate())}`
   return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
-}
-
-// ---------- 系统事件：哪些进对话流、以什么形式进 ----------
-// hidden：完全不在消息流里出现（信息已在附近组件里）
-// divider：以「分隔线内嵌标签」出现（回合/结构性边界）
-export type SysKind = 'hidden' | 'divider'
-
-const SYS_HIDDEN = new Set([
-  'run.started', 'approval.requested', 'subagent/descriptor',
-])
-
-export function sysKind(t: string): SysKind {
-  return SYS_HIDDEN.has(t) ? 'hidden' : 'divider'
 }
 
 // ---------- 工具说明（设置页工具开关用） ----------

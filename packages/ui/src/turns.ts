@@ -1,0 +1,436 @@
+// 回合（turn）模型：对齐 kimi-code chatTurnRendering.ts 的分组、活动条带与回合折叠语义
+import { respText, respReasoning, sysText, translateGateReason, permissionLabel, oneLine } from './utils'
+import { argSummary, baseName, filePathOf, toolLabel, type ToolPair } from './toolsMeta'
+
+export interface ThinkingBlockData { kind: 'thinking'; key: string; text: string; durationMs?: number }
+export interface TextBlockData { kind: 'text'; key: string; text: string; final?: boolean }
+export interface ToolBlockData { kind: 'tool'; key: string; tool: ToolPair }
+export interface NoticeBlockData { kind: 'notice'; key: string; label: string; text: string }
+export interface DividerBlockData { kind: 'divider'; key: string; text: string; tone?: 'muted' | 'warn' | 'error' }
+
+export type RawBlock = ThinkingBlockData | TextBlockData | ToolBlockData | NoticeBlockData | DividerBlockData
+
+export type ActivityItem = ThinkingBlockData | ToolBlockData
+
+export type RenderBlock =
+  | RawBlock
+  | { kind: 'activity-run'; key: string; items: ActivityItem[] }
+
+export interface TokenUsage { inputTokens: number; outputTokens: number; cacheHitTokens: number }
+
+export interface UserTurn {
+  kind: 'user'
+  key: string
+  seq: number
+  ts: number
+  text: string
+  source: string
+  from?: string
+  attachments: any[]
+}
+
+export interface AssistantTurn {
+  kind: 'assistant'
+  key: string
+  runId: string | null
+  model: string
+  profileId?: string
+  createdMs: number
+  endedMs?: number
+  durMs?: number
+  lastSeq: number
+  blocks: RawBlock[]
+  rendered: RenderBlock[]
+  folded: RenderBlock[]
+  visible: RenderBlock[]
+  stopReason: string
+  error: string
+  interrupted: boolean
+  live: boolean
+  usage: TokenUsage
+  tools: ToolPair[]
+}
+
+export interface CueItem {
+  kind: 'cue'
+  key: string
+  label: string
+  text: string
+  ts: number
+}
+
+export interface DividerItem {
+  kind: 'divider'
+  key: string
+  text: string
+  ts: number
+  tone: 'muted' | 'warn' | 'error'
+}
+
+export type TimelineItem = UserTurn | AssistantTurn | CueItem | DividerItem
+
+// ---------- 时长格式（kimi formatDuration） ----------
+export function formatWorkDuration(ms: number | undefined | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 1000) return ''
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) {
+    const rest = s % 60
+    return rest === 0 ? `${m}m` : `${m}m${rest}s`
+  }
+  const h = Math.floor(m / 60)
+  const rest = m % 60
+  return rest === 0 ? `${h}h` : `${h}h${rest}m`
+}
+
+// ---------- 系统事件可见性（大幅降噪） ----------
+const HIDDEN_SYS = new Set([
+  'run.started', 'run.finished', 'plan.proposed', 'approval.requested',
+  'subagent/catalog', 'subagent/retired', 'subagent/descriptor', 'message.accepted', 'run.resume',
+])
+
+export function sysKind(t: string): 'hidden' | 'divider' {
+  return HIDDEN_SYS.has(t) || t === 'approval.decided' ? 'hidden' : 'divider'
+}
+
+function noticeText(ev: any): { text: string; tone: 'muted' | 'warn' | 'error' } | null {
+  const t = ev?.t
+  const p = ev?.payload || {}
+  if (t === 'approval.decided') {
+    if (p.decision === 'approve') return null
+    return { text: p.by === 'timeout' ? '确认超时，已拒绝执行' : '已拒绝执行', tone: 'muted' }
+  }
+  if (HIDDEN_SYS.has(t)) return null
+  switch (t) {
+    case 'permission.change': return { text: `确认方式已切换为「${permissionLabel(p.to)}」`, tone: 'muted' }
+    case 'ctx.edit': return { text: sysText(ev), tone: 'muted' }
+    case 'run.pause': return { text: `已暂停${p.reason ? ' · ' + p.reason : ''}`, tone: 'muted' }
+    case 'session.fork': return { text: '已从此处分叉为新分支', tone: 'muted' }
+    case 'plugin.crash': return { text: `插件「${p.pluginId}」异常退出（第 ${p.restarts} 次重启）`, tone: 'warn' }
+    case 'undo.started': return { text: sysText(ev), tone: 'muted' }
+    case 'undo.finished': return { text: sysText(ev), tone: 'muted' }
+    default: return null
+  }
+}
+
+function sourceLabel(src: string): string {
+  if (src === 'agent-message') return '代理消息'
+  if (src === 'subagent-settled') return '子代理结果'
+  return src || '消息'
+}
+
+// ---------- 活动分组（kimi assistantRenderBlocks） ----------
+export function assistantRenderBlocks(blocks: RawBlock[]): RenderBlock[] {
+  const rendered: RenderBlock[] = []
+  let run: ActivityItem[] = []
+  let lastTextIdx = -1
+  blocks.forEach((b, i) => { if (b.kind === 'text' && b.text.trim()) lastTextIdx = i })
+
+  const flushRun = () => {
+    if (run.length === 1) rendered.push(run[0])
+    else if (run.length > 1) rendered.push({ kind: 'activity-run', key: 'ar-' + run[0].key, items: run })
+    run = []
+  }
+
+  blocks.forEach((b, i) => {
+    if (b.kind === 'thinking' || b.kind === 'tool') { run.push(b); return }
+    flushRun()
+    if (b.kind === 'text') rendered.push({ ...b, final: i === lastTextIdx })
+    else rendered.push(b)
+  })
+  flushRun()
+  return rendered
+}
+
+// ---------- 回合折叠（kimi splitAssistantFold）：最后一次非空文本之前的过程收起 ----------
+export function splitAssistantFold(rendered: RenderBlock[]): { folded: RenderBlock[]; visible: RenderBlock[] } {
+  let splitAt = -1
+  for (let i = rendered.length - 1; i >= 0; i--) {
+    const b = rendered[i]
+    if (b.kind === 'text' && b.text.trim().length > 0) { splitAt = i; break }
+  }
+  if (splitAt === -1) return { folded: rendered, visible: [] }
+  return { folded: rendered.slice(0, splitAt), visible: rendered.slice(splitAt) }
+}
+
+function finalizeTurn(t: AssistantTurn): AssistantTurn {
+  t.rendered = assistantRenderBlocks(t.blocks)
+  const f = splitAssistantFold(t.rendered)
+  t.folded = f.folded
+  t.visible = f.visible
+  t.tools = t.blocks.filter((b): b is ToolBlockData => b.kind === 'tool').map(b => b.tool)
+  if (t.endedMs !== undefined && t.createdMs) t.durMs = Math.max(0, t.endedMs - t.createdMs)
+  t.interrupted = t.stopReason === 'aborted' || t.stopReason === 'interrupted'
+  return t
+}
+
+// ---------- 从事件流构建回合 ----------
+export function buildTurns(evs: any[], running = false): TimelineItem[] {
+  const items: TimelineItem[] = []
+  let cur: AssistantTurn | null = null
+  let lastReqTs = 0
+  const toolByCall = new Map<string, ToolPair>()
+
+  let lastEvTs = 0
+  const closeTurn = () => {
+    if (cur) {
+      if (cur.endedMs === undefined) cur.endedMs = lastEvTs || undefined
+      if (cur.blocks.length > 0 || cur.error) items.push(finalizeTurn(cur))
+    }
+    cur = null
+    lastReqTs = 0
+  }
+
+  const ensureTurn = (ev: any): AssistantTurn => {
+    if (!cur) {
+      cur = {
+        kind: 'assistant', key: 'a' + (ev.seq ?? ev.ts), runId: ev.runId ?? null,
+        model: ev.payload?.model || '', createdMs: ev.ts || Date.now(), lastSeq: ev.seq || 0,
+        blocks: [], rendered: [], folded: [], visible: [], stopReason: '', error: '', interrupted: false,
+        usage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0 }, tools: [], live: false,
+      }
+    }
+    if (typeof ev.seq === 'number') cur.lastSeq = Math.max(cur.lastSeq, ev.seq)
+    return cur
+  }
+
+  const pushNotice = (ev: any, label: string, text: string) => {
+    if (!text.trim()) return
+    if (cur) {
+      cur.blocks.push({ kind: 'notice', key: 'n' + ev.seq, label, text })
+      cur.lastSeq = Math.max(cur.lastSeq, ev.seq || 0)
+    } else {
+      items.push({ kind: 'cue', key: 'c' + (ev.seq ?? items.length), label, text, ts: ev.ts || 0 })
+    }
+  }
+
+  const pushDivider = (ev: any, text: string, tone: 'muted' | 'warn' | 'error') => {
+    if (!text) return
+    if (cur) {
+      const last = cur.blocks[cur.blocks.length - 1]
+      if (last?.kind === 'divider' && last.text === text) return
+      cur.blocks.push({ kind: 'divider', key: 'd' + ev.seq, text, tone })
+      cur.lastSeq = Math.max(cur.lastSeq, ev.seq || 0)
+    } else {
+      const last = items[items.length - 1]
+      if (last?.kind === 'divider' && last.text === text) return
+      items.push({ kind: 'divider', key: 'd' + (ev.seq ?? items.length), text, ts: ev.ts || 0, tone })
+    }
+  }
+
+  for (const ev of evs) {
+    if (typeof ev.ts === 'number') lastEvTs = Math.max(lastEvTs, ev.ts)
+    switch (ev.t) {
+      case 'user.msg': {
+        const p = ev.payload || {}
+        const src = p.source || 'user'
+        if (src === 'user') {
+          closeTurn()
+          items.push({
+            kind: 'user', key: 'u' + (ev.seq ?? items.length), seq: ev.seq ?? 0, ts: ev.ts || 0,
+            text: p.text || '', source: src, from: p.from, attachments: Array.isArray(p.attachments) ? p.attachments : [],
+          })
+        } else {
+          pushNotice(ev, sourceLabel(src) + (p.from ? ` · ${p.from}` : ''), p.text || '')
+        }
+        break
+      }
+      case 'run.started': {
+        if (cur && cur.blocks.length && cur.endedMs !== undefined) closeTurn()
+        const t = ensureTurn(ev)
+        if (!t.model && ev.payload?.model) t.model = ev.payload.model
+        if (!t.runId && ev.runId) t.runId = ev.runId
+        break
+      }
+      case 'llm.request': {
+        const t = ensureTurn(ev)
+        lastReqTs = ev.ts || 0
+        if (!t.model && ev.payload?.model) t.model = ev.payload.model
+        break
+      }
+      case 'llm.response': {
+        const t = ensureTurn(ev)
+        if (!t.model && ev.payload?.model) t.model = ev.payload.model
+        const raw = ev.payload?.raw
+        const reasoning = respReasoning(raw).trim()
+        if (reasoning) {
+          const dur = lastReqTs && ev.ts > lastReqTs ? ev.ts - lastReqTs : undefined
+          t.blocks.push({ kind: 'thinking', key: 'th' + (ev.seq ?? t.blocks.length), text: reasoning, durationMs: dur })
+        }
+        const text = respText(raw).trim()
+        if (text) t.blocks.push({ kind: 'text', key: 'tx' + (ev.seq ?? t.blocks.length), text })
+        const u = ev.payload?.usage
+        if (u) {
+          t.usage.inputTokens += u.inputTokens || 0
+          t.usage.outputTokens += u.outputTokens || 0
+          t.usage.cacheHitTokens += u.cacheHitTokens || 0
+        }
+        break
+      }
+      case 'tool.started': {
+        const t = ensureTurn(ev)
+        const callId = ev.payload.callId
+        const existing = toolByCall.get(callId)
+        if (existing) {
+          if (!existing.started) existing.started = ev
+          break
+        }
+        const tp: ToolPair = { callId, tool: ev.payload.tool, started: ev, finished: null }
+        toolByCall.set(callId, tp)
+        t.blocks.push({ kind: 'tool', key: 'tool-' + callId, tool: tp })
+        break
+      }
+      case 'tool.finished': {
+        const callId = ev.payload.callId
+        let tp = toolByCall.get(callId)
+        if (tp) { tp.finished = ev; if (cur && cur.lastSeq < (ev.seq || 0)) cur.lastSeq = ev.seq; break }
+        const t = ensureTurn(ev)
+        tp = { callId, tool: ev.payload.tool || '工具', started: null, finished: ev }
+        toolByCall.set(callId, tp)
+        t.blocks.push({ kind: 'tool', key: 'tool-' + callId, tool: tp })
+        break
+      }
+      case 'run.finished': {
+        const p = ev.payload || {}
+        if (!cur) {
+          if (p.stopReason === 'error' && p.error) {
+            items.push({ kind: 'divider', key: 'd' + (ev.seq ?? items.length), text: `处理失败：${oneLine(p.error, 100)}`, ts: ev.ts || 0, tone: 'error' })
+          }
+          break
+        }
+        cur.endedMs = ev.ts
+        cur.stopReason = p.stopReason || 'stop'
+        cur.error = p.error || ''
+        if (ev.seq) cur.lastSeq = Math.max(cur.lastSeq, ev.seq)
+        const hasText = cur.blocks.some(b => b.kind === 'text' && b.text.trim())
+        if (!hasText && p.finalText && String(p.finalText).trim()) {
+          cur.blocks.push({ kind: 'text', key: 'tf' + (ev.seq ?? ''), text: String(p.finalText).trim() })
+        }
+        closeTurn()
+        break
+      }
+      default: {
+        const n = noticeText(ev)
+        if (n) pushDivider(ev, n.text, n.tone)
+        else if (ev.t === 'approval.decided' || ev.t === 'plan.proposed' || ev.t === 'approval.requested') {
+          // 审批类事件不产生分隔行；content 已在审批卡和工具行中体现
+        } else if (!HIDDEN_SYS.has(ev.t)) {
+          const s = sysText(ev)
+          if (s) pushDivider(ev, s, 'muted')
+        }
+        break
+      }
+    }
+  }
+  closeTurn()
+  if (running) {
+    const last = items[items.length - 1]
+    if (last?.kind === 'assistant' && last.endedMs === undefined) last.live = true
+  }
+  return items
+}
+
+// ---------- 活动条带摘要（kimi activitySummary 中文版） ----------
+type ClauseKind = 'read' | 'bash' | 'edit' | 'write' | 'grep' | 'glob' | 'web_fetch' | 'other'
+
+function clauseKind(tool: string): ClauseKind {
+  switch (tool) {
+    case 'Read': return 'read'
+    case 'Bash': return 'bash'
+    case 'Edit': case 'MultiEdit': return 'edit'
+    case 'Write': return 'write'
+    case 'Grep': return 'grep'
+    case 'Glob': return 'glob'
+    case 'web_fetch': return 'web_fetch'
+    default: return 'other'
+  }
+}
+
+function doneText(kind: ClauseKind, count: number): string {
+  switch (kind) {
+    case 'read': return `读取了 ${count} 个文件`
+    case 'bash': return `运行了 ${count} 条命令`
+    case 'edit': return `编辑了 ${count} 处`
+    case 'write': return `写入了 ${count} 个文件`
+    case 'grep': return `搜索了 ${count} 次`
+    case 'glob': return `查找了 ${count} 次文件`
+    case 'web_fetch': return `抓取了 ${count} 个页面`
+    default: return `执行了 ${count} 次操作`
+  }
+}
+
+export interface SummaryFragment { text: string; tone: 'normal' | 'faint' | 'error' | 'live' }
+
+export function toolDoingText(tool: string, argv: any): string {
+  const a = argv || {}
+  const subj = baseName(filePathOf(a))
+  switch (clauseKind(tool)) {
+    case 'read': return subj ? `正在读取 ${subj}` : '正在读取…'
+    case 'bash': return '正在运行命令'
+    case 'edit': return subj ? `正在编辑 ${subj}` : '正在编辑…'
+    case 'write': return subj ? `正在写入 ${subj}` : '正在写入…'
+    case 'grep': return a.pattern ? `正在搜索 ${oneLine(String(a.pattern), 32)}` : '正在搜索…'
+    case 'glob': return a.pattern ? `正在匹配 ${oneLine(String(a.pattern), 32)}` : '正在匹配…'
+    case 'web_fetch': return argSummary('web_fetch', a) ? `正在抓取 ${argSummary('web_fetch', a)}` : '正在抓取…'
+    default: return tool ? `正在调用 ${toolLabel(tool)}` : '正在执行…'
+  }
+}
+
+export function summarizeRun(items: ActivityItem[], opts: { live?: boolean; durationMs?: number } = {}): SummaryFragment[] {
+  const current = opts.live ? findCurrentItem(items) : null
+  const rest = current ? items.filter(i => i !== current && !(i.kind === 'tool' && toolRunning(i.tool))) : items
+  const order: ClauseKind[] = []
+  const acc = new Map<ClauseKind, { count: number; errors: number }>()
+  for (const it of rest) {
+    if (it.kind !== 'tool') continue
+    const k = clauseKind(it.tool.tool)
+    let a = acc.get(k)
+    if (!a) { a = { count: 0, errors: 0 }; acc.set(k, a); order.push(k) }
+    a.count++
+    if (it.tool.finished && it.tool.finished.payload?.outcome !== 'ok') a.errors++
+  }
+  const out: SummaryFragment[] = []
+  const pushSep = () => { if (out.length) out.push({ text: ' · ', tone: 'faint' }) }
+
+  if (current) {
+    let text = '正在思考…'
+    if (current.kind === 'tool') text = toolDoingText(current.tool.tool, current.tool.started?.payload?.argv)
+    pushSep(); out.push({ text, tone: 'live' })
+  }
+  for (const k of order) {
+    const a = acc.get(k)!
+    pushSep()
+    out.push({ text: doneText(k, a.count), tone: opts.live ? 'faint' : 'normal' })
+    if (a.errors > 0) out.push({ text: `（${a.errors} 失败）`, tone: 'error' })
+  }
+  if (opts.live && !current) {
+    const last = items[items.length - 1]
+    if (last?.kind === 'thinking') { pushSep(); out.push({ text: '正在思考…', tone: 'live' }) }
+    else { pushSep(); out.push({ text: '正在处理…', tone: 'live' }) }
+  }
+  if (!opts.live && order.length === 0) {
+    const thinkN = items.filter(i => i.kind === 'thinking').length
+    pushSep()
+    out.push({ text: thinkN > 0 ? '思考过程' : '工作过程', tone: 'normal' })
+  }
+  if (opts.durationMs !== undefined) {
+    const d = formatWorkDuration(opts.durationMs)
+    if (d) { pushSep(); out.push({ text: d, tone: 'faint' }) }
+  }
+  return out
+}
+
+function toolRunning(t: ToolPair): boolean { return !t.finished }
+
+function findCurrentItem(items: ActivityItem[]): ActivityItem | null {
+  const last = items[items.length - 1]
+  if (last?.kind === 'thinking') return last
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'tool' && toolRunning(it.tool)) return it
+  }
+  return last || null
+}
+
+export { translateGateReason }

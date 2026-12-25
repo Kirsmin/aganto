@@ -11,6 +11,8 @@
         var dark = s === 'dark' || ((!s || s === 'system') && window.matchMedia('(prefers-color-scheme: dark)').matches)
         document.documentElement.dataset.colorScheme = dark ? 'dark' : 'light'
         document.documentElement.dataset.colorSchemePref = s || 'system'
+        var fs = localStorage.getItem('aganto.fontScale')
+        document.documentElement.dataset.fontScale = (fs === 'small' || fs === 'medium' || fs === 'large') ? fs : 'medium'
       } catch (e) {}
     </script>
   </head>
