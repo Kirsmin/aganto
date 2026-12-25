@@ -58,6 +58,7 @@ export const ToolParams = {
       activeForm: z.string(),
     })),
   }),
+  skill: z.object({ name: z.string() }),
   expand: z.object({
     ref: z.string(),
     offset: z.number().optional(),

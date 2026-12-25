@@ -278,11 +278,12 @@ export const TOOL_HINTS: Record<string, string> = {
   job_output: '读取后台任务输出',
   job_kill: '终止后台任务',
   web_fetch: '抓取公开网页文本',
+  skill: '按名称加载可用技能（SKILL.md）完整说明',
 }
 
 export const TOOL_GROUPS: Array<{ label: string; tools: string[] }> = [
   { label: '文件', tools: ['Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Delete', 'Move'] },
   { label: '执行', tools: ['Bash', 'git', 'job_output', 'job_kill'] },
   { label: '协作', tools: ['TodoWrite', 'subagent', 'send_message', 'list_agents'] },
-  { label: '其他', tools: ['expand', 'web_fetch'] },
+  { label: '其他', tools: ['expand', 'web_fetch', 'skill'] },
 ]

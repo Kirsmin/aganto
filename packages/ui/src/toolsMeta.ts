@@ -17,7 +17,7 @@ export const TOOL_LABELS: Record<string, string> = {
   Read: '读取', Edit: '编辑', MultiEdit: '编辑', Write: '写入', Delete: '删除', Move: '移动',
   Glob: '查找', Grep: '搜索', Bash: '运行', git: 'Git', TodoWrite: '待办',
   expand: '展开', subagent: '子代理', send_message: '发消息', list_agents: '代理列表',
-  job_output: '任务输出', job_kill: '终止任务', web_fetch: '抓取',
+  job_output: '任务输出', job_kill: '终止任务', web_fetch: '抓取', skill: '技能',
 }
 
 export function toolLabel(tool: string): string {
@@ -42,6 +42,7 @@ export function toolIcon(tool: string): string {
     case 'list_agents': return 'users'
     case 'job_kill': return 'power'
     case 'web_fetch': return 'globe'
+    case 'skill': return 'file-text'
     default: return 'tool'
   }
 }
@@ -123,6 +124,7 @@ export function argSummary(tool: string, argv: any): string {
     case 'MultiEdit': return `${filePathOf(a)} · ${a.edits?.length ?? 0} 处`
     case 'job_output': return String(a.job_id ?? '') + (a.offset != null ? ` @${a.offset}` : '')
     case 'job_kill': return String(a.job_id ?? '')
+    case 'skill': return String(a.name ?? '')
     case 'web_fetch': {
       const u = String(a.url ?? '')
       try { const url = new URL(u); return url.host + (url.pathname !== '/' ? url.pathname : '') } catch { return oneLine(u, 60) }
