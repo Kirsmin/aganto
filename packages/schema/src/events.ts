@@ -95,6 +95,15 @@ const P = {
     message: z.any().optional(),
     order: z.array(z.number()).optional(),
   }),
+  // 摘要式上下文压缩：把 [fromSeq,toSeq] 范围内的消息折叠为一条摘要（可回放）
+  'ctx.compact': z.object({
+    summary: z.string(),
+    fromSeq: z.number(),
+    toSeq: z.number(),
+    model: z.string(),
+    usage: Usage.default({}),
+    trigger: z.enum(['auto', 'manual']).default('manual'),
+  }),
   'plan.proposed': z.object({ planId: z.string(), items: z.array(PlanItem) }),
   'approval.requested': z.object({
     approvalId: z.string(), planId: z.string(), reasons: z.array(z.string()),

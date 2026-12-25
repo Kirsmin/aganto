@@ -2,7 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { store, toast, draftCache, draftAttachmentsCache } from '../../store'
 import { api } from '../../api'
-import { createSession, setPermission, startNewSession, retireSession, restoreSession } from '../../actions'
+import { createSession, setPermission, startNewSession, retireSession, restoreSession, refreshContextEstimate } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
 import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, permissionLabel } from '../../utils'
 import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
@@ -90,10 +90,14 @@ function moveSlash(d: number) {
   if (!n) return
   slashIdx.value = (slashIdx.value + d + n) % n
 }
-// TODO(后端): /compact 需要 host 提供主动压缩接口（把早期历史折叠成摘要事件）；
-// 目前只在命令表/菜单里露出，触发时给出说明，不改动现有发送逻辑。
-function doCompact() {
-  toast('压缩上下文尚未开放：可在「上下文裁切」中手动移除或截断历史')
+// /compact：调用 host 主动压缩接口（把较早历史折叠为摘要事件 ctx.compact）
+async function doCompact() {
+  if (!store.sessionId) return
+  try {
+    const r = await api.compact(store.sessionId)
+    toast(r?.seq ? `已压缩早期上下文为摘要（覆盖 #${r.fromSeq}-#${r.toSeq}）` : '已压缩上下文')
+    refreshContextEstimate()
+  } catch (e: any) { toast('压缩上下文失败：' + e.message, true) }
 }
 function runSlash(c: SlashCommand) {
   draft.value = ''
@@ -104,7 +108,7 @@ function runSlash(c: SlashCommand) {
     case 'stop': doInterrupt('hard'); break
     case 'usage': store.infoOpen = true; break
     case 'context': emit('openContext'); store.modal = 'context'; break
-    case 'compact': doCompact(); break
+    case 'compact': void doCompact(); break
     case 'permission': openMenu.value = 'perm'; break
     case 'model': openMenu.value = 'model'; break
     case 'settings': store.modal = 'settings'; break

@@ -137,13 +137,39 @@ export class RunLoop {
           const thinking = provider.thinking !== 'off'
           const tools = host.chatTools(sessionId)
           const budgetTokens = this.contextBudget(provider, profile, tools)
-          const rendered = renderContext(events, {
+          const renderOpts = {
             systemPrompt: this.systemPromptFor(sessionId, profile),
             capability: { thinking, reasoningPassback: provider.reasoningPassback, supportsTools: provider.supportsTools, vision: provider.vision },
             toolVersions: Object.fromEntries((rt.pinnedTools ?? []).map((t) => [t.name, t.version])),
             modelParams: { model: provider.model, ...profile.params, thinking: provider.thinking },
-            budgetTokens,
-          })
+          }
+          const plain = renderContext(events, renderOpts)
+          let rendered = plain
+          if (budgetTokens && plain.estimateTokens > budgetTokens) {
+            // 1) 先确定性裁剪（renderContext 内置：保留 system + 最后用户消息，优先删旧工具/助手）
+            const trimmed = renderContext(events, { ...renderOpts, budgetTokens })
+            // 2) 仍超阈值：用当前 provider（强制 thinking off、小预算）对旧消息生成摘要并 commit ctx.compact
+            let lastUserIdx = -1
+            for (let i = plain.anchored.length - 1; i >= 1; i--) if ((plain.anchored[i] as any).role === 'user') { lastUserIdx = i; break }
+            const oldPrefix = lastUserIdx > 1 ? plain.anchored.slice(1, lastUserIdx) : []
+            const onlySummary = oldPrefix.length > 0 && oldPrefix.every((m: any) => String(m.content ?? '').startsWith('[上下文摘要'))
+            if (oldPrefix.length && !onlySummary) {
+              try {
+                await host.compactSession(sessionId, { trigger: 'auto', runId, messages: plain.anchored, provider, signal: active.abort.signal })
+                const events2 = this.contextEvents(sessionId)
+                rendered = renderContext(events2, { ...renderOpts, budgetTokens })
+              } catch (err: any) {
+                if (err?.name === 'AbortError' || active.abort.signal.aborted) throw err
+                if (trimmed.estimateTokens <= budgetTokens) rendered = trimmed
+                else throw new Error(`上下文超出预算且摘要压缩失败：${String(err?.message ?? err)}`)
+              }
+            } else {
+              rendered = trimmed
+            }
+            if (rendered.estimateTokens > budgetTokens) {
+              throw new Error(`上下文超出预算：确定性裁剪与摘要压缩后仍超出（估算 ${rendered.estimateTokens} > 预算 ${budgetTokens} token），请缩小输入或调大上下文窗口`)
+            }
+          }
           const body = buildRequestBody(provider, rendered.messages, tools.length ? tools : undefined, profile.params, true)
           // 发送体：图片占位 → data URL（日志仍存占位，保持逐消息去重）
           const sendBody = inlineBlobImages(body, (ref) => host.store.blobGetBytes(ref))

@@ -110,6 +110,7 @@ function noticeText(ev: any, ctxOrdinal?: number): { text: string; tone: 'muted'
       return { text: ctxOrdinal ? `已${label}上下文 · 第 ${ctxOrdinal} 条` : `已${label}上下文`, tone: 'muted' }
     }
     case 'run.pause': return { text: `已暂停${p.reason ? ' · ' + p.reason : ''}`, tone: 'muted' }
+    case 'ctx.compact': return { text: `上下文已压缩为摘要${p.trigger === 'manual' ? '（手动）' : '（自动）'} · 覆盖 #${p.fromSeq}-#${p.toSeq}`, tone: 'muted' }
     case 'session.fork': return { text: '已从此处分叉为新分支', tone: 'muted' }
     case 'plugin.crash': return { text: `插件「${p.pluginId}」异常退出（第 ${p.restarts} 次重启）`, tone: 'warn' }
     case 'undo.started': return { text: sysText(ev), tone: 'muted' }

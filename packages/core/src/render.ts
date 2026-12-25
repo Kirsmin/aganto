@@ -130,6 +130,33 @@ export function applyCtxEdits(msgs: Anchored[], edits: Extract<Event, { t: 'ctx.
   return cur
 }
 
+/**
+ * 摘要式压缩：按事件序应用 ctx.compact。定义顺序 = 先应用用户 ctx.edit，再按范围折叠 ctx.compact；
+ * 范围内消息替换为一条 `[上下文摘要 …]` 用户消息（锚点 _seq = compact 事件 seq），最新用户请求在范围外不受影响。
+ */
+export function applyCompactions(msgs: Anchored[], compacts: Extract<Event, { t: 'ctx.compact' }>[]): Anchored[] {
+  let cur = msgs
+  for (const e of compacts) {
+    const { fromSeq, toSeq, summary } = e.payload
+    const synthetic: Anchored = {
+      role: 'user',
+      content: `[上下文摘要 · 覆盖事件 #${fromSeq}-#${toSeq}]\n${summary}`,
+      _seq: e.seq,
+    }
+    const next: Anchored[] = []
+    let inserted = false
+    for (const m of cur) {
+      if (m._seq >= fromSeq && m._seq <= toSeq) {
+        if (!inserted) { next.push(synthetic); inserted = true }
+        continue
+      }
+      next.push(m)
+    }
+    if (inserted) cur = next
+  }
+  return cur
+}
+
 /** 粗估 token：ASCII /4，非 ASCII 每字 1。host 用 usage 实测校准系数。 */
 export function estimateTokens(msgs: OpenAIMessage[]): number {
   let n = 0
@@ -166,7 +193,10 @@ export function renderContext(events: Event[], opts: RenderOptions): RenderedCon
   const edits = events.filter((e): e is Extract<Event, { t: 'ctx.edit' }> => e.t === 'ctx.edit')
   const base = baseMessages(events)
   const originalToolIds = new Set(base.filter((m) => m.role === 'tool' && m.tool_call_id).map((m) => m.tool_call_id!))
-  const edited = applyCtxEdits(base, edits)
+  const editedByUser = applyCtxEdits(base, edits)
+  // 顺序定义：先应用用户 ctx.edit，再应用 ctx.compact 摘要折叠
+  const compactions = events.filter((e): e is Extract<Event, { t: 'ctx.compact' }> => e.t === 'ctx.compact')
+  const edited = applyCompactions(editedByUser, compactions)
   const keptToolIds = new Set(edited.filter((m) => m.role === 'tool' && m.tool_call_id).map((m) => m.tool_call_id!))
   const omittedToolIds = new Set([...originalToolIds].filter((id) => !keptToolIds.has(id)))
   let msgs: OpenAIMessage[] = [

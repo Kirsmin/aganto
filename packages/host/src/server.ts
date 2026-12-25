@@ -509,6 +509,16 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({ baseTokens, estimateTokens: est, deltaTokens: est - baseTokens })
   })
 
+  app.post('/api/compact/:sessionId', async (c) => {
+    const id = c.req.param('sessionId')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    const rt = host.store.getSession(id)
+    if (!rt) return c.json({ error: '未知 session' }, 404)
+    if (rt.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
+    try { return c.json(await host.compactSession(id, { trigger: 'manual' })) }
+    catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
   app.post('/api/fork', async (c) => {
     const { sessionId, fromSeq, isolation } = await c.req.json()
     if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
