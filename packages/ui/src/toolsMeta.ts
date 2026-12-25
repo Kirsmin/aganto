@@ -67,6 +67,41 @@ export function countLines(s: string): number {
   return s.replace(/\n$/, '').split('\n').length
 }
 
+/** git 完整参数摘要：op + remote/ref/name/amend/staged/create/all/limit/message/paths */
+export function gitArgsSummary(argv: any): string {
+  const a = argv || {}
+  const parts: string[] = [String(a.op ?? '')]
+  if (a.remote) parts.push(`remote=${a.remote}`)
+  if (a.ref) parts.push(`ref=${a.ref}`)
+  if (a.name) parts.push(`name=${a.name}`)
+  if (a.amend) parts.push('--amend')
+  if (a.staged) parts.push('--staged')
+  if (a.create) parts.push('--create')
+  if (a.all) parts.push('--all')
+  if (a.limit != null) parts.push(`limit=${a.limit}`)
+  if (a.message) parts.push(`msg=${oneLine(a.message, 40)}`)
+  for (const p of a.paths || []) parts.push(String(p))
+  return parts.filter(Boolean).join(' ')
+}
+
+/** 审批卡展示的 git 关键开关（push remote/ref、commit amend、staged 等） */
+export function gitKeyFlags(argv: any): string[] {
+  const a = argv || {}
+  const out: string[] = []
+  if (a.op === 'push') {
+    out.push(`remote=${a.remote ?? 'origin'}`)
+    out.push(`ref=${a.ref ?? '当前分支'}`)
+  }
+  if (a.ref && a.op !== 'push') out.push(`ref=${a.ref}`)
+  if (a.name) out.push(`name=${a.name}`)
+  if (a.amend) out.push('--amend（改写历史）')
+  if (a.staged) out.push('--staged')
+  if (a.create) out.push('--create')
+  if (a.all) out.push('--all')
+  if (Array.isArray(a.paths) && a.paths.length) out.push(`${a.paths.length} 个路径`)
+  return out
+}
+
 export function argSummary(tool: string, argv: any): string {
   const a = argv || {}
   switch (tool) {
@@ -75,7 +110,7 @@ export function argSummary(tool: string, argv: any): string {
     case 'Glob': return a.pattern ?? ''
     case 'Grep': return String(a.pattern ?? '') + (a.path ? ` · ${a.path}` : '')
     case 'Bash': return oneLine(a.command ?? '', 120)
-    case 'git': return [a.op, a.name ?? a.ref ?? '', a.message ? oneLine(a.message, 40) : '', ...(a.paths || [])].filter(Boolean).join(' ')
+    case 'git': return gitArgsSummary(a)
     case 'TodoWrite': {
       const list = Array.isArray(a.todos) ? a.todos : []
       const cur = list.find((t: any) => t.status === 'in_progress')
