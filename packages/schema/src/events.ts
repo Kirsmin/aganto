@@ -3,28 +3,19 @@ import { z } from 'zod'
 export const SCHEMA_VERSION = 1
 
 // ---------- 共享子结构 ----------
-export const UndoCapability = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('restore'),
-    fidelity: z.literal('exact'),
-    validUntil: z.union([z.literal('next-write'), z.number()]).optional(),
-  }),
-  z.object({ kind: z.literal('compensate'), fidelity: z.literal('semantic'), requiresConfirm: z.literal(true) }),
-  z.object({ kind: z.literal('none'), reason: z.string() }),
-])
-export type UndoCapability = z.infer<typeof UndoCapability>
+// Undo 机制已整体移除：PlanItem/tool.started 以 readonly/destructive 表达审批语义。
+// 旧事件中的 undo 字段由 zod 剥离（非 strict），保证历史日志可读。
 
 export const Usage = z.object({
   inputTokens: z.number().default(0),
   outputTokens: z.number().default(0),
   cacheHitTokens: z.number().optional(),
   cacheMissTokens: z.number().optional(),
-  cost: z.number().optional(),
 })
 export type Usage = z.infer<typeof Usage>
 
 export const ToolIntent = z.object({
-  kind: z.string(), // write-file | delete-file | move-file | bash | git | none
+  kind: z.string(), // write-file | delete-file | move-file | bash | git | network | none
   resourceKeys: z.array(z.string()),
   summary: z.string(),
 })
@@ -35,7 +26,8 @@ export const PlanItem = z.object({
   tool: z.string(),
   argv: z.any(),
   resourceKeys: z.array(z.string()),
-  undo: UndoCapability,
+  readonly: z.boolean().default(false),
+  destructive: z.boolean().default(false), // 不可逆（删除/git restore/未声明插件写操作）
   intent: ToolIntent,
   preview: z.string().optional(), // diff 预览（journal pre/post 副产品）
 })
@@ -76,7 +68,10 @@ const P = {
     order: z.array(z.number()).optional(),
   }),
   'plan.proposed': z.object({ planId: z.string(), items: z.array(PlanItem) }),
-  'approval.requested': z.object({ approvalId: z.string(), planId: z.string(), reasons: z.array(z.string()) }),
+  'approval.requested': z.object({
+    approvalId: z.string(), planId: z.string(), reasons: z.array(z.string()),
+    callIds: z.array(z.string()).optional(), // 仅被阻塞子集需要审批；缺省 = 全部（旧事件）
+  }),
   'approval.decided': z.object({
     approvalId: z.string(),
     decision: z.enum(['approve', 'reject']),
@@ -86,12 +81,16 @@ const P = {
   'permission.change': z.object({ from: PermissionMode, to: PermissionMode, by: z.literal('user') }),
   'tool.started': z.object({
     callId: z.string(), tool: z.string(), toolVersion: z.string(),
-    argv: z.any(), resourceKeys: z.array(z.string()), undo: UndoCapability, intent: ToolIntent,
+    argv: z.any(), resourceKeys: z.array(z.string()),
+    readonly: z.boolean().default(false),
+    destructive: z.boolean().default(false),
+    intent: ToolIntent,
   }),
   'tool.finished': z.object({
     callId: z.string(), outcome: ToolOutcome,
     result: ToolResult.optional(), error: z.string().optional(), durationMs: z.number().optional(),
   }),
+  // legacy：Undo 机制已移除，仅保留 schema 以读取历史日志
   'undo.started': z.object({ undoId: z.string(), callIds: z.array(z.string()) }),
   'undo.finished': z.object({
     undoId: z.string(),
@@ -153,6 +152,7 @@ export const EventSchemas = P
 export { envelope as EventEnvelope }
 
 // ---------- Journal ----------
+// journal 保留：diff 展示 + 崩溃对账（Undo 已移除，不再用于回滚）
 export const JournalEntry = z.object({
   callId: z.string(),
   txId: z.string(),

@@ -21,6 +21,11 @@ export const WsServer = z.discriminatedUnion('type', [
     type: z.literal('run'), sessionId: z.string(), runId: z.string().nullable(),
     status: z.enum(['running', 'idle', 'waiting-approval', 'paused']),
   }),
+  // LLM 请求失败重试的可视化（瞬态，不落事件日志）
+  z.object({
+    type: z.literal('llm-retry'), sessionId: z.string(), runId: z.string(),
+    attempt: z.number(), maxAttempts: z.number(), delayMs: z.number(), error: z.string(),
+  }),
   z.object({ type: z.literal('queue'), projectId: z.string(), items: z.array(QueueItem) }),
   z.object({ type: z.literal('revoked') }),
   z.object({ type: z.literal('pong') }),
@@ -36,7 +41,7 @@ export const RunRequest = z.object({
 })
 export const InterruptRequest = z.object({
   sessionId: z.string(),
-  level: z.enum(['soft', 'hard', 'rewind']),
+  level: z.enum(['soft', 'hard']),
   text: z.string().optional(),
 })
 export const ApprovalDecision = z.object({
@@ -44,12 +49,6 @@ export const ApprovalDecision = z.object({
   decision: z.enum(['approve', 'reject']),
   modifiedPlan: z.array(z.any()).optional(),
   remember: z.boolean().optional(), // 写入审批记忆
-})
-export const UndoRequest = z.object({
-  sessionId: z.string(),
-  callIds: z.array(z.string()).optional(),
-  lastN: z.number().optional(),
-  confirmCompensate: z.boolean().optional(),
 })
 export const CtxEditRequest = z.object({
   sessionId: z.string(),
