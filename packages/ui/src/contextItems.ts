@@ -57,8 +57,3 @@ export function previewText(text: string, expanded: boolean, limit = DEFAULT_TEX
   if (expanded || s.length <= limit) return { text: s, truncated: false, total: s.length }
   return { text: s.slice(0, limit), truncated: true, total: s.length }
 }
-
-/** 截断（保留到指定 seq，含该条）：core 的 truncate 语义为保留 _seq < anchorSeq，因此 +1 实现闭区间保留 */
-export function inclusiveTruncateAnchor(selectedSeqs: number[]): number {
-  return Math.max(...selectedSeqs) + 1
-}

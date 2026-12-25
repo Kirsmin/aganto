@@ -3,7 +3,9 @@ import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from
 import {
   store, visibleTimeline, hiddenRowCount, revealMoreRows,
   todos, pendingApproval, approvalQueueTotal, toast, clearDelta,
+  draftCache, draftAttachmentsCache,
 } from '../store'
+import { forkSeqBeforeUser, userMessageForTurn } from '../turnActions'
 import { api } from '../api'
 import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession, refreshAgents, refreshRunState } from '../actions'
 import { fmtBytes, blobImageSrc, sessionTitle } from '../utils'
@@ -114,6 +116,23 @@ async function fork(fromSeq: number) {
     if (r?.newSessionId) { toast('已创建分支会话'); await openSession(r.newSessionId) }
   } catch (e: any) { toast('创建分支失败：' + e.message, true) }
 }
+/** 用户消息气泡「从此处分支」：以该消息之前为界分叉，并把原消息/附件预填到新会话输入框 */
+async function forkBeforeUser(item: UserTurn) {
+  if (!store.sessionId) return
+  const fromSeq = forkSeqBeforeUser(store.events, item.seq)
+  try {
+    const r = await api.fork(store.sessionId, fromSeq)
+    if (!r?.newSessionId) return
+    if (item.text) draftCache.set(r.newSessionId, item.text)
+    const atts = (item.attachments || []).filter((a: any) => a?.blobRef)
+    if (atts.length) draftAttachmentsCache.set(r.newSessionId, atts.map((a: any) => ({
+      blobRef: a.blobRef, name: a.name || '附件', mediaType: a.mediaType || 'application/octet-stream',
+      size: a.size || 0, kind: a.kind === 'document' ? 'document' : 'image',
+    })))
+    toast('已从该消息之前分支，原消息已预填')
+    await openSession(r.newSessionId)
+  } catch (e: any) { toast('创建分支失败：' + e.message, true) }
+}
 function forkLatest() {
   const last = store.events[store.events.length - 1]
   if (last?.seq) fork(last.seq)
@@ -166,20 +185,17 @@ async function sendQueueNow(id: string) {
   finally { sendingQueueId.value = '' }
 }
 
-// ---------- 重试 ----------
-const lastUserText = computed(() => {
-  for (let i = store.events.length - 1; i >= 0; i--) {
-    const e = store.events[i]
-    if (e.t === 'user.msg' && (e.payload?.source || 'user') === 'user') return e.payload.text || ''
-  }
-  return ''
-})
-async function retryLast() {
-  const t = lastUserText.value
-  if (!t || !store.sessionId) return
+// ---------- 重试（以失败回合自己的用户消息为界，而不是全 session 最后一条用户文本）----------
+async function retryTurn(turn: AssistantTurnType) {
+  if (!store.sessionId) return
+  const msg = userMessageForTurn(store.events, { runId: turn.runId, lastSeq: turn.lastSeq })
+  if (!msg || (!msg.text && !msg.attachments.length)) { toast('找不到该回合对应的用户消息', true); return }
   try {
-    await api.run({ sessionId: store.sessionId, text: t, mode: 'queue' })
-    toast('已重新发送上一条消息')
+    await api.run({
+      sessionId: store.sessionId, text: msg.text, mode: 'queue',
+      ...(msg.attachments.length ? { attachments: msg.attachments } : {}),
+    })
+    toast('已重新发送该回合的消息')
   } catch (e: any) { toast('重发失败：' + e.message, true) }
 }
 
@@ -460,11 +476,11 @@ onUnmounted(() => {
                   <span v-if="item.source !== 'user'" class="src-tag">{{ item.source === 'agent-message' ? '代理消息' : '子代理结果' }}</span>
                   <span class="u-time">{{ hhmm(item.ts) }}</span>
                   <button v-if="item.text" class="u-op" type="button" title="复制" @click="copyUser(item.text)"><Icon name="copy" size="xs" /></button>
-                  <button class="u-op" type="button" title="从此处分支" @click="fork(item.seq)"><Icon name="git-fork" size="xs" /></button>
+                  <button class="u-op" type="button" title="从此处分支（不含本条消息，原消息预填输入框）" @click="forkBeforeUser(item as UserTurn)"><Icon name="git-fork" size="xs" /></button>
                 </div>
               </div>
 
-              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" @fork="fork" @retry="retryLast" />
+              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" @fork="fork" @retry="retryTurn(item as AssistantTurnType)" />
 
               <BlockList
                 v-else-if="item.kind === 'cue'"

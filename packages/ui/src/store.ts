@@ -82,6 +82,10 @@ export const store = reactive({
 // 按会话暂存未发送输入草稿（'' 键代表新建会话草稿态）
 export const draftCache = new Map<string, string>()
 
+export interface DraftAttachmentSeed { blobRef: string; name: string; mediaType: string; size: number; kind: 'image' | 'document' }
+// 分支/重试时预填的附件（blob 已存在，无需重新上传）
+export const draftAttachmentsCache = new Map<string, DraftAttachmentSeed[]>()
+
 let seenSeq = new Set<number>()
 
 export function resetEvents() {

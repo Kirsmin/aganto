@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'bun:test'
 import {
-  roleLabel, roleTagClass, filterByRole, countByRole, toolCallSummary, previewText, inclusiveTruncateAnchor,
+  roleLabel, roleTagClass, filterByRole, countByRole, toolCallSummary, previewText,
 } from './contextItems'
 
 describe('上下文裁切条目展示', () => {
@@ -43,9 +43,5 @@ describe('上下文裁切条目展示', () => {
     const expanded = previewText(text, true)
     expect(expanded.text).toBe(text)
     expect(expanded.truncated).toBe(false)
-  })
-
-  test('截断至此包含所选最后一条', () => {
-    expect(inclusiveTruncateAnchor([3, 7, 5])).toBe(8)
   })
 })
