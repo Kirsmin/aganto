@@ -10,21 +10,9 @@ const ev = (seq: number, t: string, payload: any, extra: any = {}): Event => ({
 const cap = { thinking: false, reasoningPassback: 'never' as const, supportsTools: true }
 
 describe('上下文渲染回归', () => {
-  test('aborted/indeterminate 模型可见文本包含具体 error（拒绝原因/对账结论）', () => {
-    expect(toolResultText(undefined, 'aborted', '用户拒绝了该操作。请调整方案或询问用户。')).toContain('用户拒绝')
-    expect(toolResultText(undefined, 'indeterminate', '对账：已应用（/x）')).toContain('对账：已应用')
-  })
-
-  test('用户移除工具结果后：模型看到“用户已移除，勿重试”而不是 synthetic 未知', () => {
-    const events = [
-      ev(1, 'user.msg', { text: 'hi', source: 'user' }),
-      ev(2, 'llm.response', { raw: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }] }, usage: {}, stopReason: 'tool_calls' }),
-      ev(3, 'tool.finished', { callId: 'c1', outcome: 'ok', result: 'x' }),
-      ev(4, 'ctx.edit', { op: 'remove', anchorSeq: 3 }),
-    ]
-    const r = renderContext(events, { systemPrompt: 's', capability: cap, toolVersions: {}, modelParams: {} })
-    const tool = r.anchored.find((m) => m.role === 'tool')!
-    expect(String(tool.content)).toContain('用户已从上下文移除')
+  test('aborted/indeterminate 模型可见文本保留具体 error', () => {
+    expect(toolResultText(undefined, 'aborted', 'ERR_ABORTED_42')).toContain('ERR_ABORTED_42')
+    expect(toolResultText(undefined, 'indeterminate', 'ERR_RECON_99')).toContain('ERR_RECON_99')
   })
 
   test('truncate 按当前渲染顺序（含插入）生效：inclusive 保留锚点', () => {

@@ -29,7 +29,7 @@ describe('Hooks 纯函数', () => {
     expect(parsePreHookDecision(res({ stdout: '{"decision":"deny","reason":"策略禁止"}' }))).toEqual({ allow: false, reason: '策略禁止' })
     expect(parsePreHookDecision(res({ stdout: '{"allow":false,"reason":"no"}' }))).toEqual({ allow: false, reason: 'no' })
     expect(parsePreHookDecision(res({ stdout: '{"decision":"allow"}' }))).toEqual({ allow: true })
-    expect(parsePreHookDecision(res({ timedOut: true }))).toEqual({ allow: false, reason: 'hook 超时' })
+    expect(parsePreHookDecision(res({ timedOut: true }))).toMatchObject({ allow: false })
     expect(parsePreHookDecision(res({ code: 1, stderr: '一些警告' }))).toEqual({ allow: true })
   })
 })

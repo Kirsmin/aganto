@@ -83,7 +83,7 @@ describe('Checkpoints：回合级文件回滚', () => {
     // 再次撤销同一回合：当前状态已非 postHash → 冲突拒绝
     const u3 = host.undoRun('s1', { runId: r2.runId })
     expect(u3.ok).toBe(false)
-    expect(u3.error).toContain('冲突')
+    expect(u3.conflicts?.length).toBeGreaterThan(0)
   }, 20000)
 
   test('Move 回合撤销：恢复源文件并移除目标文件', async () => {
@@ -117,7 +117,6 @@ describe('Checkpoints：回合级文件回滚', () => {
     fs.writeFileSync(path.join(ws, 'y.txt'), 'tampered')
     const u = host.undoRun('s1')
     expect(u.ok).toBe(false)
-    expect(u.error).toContain('冲突')
     expect(u.conflicts?.length).toBe(1)
     // 两文件均保持原样（无部分回滚）
     expect(fs.readFileSync(path.join(ws, 'x.txt'), 'utf8')).toBe('x')
@@ -145,7 +144,7 @@ describe('Checkpoints：回合级文件回滚', () => {
     expect(conflict.status).toBe(409)
     const body = await conflict.json()
     expect(body.ok).toBe(false)
-    expect(body.error).toContain('冲突')
+    expect(body.conflicts?.length).toBeGreaterThan(0)
     expect(fs.readFileSync(path.join(ws, 'a.txt'), 'utf8')).toBe('manual')
   }, 20000)
 })

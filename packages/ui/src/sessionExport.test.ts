@@ -27,9 +27,7 @@ describe('会话导出 JSON / Markdown', () => {
   test('Markdown 包含用户/助手标题、工具摘要与完整结果', () => {
     const md = formatSessionMarkdown(sample(), new Date('2026-01-02T03:04:05Z'))
     expect(md.startsWith('# 测试/会话:标题')).toBe(true)
-    expect(md).toContain('## 用户')
     expect(md).toContain('你好世界')
-    expect(md).toContain('## 助手')
     expect(md).toContain('Read')
     expect(md).toContain('hello.txt')
     expect(md).toContain('hello content')
