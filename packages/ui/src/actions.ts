@@ -99,16 +99,21 @@ export async function createProject(path: string): Promise<boolean> {
 }
 
 // ---------- Session ----------
+// 首屏只拉最近若干条事件；更早历史向上滚动时翻页（WS 断线补齐仍按 lastSeq 增量）
+export const INITIAL_TAIL = 400
+export const OLDER_PAGE = 200
+
 export async function openSession(id: string, quiet = false): Promise<boolean> {
   if (!id) return false
   try {
     // 先 grant，再取 state，再订阅 WS
     try { await api.grant(id) } catch (e) { /* grant 失败仍尝试读取 */ }
-    const st = await api.sessionState(id, 0)
+    const st = await api.sessionState(id, 0, INITIAL_TAIL)
     resetEvents()
     store.sessionId = id
     store.session = st.session || null
     pushEvents(st.events || [])
+    store.hasMore = !!st.hasMore
     store.run = st.run ? { runId: st.run.runId ?? null, status: (st.run.status as any) || 'idle' } : null
     store.queue = st.queue || []
     if (st.permission) store.permission = st.permission
@@ -125,6 +130,27 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
   } catch (e: any) {
     if (!quiet) toast('打开会话失败：' + e.message, true)
     return false
+  }
+}
+
+/** 向上翻页：加载更早的事件页；返回是否加载到了新事件 */
+export async function loadOlderEvents(): Promise<boolean> {
+  const sid = store.sessionId
+  if (!sid || !store.hasMore || store.loadingOlder) return false
+  const oldest = store.events[0]?.seq
+  if (typeof oldest !== 'number') return false
+  store.loadingOlder = true
+  try {
+    const r = await api.sessionEventsBefore(sid, oldest, OLDER_PAGE)
+    if (store.sessionId !== sid) return false // 翻页期间切换了会话
+    pushEvents(r?.events || [])
+    store.hasMore = !!r?.hasMore
+    return (r?.events || []).length > 0
+  } catch (e: any) {
+    toast('加载更早消息失败：' + e.message, true)
+    return false
+  } finally {
+    if (store.sessionId === sid) store.loadingOlder = false
   }
 }
 

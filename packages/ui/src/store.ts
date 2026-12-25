@@ -18,6 +18,10 @@ export interface UsageSum { inputTokens: number; outputTokens: number; cacheHitT
 
 interface DeltaState { text: string; reasoning: string; toolArgs: Record<string, string>; active: boolean }
 
+// 分块渲染：首屏只渲染尾部若干行，向上滚动逐块揭示（再往上才向服务端翻页）
+export const INITIAL_RENDER_ROWS = 120
+export const RENDER_CHUNK = 100
+
 export const store = reactive({
   // bootstrap
   ready: false,
@@ -38,6 +42,10 @@ export const store = reactive({
 
   // live session data
   events: [] as any[],
+  // 长会话懒加载：hasMore=服务端还有更早事件；renderLimit=分块渲染窗口（行数）
+  hasMore: false,
+  loadingOlder: false,
+  renderLimit: INITIAL_RENDER_ROWS,
   run: null as { runId: string | null; status: RunStatus } | null,
   queue: [] as QueueItem[],
   permission: 'auto' as PermissionMode,
@@ -72,6 +80,9 @@ export function resetEvents() {
   seenSeq = new Set()
   store.events = []
   store.lastSeq = 0
+  store.hasMore = false
+  store.loadingOlder = false
+  store.renderLimit = INITIAL_RENDER_ROWS
   clearDelta()
 }
 
@@ -185,6 +196,21 @@ export function buildTimeline(evs: any[]): TimelineRow[] {
 }
 
 export const timeline = computed<TimelineRow[]>(() => buildTimeline(store.events))
+
+/** 尾部窗口：只渲染最近 limit 行（纯函数，便于测试） */
+export function windowRows<T>(rows: T[], limit: number): T[] {
+  return limit > 0 && rows.length > limit ? rows.slice(rows.length - limit) : rows
+}
+
+export const visibleTimeline = computed<TimelineRow[]>(() => windowRows(timeline.value, store.renderLimit))
+export const hiddenRowCount = computed<number>(() => Math.max(0, timeline.value.length - store.renderLimit))
+
+/** 向上揭示一块已加载但未渲染的行；返回是否还有隐藏行被揭示 */
+export function revealMoreRows(): boolean {
+  if (hiddenRowCount.value <= 0) return false
+  store.renderLimit += RENDER_CHUNK
+  return true
+}
 
 // ---------- 派生：todos（最后一个 TodoWrite）----------
 export const todos = computed<any[]>(() => {

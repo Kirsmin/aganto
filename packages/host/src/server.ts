@@ -123,12 +123,30 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (!requireGrant(c, id)) return c.json({ error: '未授权该 session（先 grant）' }, 403)
     const session = host.store.getSession(id)!
     const cursor = Number(c.req.query('cursor') ?? 0)
+    // 向前翻页：只回事件页（长会话懒加载更早历史）
+    const before = Number(c.req.query('before') ?? 0)
+    if (before > 0) {
+      const limit = Math.min(2000, Math.max(1, Number(c.req.query('limit') ?? 200)))
+      return c.json(host.store.eventsBefore(id, before, limit))
+    }
     const proj = host.projection(id)
     const rt = host.runtime(id)
-    const events = cursor > 0 ? host.store.eventsSince(cursor, [id]) : proj.events
+    // tail=N：首屏只取最近 N 条；缺省全量（兼容旧客户端）
+    const tail = Number(c.req.query('tail') ?? 0)
+    let events: Event[]
+    let hasMore = false
+    if (cursor > 0) {
+      events = host.store.eventsSince(cursor, [id])
+    } else if (tail > 0) {
+      const page = host.store.sessionEventsTail(id, Math.min(5000, tail))
+      events = page.events
+      hasMore = page.hasMore
+    } else {
+      events = proj.events
+    }
     const pending = proj.pendingApprovals[proj.pendingApprovals.length - 1] ?? null
     return c.json({
-      session, events,
+      session, events, hasMore,
       run: { runId: rt.activeRun?.runId ?? null, status: rt.activeRun?.status ?? 'idle' },
       queue: host.store.queueList(session.projectId),
       permission: host.sessionPermission(id),

@@ -167,3 +167,28 @@ describe('二进制 blob', () => {
     expect(ref).not.toBe(tref)
   })
 })
+
+describe('长会话分页', () => {
+  test('sessionEventsTail：取最近 N 条且升序；hasMore 正确', () => {
+    for (let i = 1; i <= 10; i++) store.commit([ue(`m${i}`)])
+    const page = store.sessionEventsTail('s1', 4)
+    expect(page.events.map((e) => e.seq)).toEqual([7, 8, 9, 10])
+    expect(page.hasMore).toBe(true)
+    const all = store.sessionEventsTail('s1', 10)
+    expect(all.events.length).toBe(10)
+    expect(all.hasMore).toBe(false)
+    const over = store.sessionEventsTail('s1', 50)
+    expect(over.events.length).toBe(10)
+    expect(over.hasMore).toBe(false)
+  })
+
+  test('eventsBefore：seq < before 的最近 N 条升序；跨 session 不串', () => {
+    for (let i = 1; i <= 10; i++) store.commit([ue(`m${i}`, i % 2 ? 's1' : 's2')])
+    const page = store.eventsBefore('s1', 9, 2) // s1 的 seq: 1,3,5,7,9
+    expect(page.events.map((e) => e.seq)).toEqual([5, 7])
+    expect(page.hasMore).toBe(true)
+    const first = store.eventsBefore('s1', 3, 10)
+    expect(first.events.map((e) => e.seq)).toEqual([1])
+    expect(first.hasMore).toBe(false)
+  })
+})

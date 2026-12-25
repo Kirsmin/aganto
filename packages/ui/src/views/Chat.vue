@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import {
-  store, timeline, todos, pendingApproval, sessionUsage, sessionTree, currentProject,
+  store, timeline, visibleTimeline, hiddenRowCount, revealMoreRows,
+  todos, pendingApproval, sessionUsage, sessionTree, currentProject,
   toast, clearDelta, type StepRow, type ToolPair,
 } from '../store'
 import { api } from '../api'
-import { openSession, createSession, retireSession, refreshProjectUsage, refreshContextEstimate, setPermission, startNewSession } from '../actions'
+import { openSession, createSession, retireSession, refreshProjectUsage, refreshContextEstimate, setPermission, startNewSession, loadOlderEvents } from '../actions'
 import {
   fmtTok, fmtDur, fmtTime, fmtDate, pct, oneLine, argSummary, respText, respReasoning,
   sysText, sysKind, showTip, hideTip, diffLines, isBlob, isImageResult, blobImageSrc,
@@ -461,13 +462,32 @@ const streamLabel = computed(() => {
   return '正在思考'
 })
 
-// ---------- 自动滚动 ----------
+// ---------- 自动滚动 + 顶部懒加载 ----------
 const scrollEl = ref<HTMLElement | null>(null)
 let userScrolled = false
+let topBusy = false
+// 先揭示已加载未渲染的行；没有隐藏行再向服务端翻更早的页。保持滚动锚点不跳动。
+async function revealOlder() {
+  const el = scrollEl.value
+  if (!el || topBusy) return
+  if (hiddenRowCount.value <= 0 && !store.hasMore) return
+  topBusy = true
+  try {
+    const prevHeight = el.scrollHeight
+    const prevTop = el.scrollTop
+    let changed = revealMoreRows()
+    if (!changed) changed = await loadOlderEvents()
+    if (changed) {
+      await nextTick()
+      el.scrollTop = prevTop + (el.scrollHeight - prevHeight)
+    }
+  } finally { topBusy = false }
+}
 function onScroll() {
   const el = scrollEl.value
   if (!el) return
   userScrolled = el.scrollTop + el.clientHeight < el.scrollHeight - 140
+  if (el.scrollTop < 80) void revealOlder()
 }
 watch([() => store.events.length, () => store.delta.text, () => store.delta.reasoning], async () => {
   if (userScrolled) return
@@ -578,8 +598,14 @@ function sysVisible(ev: any): boolean {
       <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll">
         <div class="content-wrap">
           <template v-if="store.sessionId">
-            <!-- 时间线 -->
-            <template v-for="row in timeline" :key="row.key">
+            <!-- 更早历史：分块揭示 / 服务端翻页 -->
+            <div v-if="hiddenRowCount > 0 || store.hasMore" class="load-older">
+              <button class="lnk muted" :disabled="store.loadingOlder" @click="revealOlder">
+                {{ store.loadingOlder ? '正在加载…' : '加载更早的消息' }}
+              </button>
+            </div>
+            <!-- 时间线（尾部窗口渲染） -->
+            <template v-for="row in visibleTimeline" :key="row.key">
               <!-- 用户消息 -->
               <div v-if="row.kind === 'user'" class="u-turn">
                 <div class="u-bub">{{ row.ev.payload.text }}</div>

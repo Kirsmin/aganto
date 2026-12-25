@@ -184,3 +184,33 @@ describe('图片 blob 服务', () => {
     expect(unauth.status).toBe(401)
   })
 })
+
+describe('长会话分页 API', () => {
+  test('tail 首屏窗口 + before 向前翻页；缺省仍全量（兼容）', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    await fetch(`${base}/api/session/s1/grant`, { method: 'POST', headers: { cookie } })
+    for (let i = 1; i <= 10; i++) {
+      host.store.commit([{ t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: `m${i}`, source: 'user' } }])
+    }
+    // 全量（旧客户端）
+    const full = await (await fetch(`${base}/api/session/s1`, { headers: { cookie } })).json()
+    expect(full.events.length).toBe(10)
+    expect(full.hasMore).toBe(false)
+    // tail=4：最近 4 条 + hasMore
+    const tail = await (await fetch(`${base}/api/session/s1?tail=4`, { headers: { cookie } })).json()
+    expect(tail.events.map((e: any) => e.seq)).toEqual([7, 8, 9, 10])
+    expect(tail.hasMore).toBe(true)
+    expect(tail.session.id).toBe('s1')
+    // before 翻页：只回事件页
+    const older = await (await fetch(`${base}/api/session/s1?before=7&limit=3`, { headers: { cookie } })).json()
+    expect(older.events.map((e: any) => e.seq)).toEqual([4, 5, 6])
+    expect(older.hasMore).toBe(true)
+    const first = await (await fetch(`${base}/api/session/s1?before=4&limit=3`, { headers: { cookie } })).json()
+    expect(first.events.map((e: any) => e.seq)).toEqual([1, 2, 3])
+    expect(first.hasMore).toBe(false)
+    // cursor 增量语义不变
+    const inc = await (await fetch(`${base}/api/session/s1?cursor=8`, { headers: { cookie } })).json()
+    expect(inc.events.map((e: any) => e.seq)).toEqual([9, 10])
+  })
+})

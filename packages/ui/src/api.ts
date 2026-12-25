@@ -38,7 +38,10 @@ export const api = {
   createSession: (projectId: string, profileId: string, name?: string) =>
     req('POST', '/api/sessions', { projectId, profileId, name }),
   sessions: (projectId: string) => req('GET', `/api/sessions?projectId=${encodeURIComponent(projectId)}`),
-  sessionState: (id: string, cursor = 0) => req('GET', `/api/session/${encodeURIComponent(id)}?cursor=${cursor}`),
+  sessionState: (id: string, cursor = 0, tail?: number) =>
+    req('GET', `/api/session/${encodeURIComponent(id)}?cursor=${cursor}${tail ? `&tail=${tail}` : ''}`),
+  sessionEventsBefore: (id: string, before: number, limit: number) =>
+    req('GET', `/api/session/${encodeURIComponent(id)}?before=${before}&limit=${limit}`),
   grant: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/grant`),
   retire: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/retire`),
 
