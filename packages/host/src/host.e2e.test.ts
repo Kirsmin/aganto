@@ -369,3 +369,15 @@ describe('并行工具执行', () => {
     expect(fs.readFileSync(path.join(workspace, 'x.txt'), 'utf8')).toBe('X3')
   })
 })
+
+describe('insert 边界', () => {
+  test('run 结束后残留的 insert 项自动推进为新 run', async () => {
+    const { host } = setup((body) => ({ content: `答:${lastUser(body)}`, delayMs: 150 }))
+    host.startRun('s1', '第一')
+    await waitFor(() => host.projection('s1').events.some((e) => e.t === 'llm.request'))
+    host.enqueueOrStart('s1', '插入消息', 'insert')
+    await waitFor(() => host.projection('s1').runs.length >= 2 && host.projection('s1').runs[1].finishedSeq !== undefined)
+    expect(host.projection('s1').runs[1].finalText).toBe('答:插入消息')
+    expect(host.store.queueList('p1').length).toBe(0)
+  })
+})

@@ -357,7 +357,7 @@ export class Host {
       this.startRun(sessionId, inj.text, { source: inj.source, causationId: inj.causationId, from: inj.from })
       return
     }
-    const items = this.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId && q.mode === 'queue')
+    const items = this.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId && (q.mode === 'queue' || q.mode === 'insert'))
     if (items.length) {
       const next = items[0]
       this.store.queueRemove(next.id)
