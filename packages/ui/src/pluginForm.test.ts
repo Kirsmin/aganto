@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { splitArgs, formatArgs, parseEnvText, formatEnvText, normPlugin, serializePlugins } from './pluginForm'
+import { splitArgs, formatArgs, parseEnvText, formatEnvText, normPlugin, serializePlugins, pluginToolNames } from './pluginForm'
 
 describe('设置页插件表单', () => {
   test('参数文本切分：空白分隔、引号保留、转义', () => {
@@ -33,5 +33,18 @@ describe('设置页插件表单', () => {
       { id: 'a', command: 'x', argsText: '', envText: '', cwd: '', autoStart: false },
     ])
     expect(bad.errors.length).toBeGreaterThanOrEqual(4)
+  })
+})
+
+
+describe('插件工具白名单名称', () => {
+  test('生成 <pluginId>_<tool> 名称并清洗/去重', () => {
+    expect(pluginToolNames([
+      { id: 'demo', tools: ['echo', 'code.review'] },
+      { id: 'other', tools: ['run'] },
+      { id: 'demo', tools: ['echo'] },
+      { id: '', tools: ['x'] },
+    ])).toEqual(['demo_echo', 'demo_code_review', 'other_run'])
+    expect(pluginToolNames(undefined)).toEqual([])
   })
 })

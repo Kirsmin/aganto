@@ -108,3 +108,19 @@ export function serializePlugins(rows: PluginFormRow[]): SerializeResult {
   })
   return { plugins, errors }
 }
+
+
+/** 插件列表 → Host 实际暴露的工具名（<pluginId>_<tool>，与 host.buildToolList 命名规则一致） */
+export function pluginToolNames(plugins: Array<{ id?: string; tools?: string[] }> | undefined): string[] {
+  const out: string[] = []
+  for (const p of plugins ?? []) {
+    const pluginId = String(p?.id ?? '').trim()
+    if (!pluginId) continue
+    for (const tool of p?.tools ?? []) {
+      if (!tool) continue
+      const name = `${pluginId}_${tool}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+      if (!out.includes(name)) out.push(name)
+    }
+  }
+  return out
+}

@@ -108,6 +108,7 @@ export class Host {
   listeners = new Set<(msg: WsServer) => void>()
   settleWaiters = new Map<string, ((r: { runId: string; stopReason: string; finalText: string }) => void)[]>()
   jobs = new Map<string, Job>()
+  pluginSessions = new Map<string, string>() // 插件最近调用所属会话（崩溃事件落正确会话）
   builtin = new Map<string, ToolDef>()
   closed = false
   shuttingDown = false
@@ -137,11 +138,11 @@ export class Host {
       get maxHeapMB() { return cfg.settings.plugin.maxHeapMB },
     })
     this.supervisor.onCrash = (pluginId, error, restarts) => {
-      // 崩溃事件落到当前活跃 session（无则不落事件，仅状态）
-      const active = [...this.runtimes.values()].find((r) => r.activeRun)
-      if (active) {
-        this.commit([{ t: 'plugin.crash', projectId: active.header.projectId, sessionId: active.header.id, runId: active.activeRun?.runId ?? null, payload: { pluginId, error, restarts } }])
-      }
+      // 崩溃事件落到最近调用该插件的会话（而不是「碰巧第一个活跃」的会话）
+      const sid = this.pluginSessions.get(pluginId)
+      const header = sid ? this.store.getSession(sid) : null
+      if (!header) return
+      this.commit([{ t: 'plugin.crash', projectId: header.projectId, sessionId: header.id, runId: null, payload: { pluginId, error, restarts } }])
     }
     this.reviewerFn = opts.reviewer ?? (async (providerId, prompt) => {
       const provider = this.config.provider(providerId)
@@ -180,6 +181,8 @@ export class Host {
       }
     }
   }
+
+  notePluginUse(pluginId: string, sessionId: string) { this.pluginSessions.set(pluginId, sessionId) }
 
   /** 启动/定期维护：journal 保留策略 + 孤儿 blob 回收（均在后台，不阻塞请求） */
   private maintenance() {
