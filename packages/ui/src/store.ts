@@ -10,7 +10,7 @@ import type {
 } from '@aganto/schema'
 
 export type ModalId = '' | 'settings' | 'context' | 'project' | 'archived'
-export type RunStatus = 'running' | 'idle' | 'waiting-approval' | 'paused'
+export type RunStatus = 'running' | 'idle' | 'waiting-approval'
 export type SessionSummary = SessionHeader & { eventCount?: number }
 
 export type { ToolPair, TimelineItem }

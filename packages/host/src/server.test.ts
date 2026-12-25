@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { Host } from './host.js'
 import { buildApp } from './server.js'
 import { Auth, COOKIE_NAME } from './auth.js'
+import { ApprovalDecision } from '@aganto/schema'
 import { waitFor } from './mock-provider.js'
 
 const cleanups: (() => void)[] = []
@@ -385,5 +386,25 @@ describe('附件上传 API 与会话命名', () => {
     const st = await (await fetch(`${base}/api/session/s1`, { headers: { cookie } })).json()
     expect(typeof st.usageSeq).toBe('number')
     expect(st.usage && typeof st.usage.inputTokens === 'number').toBe(true)
+  })
+})
+
+
+describe('D13 pause/resume 清理与审批 wire 收紧', () => {
+  test('旧 /api/pause、/api/resume 已删除（404），队列暂停走 queue/resume', async () => {
+    const { base, token } = setup()
+    const cookie = await bootstrap(base, token)
+    const headers = { cookie, 'content-type': 'application/json' }
+    for (const path of ['/api/pause', '/api/resume']) {
+      const r = await fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify({ sessionId: 's1' }) })
+      expect(r.status).toBe(404)
+    }
+    expect((await fetch(`${base}/api/session/s1/queue/resume`, { method: 'POST', headers })).status).toBe(200)
+  })
+
+  test('ApprovalDecision 用户 API 不含 modifiedPlan（未知字段被剥离）', () => {
+    const parsed = ApprovalDecision.parse({ approvalId: 'a1', decision: 'approve', remember: true, modifiedPlan: [{ callId: 'c1', tool: 'Bash', argv: {} }] })
+    expect(parsed).toEqual({ approvalId: 'a1', decision: 'approve', remember: true })
+    expect('modifiedPlan' in parsed).toBe(false)
   })
 })

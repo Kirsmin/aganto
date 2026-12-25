@@ -19,7 +19,7 @@ export const WsServer = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('run'), sessionId: z.string(), runId: z.string().nullable(),
-    status: z.enum(['running', 'idle', 'waiting-approval', 'paused']),
+    status: z.enum(['running', 'idle', 'waiting-approval']),
   }),
   // LLM 请求失败重试的可视化（瞬态，不落事件日志）
   z.object({
@@ -51,10 +51,11 @@ export const InterruptRequest = z.object({
   level: z.enum(['soft', 'hard']),
   text: z.string().optional(),
 })
+// 用户 API 不接受 modifiedPlan：修改计划只允许来自审核模型，且必须由 Host 重算资源键并重新过门。
+// （未知字段被 zod 剥离；即便客户端伪造 modifiedPlan 也不会改变待执行计划。）
 export const ApprovalDecision = z.object({
   approvalId: z.string(),
   decision: z.enum(['approve', 'reject']),
-  modifiedPlan: z.array(z.any()).optional(),
   remember: z.boolean().optional(), // 写入审批记忆
 })
 export const CtxEditRequest = z.object({
