@@ -299,6 +299,25 @@ async function openContextFor(id: string) {
   store.modal = 'context'
 }
 
+const deleteProjectTarget = ref<any>(null)
+function askDeleteProject(p: any) { closeCtxMenu(); deleteProjectTarget.value = p }
+async function confirmDeleteProject() {
+  const p = deleteProjectTarget.value
+  deleteProjectTarget.value = null
+  if (!p) return
+  try {
+    await api.deleteProject(p.id)
+    store.projects = store.projects.filter((x: any) => x.id !== p.id)
+    store.allSessions = store.allSessions.filter((s: any) => s.projectId !== p.id)
+    store.projectSessions = store.projectSessions.filter((s: any) => s.projectId !== p.id)
+    if (store.projectId === p.id) {
+      const next = store.projects[0]
+      if (next) await selectProject(next.id)
+      else { store.projectId = ''; store.sessionId = ''; store.session = null; startNewSession() }
+    }
+    toast('项目已删除')
+  } catch (e: any) { toast('删除项目失败：' + e.message, true) }
+}
 const deleteTarget = ref<{ id: string; name: string } | null>(null)
 function askDelete(id: string, name: string) {
   closeCtxMenu()
@@ -557,6 +576,9 @@ onUnmounted(() => {
           <button type="button" class="menu-item" @click="closeCtxMenu(); store.modal = 'project'">
             <Icon class="mi-icon" name="folder-plus" size="sm" />添加项目目录
           </button>
+          <button type="button" class="menu-item danger" @click="askDeleteProject(ctxMenu.target)">
+            <Icon class="mi-icon" name="trash" size="sm" />删除项目
+          </button>
         </template>
       </div>
     </Teleport>
@@ -571,6 +593,16 @@ onUnmounted(() => {
       </template>
     </Dialog>
 
+    <ConfirmDialog
+      v-if="deleteProjectTarget"
+      title="删除项目"
+      :desc="`将删除项目「${deleteProjectTarget.name}」及其全部会话记录，无法恢复。项目里的文件和代码改动不受影响。`"
+      confirm-text="删除项目"
+      cancel-text="取消"
+      danger
+      @cancel="deleteProjectTarget = null"
+      @confirm="confirmDeleteProject"
+    />
     <ConfirmDialog
       v-if="deleteTarget"
       title="删除会话"

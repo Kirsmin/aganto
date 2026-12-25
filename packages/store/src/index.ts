@@ -363,6 +363,14 @@ export class Store {
     })
     tx()
   }
+  deleteProject(id: string) {
+    const tx = this.db.transaction(() => {
+      this.db.query('DELETE FROM approval_memory WHERE project_id=?').run(id)
+      this.db.query('DELETE FROM jobs WHERE project_id=?').run(id)
+      this.db.query('DELETE FROM projects WHERE id=?').run(id)
+    })
+    tx()
+  }
   putProject(p: Project) {
     this.db.query('INSERT INTO projects(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(p.id, JSON.stringify(p))
   }

@@ -561,6 +561,40 @@ export class Host {
   isDescendant(s: SessionHeader, ancestorId: string): boolean { return this.agentTree.isDescendant(s, ancestorId) }
   retire(sessionId: string, reason: string) { this.agentTree.retire(sessionId, reason) }
 
+  /** 更新会话工作目录（monorepo 子包等场景；运行中禁止修改） */
+  updateSessionCwd(sessionId: string, cwd: string): SessionHeader {
+    const rt = this.runtime(sessionId)
+    if (rt.activeRun) throw new Error('运行中无法修改工作目录')
+    const project = this.store.getProject(rt.header.projectId)
+    const abs = path.resolve(project?.path ?? rt.header.cwd, String(cwd ?? ''))
+    if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`目录不存在: ${abs}`)
+    const header = this.store.getSession(sessionId)
+    if (!header) throw new Error('未知 session')
+    header.cwd = abs
+    this.store.putSession(header)
+    rt.header = header
+    rt.lastEnv = ''
+    return header
+  }
+
+  /** 删除项目：级联删除其全部会话/事件/队列/任务/用量/审批记忆（磁盘文件不受影响） */
+  deleteProject(projectId: string): { ok: true; deletedSessions: string[] } {
+    const project = this.store.getProject(projectId)
+    if (!project) throw new Error('未知 project')
+    const deleted = new Set<string>()
+    for (const s of this.store.listSessions(projectId)) {
+      if (!s.parentSession) {
+        try { for (const id of this.deleteSession(s.id)) deleted.add(id) } catch { /* ignore */ }
+      }
+    }
+    for (const s of this.store.listSessions(projectId)) {
+      try { for (const id of this.deleteSession(s.id)) deleted.add(id) } catch { /* ignore */ }
+    }
+    for (const q of this.store.queueList(projectId)) { try { this.store.queueRemove(q.id) } catch {} }
+    this.store.deleteProject(projectId)
+    return { ok: true, deletedSessions: [...deleted] }
+  }
+
   /** 恢复已归档会话：清除 retiredAt，广播元信息并允许继续对话 */
   restoreSession(sessionId: string): SessionHeader {
     const header = this.store.getSession(sessionId)
