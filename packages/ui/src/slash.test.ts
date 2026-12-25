@@ -1,13 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 import { SLASH_COMMANDS, matchCommands, slashQuery, commandById } from './commands'
-import { sysKind, fmtRelative, TOOL_GROUPS, TOOL_HINTS, TOOL_LABELS } from './utils'
+import { fmtRelative, TOOL_GROUPS, TOOL_HINTS, respText } from './utils'
+import { TOOL_LABELS } from './toolsMeta'
+import { sysKind } from './turns'
 import { BUILTIN_TOOL_NAMES } from '@aganto/schema'
 
 describe('斜杠命令', () => {
   test('只有以 / 开头且未输入空格时才算命令态', () => {
     expect(slashQuery('/')).toBe('')
     expect(slashQuery('/con')).toBe('con')
-    expect(slashQuery('/context 请帮我')).toBeNull() // 已进入正文
+    expect(slashQuery('/context 请帮我')).toBeNull()
     expect(slashQuery('普通文本 / 不是命令')).toBeNull()
     expect(slashQuery('')).toBeNull()
     expect(slashQuery('/new\n第二行')).toBe('new')
@@ -37,12 +39,13 @@ describe('斜杠命令', () => {
   })
 })
 
-describe('系统事件分类', () => {
-  test('低价值事件不进对话流，结构性事件走分隔线', () => {
+describe('系统事件分类（Kimi 降噪规则）', () => {
+  test('常规过程事件不进分隔线，稀有结构性事件才走分隔线', () => {
     expect(sysKind('run.started')).toBe('hidden')
+    expect(sysKind('run.finished')).toBe('hidden')
+    expect(sysKind('plan.proposed')).toBe('hidden')
     expect(sysKind('approval.requested')).toBe('hidden')
-    expect(sysKind('approval.decided')).toBe('divider')
-    expect(sysKind('run.finished')).toBe('divider')
+    expect(sysKind('permission.change')).toBe('divider')
     expect(sysKind('ctx.edit')).toBe('divider')
   })
 })
@@ -60,8 +63,8 @@ describe('侧栏相对时间', () => {
   })
 })
 
-describe('工具说明', () => {
-  test('分组覆盖全部内置工具且每个工具都有中文说明', () => {
+describe('工具与回复文本提取', () => {
+  test('分组覆盖全部内置工具且每个工具都有中文说明与短动词', () => {
     const grouped = TOOL_GROUPS.flatMap(g => g.tools)
     expect(new Set(grouped).size).toBe(grouped.length)
     for (const t of BUILTIN_TOOL_NAMES) {
@@ -69,5 +72,11 @@ describe('工具说明', () => {
       expect(TOOL_HINTS[t]).toBeTruthy()
       expect(TOOL_LABELS[t]).toBeTruthy()
     }
+  })
+
+  test('respText 不把 tool_use 块拼成正文噪音', () => {
+    const raw = { content: [{ type: 'text', text: '好的' }, { type: 'tool_use', name: 'Read', input: {} }] }
+    expect(respText(raw)).toBe('好的')
+    expect(respText({ choices: [{ message: { content: '', tool_calls: [{ id: '1' }] } }] })).toBe('')
   })
 })
