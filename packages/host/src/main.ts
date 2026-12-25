@@ -15,12 +15,19 @@ function argOf(name: string): string | undefined {
 
 const first = process.argv[2] ?? 'serve'
 if (first === '--help' || first === '-h' || first === 'help') {
-  console.log('用法: aganto [serve|link] [--data-dir DIR] [--bind ADDR] [--port N]')
+  console.log('用法: aganto [serve|link|run] [--data-dir DIR] [--bind ADDR] [--port N]')
+  console.log('      aganto run -p "任务描述" [--json] [--project DIR] [--permission manual|auto|full] [--max-steps N]')
   process.exit(0)
 }
 const command = first.startsWith('-') ? 'serve' : first
 const dataDir = argOf('--data-dir') ?? process.env.AGANTO_DATA_DIR ?? path.join(os.homedir(), '.aganto')
 fs.mkdirSync(dataDir, { recursive: true })
+
+if (command === 'run') {
+  // 无头 CLI：进程内 Host（不启 HTTP），非交互审批默认拒绝
+  const { runCli } = await import('./cli.js')
+  process.exit(await runCli(process.argv.slice(2), dataDir))
+}
 
 if (command === 'link') {
   // aganto link：重新打印当前链接（生成新一次性 token）
