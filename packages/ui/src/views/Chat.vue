@@ -8,10 +8,11 @@ import {
 import { forkSeqBeforeUser, userMessageForTurn } from '../turnActions'
 import { api } from '../api'
 import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession, refreshAgents, refreshRunState } from '../actions'
-import { fmtBytes, blobImageSrc, sessionTitle } from '../utils'
+import { fmtBytes, blobImageSrc, sessionTitle, oneLine } from '../utils'
 import { resolveAgentStatus } from '../agentStatus'
 import { exportSessionById } from '../sessionExport'
 import { todoSummaryOf } from '../todoSummary'
+import { jobIsActive, jobStatusText, jobSummaryLabel } from '../jobsPanel'
 import { copyTextSafe } from '../clipboard'
 import type { AssistantTurn as AssistantTurnType, UserTurn } from '../turns'
 import Icon from '../components/Icon.vue'
@@ -199,9 +200,49 @@ async function retryTurn(turn: AssistantTurnType) {
   } catch (e: any) { toast('重发失败：' + e.message, true) }
 }
 
-// ---------- dock 待办 / 子代理面板 ----------
-const dockPanel = ref<'' | 'todos' | 'agents'>('')
-function toggleDockPanel(p: 'todos' | 'agents') { dockPanel.value = dockPanel.value === p ? '' : p }
+// ---------- dock 待办 / 子代理 / 后台任务面板 ----------
+const dockPanel = ref<'' | 'todos' | 'agents' | 'jobs'>('')
+function toggleDockPanel(p: 'todos' | 'agents' | 'jobs') { dockPanel.value = dockPanel.value === p ? '' : p }
+
+// ---------- 后台任务（按会话过滤）----------
+const jobs = ref<any[]>([])
+const jobDetailId = ref('')
+const jobDetail = ref<any>(null)
+const runningJobs = computed(() => jobs.value.filter((j: any) => jobIsActive(j)))
+async function loadJobs() {
+  if (!store.sessionId) { jobs.value = []; return }
+  try {
+    const r = await api.jobs(store.sessionId)
+    jobs.value = r?.jobs || []
+    if (jobDetailId.value) {
+      const still = jobs.value.find((j: any) => j.id === jobDetailId.value)
+      if (still) { try { jobDetail.value = await api.job(jobDetailId.value) } catch { /* ignore */ } }
+    }
+  } catch { /* 忽略刷新失败 */ }
+}
+async function toggleJobDetail(j: any) {
+  if (jobDetailId.value === j.id) { jobDetailId.value = ''; jobDetail.value = null; return }
+  jobDetailId.value = j.id
+  jobDetail.value = null
+  try { jobDetail.value = await api.job(j.id) } catch (e: any) { toast('读取任务输出失败：' + e.message, true) }
+}
+async function killJobById(id: string) {
+  try {
+    await api.killJob(id)
+    toast('已终止后台任务')
+    await loadJobs()
+  } catch (e: any) { toast('终止任务失败：' + e.message, true) }
+}
+let jobsTimer: any = null
+function stopJobsPoll() { if (jobsTimer) { clearInterval(jobsTimer); jobsTimer = null } }
+watch(dockPanel, (p) => {
+  stopJobsPoll()
+  if (p === 'jobs') {
+    void loadJobs()
+    jobsTimer = setInterval(() => { void loadJobs() }, 2500)
+  }
+})
+watch(() => store.sessionId, () => { jobDetailId.value = ''; jobDetail.value = null; void loadJobs() })
 const todoDone = computed(() => todos.value.filter((t: any) => t.status === 'completed').length)
 const todoSum = computed(() => todoSummaryOf(todos.value))
 const childAgents = computed(() => {
@@ -299,6 +340,7 @@ watch(() => store.run?.status, (n, o) => {
     clearDelta(); store.llmRetry = null; store.stopArmed = false
     refreshProjectUsage(); refreshContextEstimate()
     if (n === 'idle') {
+      void loadJobs()
       const last = [...store.events].reverse().find((e: any) => e.t === 'run.finished')
       if (last?.payload?.stopReason === 'error') notify('Aganto 任务出错', last.payload.error || '运行失败')
       else if (last?.payload?.finalText) notify('Aganto 任务完成', last.payload.finalText)
@@ -367,12 +409,14 @@ onMounted(() => {
   document.addEventListener('click', onDocClickClose)
   window.addEventListener('aganto:focus-composer', onFocusComposerEvent)
   scrollToBottom()
+  void loadJobs()
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKey)
   document.removeEventListener('click', onDocClickClose)
   window.removeEventListener('aganto:focus-composer', onFocusComposerEvent)
   clearTimeout(armTimer)
+  stopJobsPoll()
 })
 </script>
 
@@ -564,12 +608,12 @@ onUnmounted(() => {
             <button class="icon-btn xs" type="button" title="取消" @click="disarmStop"><Icon name="close" size="xs" /></button>
           </div>
 
-          <div v-if="todos.length || childAgents.length" class="workbar-wrap">
+          <div v-if="todos.length || childAgents.length || jobs.length" class="workbar-wrap">
             <div v-if="dockPanel" class="dock-panel">
               <div class="dp-head">
-                <Icon :name="dockPanel === 'todos' ? 'check-list' : 'sparkles'" size="sm" class="dp-ic" />
-                <span class="dp-title">{{ dockPanel === 'todos' ? '任务进度' : '子代理' }}</span>
-                <span class="dp-meta">{{ dockPanel === 'todos' ? `${todoDone}/${todos.length}` : `${runningAgents} 个运行中` }}</span>
+                <Icon :name="dockPanel === 'todos' ? 'check-list' : dockPanel === 'agents' ? 'sparkles' : 'terminal'" size="sm" class="dp-ic" />
+                <span class="dp-title">{{ dockPanel === 'todos' ? '任务进度' : dockPanel === 'agents' ? '子代理' : '后台任务' }}</span>
+                <span class="dp-meta">{{ dockPanel === 'todos' ? `${todoDone}/${todos.length}` : dockPanel === 'agents' ? `${runningAgents} 个运行中` : jobSummaryLabel(jobs) }}</span>
                 <span class="sp"></span>
                 <button class="icon-btn xs" type="button" title="关闭" @click="dockPanel = ''"><Icon name="close" size="sm" /></button>
               </div>
@@ -584,13 +628,26 @@ onUnmounted(() => {
                     <span class="td-title">{{ td.content || td.activeForm }}</span>
                   </div>
                 </template>
-                <template v-else>
+                <template v-else-if="dockPanel === 'agents'">
                   <div v-for="n in childAgents" :key="n.id" class="ag-row">
                     <Icon name="sparkles" size="sm" class="ag-ic" />
                     <span class="ag-name">{{ n.name }}</span>
                     <span class="ag-status" :class="{ run: n.status === 'running' }">{{ n.retired ? '已归档' : n.status === 'running' ? '运行中' : n.label || '空闲' }}</span>
                     <button class="lnk" type="button" @click="openAgentSession(n.id)">查看</button>
                   </div>
+                </template>
+                <template v-else>
+                  <div v-for="j in jobs" :key="j.id" class="jb-row">
+                    <div class="jb-head">
+                      <Icon name="terminal" size="sm" class="ag-ic" />
+                      <span class="jb-cmd mono" :title="j.command">{{ oneLine(j.command, 80) }}</span>
+                      <span class="jb-status" :class="{ run: jobIsActive(j), err: !jobIsActive(j) && j.exitCode != null && j.exitCode !== 0 }">{{ jobStatusText(j) }}</span>
+                      <button class="lnk" type="button" @click="toggleJobDetail(j)">{{ jobDetailId === j.id ? '收起' : '输出' }}</button>
+                      <button v-if="jobIsActive(j)" class="lnk danger" type="button" @click="killJobById(j.id)">终止</button>
+                    </div>
+                    <pre v-if="jobDetailId === j.id && jobDetail" class="jb-out mono">{{ jobDetail.output || (jobDetail.outputUnavailable ? '（宿主重启，输出不可用）' : '（暂无输出）') }}</pre>
+                  </div>
+                  <div v-if="!jobs.length" class="meta-line">当前会话没有后台任务</div>
                 </template>
               </div>
             </div>
@@ -603,6 +660,11 @@ onUnmounted(() => {
                 <Icon name="sparkles" size="sm" /><span>子代理</span>
                 <span v-if="runningAgents" class="ct-run">{{ runningAgents }} 运行中</span>
                 <span v-else class="ct-count">{{ childAgents.length }}</span>
+              </button>
+              <button v-if="jobs.length" type="button" class="chip-trigger" :class="{ open: dockPanel === 'jobs' }" @click="toggleDockPanel('jobs')">
+                <Icon name="terminal" size="sm" /><span>后台任务</span>
+                <span v-if="runningJobs.length" class="ct-run">{{ runningJobs.length }} 运行中</span>
+                <span v-else class="ct-count">{{ jobs.length }}</span>
               </button>
             </div>
           </div>
@@ -818,6 +880,14 @@ onUnmounted(() => {
 .ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text); }
 .ag-status { color: var(--color-text-faint); font-size: var(--text-xs); }
 .ag-status.run { color: var(--color-accent); }
+
+.jb-row { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; font-size: var(--text-sm); }
+.jb-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.jb-cmd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text); font-size: var(--text-xs); }
+.jb-status { flex: none; color: var(--color-text-faint); font-size: var(--text-xs); }
+.jb-status.run { color: var(--color-accent); }
+.jb-status.err { color: var(--color-danger); }
+.jb-out { margin: 0; padding: 8px 10px; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: var(--color-fill-1); border-radius: var(--radius-md); font-size: var(--text-2xs); color: var(--color-text-muted); }
 
 @media (max-width: 900px) {
   .chat-header { padding: 0 var(--space-3); gap: 6px; }

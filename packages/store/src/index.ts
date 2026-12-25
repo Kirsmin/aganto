@@ -13,6 +13,22 @@ const BLOB_THRESHOLD = 32 * 1024
 
 export interface CommitResult { events: Event[] }
 
+// 后台任务持久化记录（job 运行期输出只在内存环形缓冲；DB 存元信息/状态）
+export interface JobRecord {
+  jobId: string
+  sessionId: string | null
+  projectId: string | null
+  command: string
+  cwd: string
+  pid: number | null
+  pgid: number | null
+  startTicks: string | null
+  startedAt: number
+  done: boolean
+  exitCode: number | null
+  status: string // running | exited | killed | timeout | orphaned | lost | shutdown
+}
+
 export class Store {
   db: Database
   blobDir: string
@@ -59,6 +75,12 @@ export class Store {
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, tool TEXT NOT NULL,
       resource_prefix TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS session_counts(session_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS jobs(
+      job_id TEXT PRIMARY KEY, session_id TEXT, project_id TEXT,
+      command TEXT NOT NULL, cwd TEXT NOT NULL,
+      pid INTEGER, pgid INTEGER, start_ticks TEXT, started_at INTEGER NOT NULL,
+      done INTEGER NOT NULL DEFAULT 0, exit_code INTEGER, status TEXT NOT NULL DEFAULT 'running');
+    CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id, started_at);
     `)
     try { this.db.exec('ALTER TABLE journal ADD COLUMN post_blob_ref TEXT') } catch { /* 已存在 */ }
     try { this.db.exec('ALTER TABLE queue ADD COLUMN attachments TEXT') } catch { /* 已存在 */ }
@@ -264,6 +286,7 @@ export class Store {
         this.db.query('DELETE FROM grants WHERE session_id=?').run(id)
         this.db.query('DELETE FROM sessions WHERE id=?').run(id)
         this.db.query('DELETE FROM session_counts WHERE session_id=?').run(id)
+        this.db.query('DELETE FROM jobs WHERE session_id=?').run(id)
         this.db.query("DELETE FROM kv WHERE key='fixedPerm:' || ? OR key LIKE 'settledConsumed:' || ? || ':%'").run(id, id)
       }
     })
@@ -387,6 +410,32 @@ export class Store {
   queueEdit(id: string, text: string) { this.db.query('UPDATE queue SET text=? WHERE id=?').run(text, id) }
   queueRemove(id: string) { this.db.query('DELETE FROM queue WHERE id=?').run(id) }
 
+  // ---------- jobs（后台任务元信息持久化） ----------
+  jobPut(j: JobRecord) {
+    this.db.query(
+      `INSERT INTO jobs(job_id,session_id,project_id,command,cwd,pid,pgid,start_ticks,started_at,done,exit_code,status)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(job_id) DO UPDATE SET session_id=excluded.session_id, project_id=excluded.project_id,
+         command=excluded.command, cwd=excluded.cwd, pid=excluded.pid, pgid=excluded.pgid,
+         start_ticks=excluded.start_ticks, started_at=excluded.started_at, done=excluded.done,
+         exit_code=excluded.exit_code, status=excluded.status`,
+    ).run(j.jobId, j.sessionId, j.projectId, j.command, j.cwd, j.pid, j.pgid, j.startTicks, j.startedAt,
+      j.done ? 1 : 0, j.exitCode, j.status)
+  }
+  jobFinish(jobId: string, exitCode: number | null, status: string) {
+    this.db.query('UPDATE jobs SET done=1, exit_code=?, status=? WHERE job_id=?').run(exitCode, status, jobId)
+  }
+  jobGet(jobId: string): JobRecord | null {
+    const r = this.db.query('SELECT * FROM jobs WHERE job_id=?').get(jobId) as any
+    return r ? rowToJob(r) : null
+  }
+  jobRows(sessionId?: string): JobRecord[] {
+    const rows = (sessionId
+      ? this.db.query('SELECT * FROM jobs WHERE session_id=? ORDER BY started_at DESC, job_id DESC').all(sessionId)
+      : this.db.query('SELECT * FROM jobs ORDER BY started_at DESC, job_id DESC').all()) as any[]
+    return rows.map(rowToJob)
+  }
+
   // ---------- kv ----------
   kvGet<T>(key: string, fallback: T): T {
     const r = this.db.query('SELECT value FROM kv WHERE key=?').get(key) as any
@@ -466,6 +515,15 @@ function memoryCoversKey(key: string, prefix: string): boolean {
   if (key === prefix) return true
   if (prefix.endsWith('/')) return key.startsWith(prefix)
   return key.startsWith(prefix + '/')
+}
+
+function rowToJob(r: any): JobRecord {
+  return {
+    jobId: r.job_id, sessionId: r.session_id ?? null, projectId: r.project_id ?? null,
+    command: r.command, cwd: r.cwd, pid: r.pid ?? null, pgid: r.pgid ?? null,
+    startTicks: r.start_ticks ?? null, startedAt: r.started_at,
+    done: !!r.done, exitCode: r.exit_code ?? null, status: r.status ?? (r.done ? 'exited' : 'running'),
+  }
 }
 
 function rowToJournal(r: any): JournalEntry {

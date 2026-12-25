@@ -7,6 +7,7 @@ import { sandboxAvailable, sandboxedBashArgv, type ToolContext, type FileOpMeta,
 import { scanIntent, resultEntries } from './fsjournal.js'
 import { evaluatePlan, memoryCovers, memoryKeysOf, resolveRealPath } from './gate.js'
 import { diffText, type Host, type ActiveRun, type Job } from './host.js'
+import { readProcStat } from './jobs.js'
 
 export const JOB_BUF_CAP = 200_000
 export const JOB_MAX = 50
@@ -62,7 +63,7 @@ export class ToolExecutor {
         },
         jobs: {
           start: async (command, cwd, timeoutSec, useSandbox) => {
-            // 容量保护：优先淘汰最旧的已完成 job
+            // 容量保护：优先淘汰最旧的已完成 job（内存缓冲；DB 记录保留）
             if (host.jobs.size >= JOB_MAX) {
               const oldestDone = [...host.jobs.entries()].find(([, j]) => j.done)
               if (oldestDone) host.jobs.delete(oldestDone[0])
@@ -73,8 +74,22 @@ export class ToolExecutor {
               ? sandboxedBashArgv(command, cwd, workspaceRoot)
               : ['bash', '-c', command]
             const proc = Bun.spawn(spawnArgv, { cwd, stdout: 'pipe', stderr: 'pipe', detached: true } as any)
-            const job: Job = { command, cwd, sessionId, buf: '', base: 0, done: false, exitCode: null, proc, timer: null }
+            const startedAt = Date.now()
+            // 记录 pgid 与 /proc starttime：宿主重启后据此验证「仍是本人进程」才清理，避免 PID 复用误杀
+            const stat = readProcStat(proc.pid)
+            const pgid = stat?.pgid ?? proc.pid
+            const startTicks = stat?.startTicks ?? null
+            const job: Job = {
+              jobId, projectId: rt.header.projectId, command, cwd, sessionId, buf: '', base: 0, done: false, exitCode: null,
+              proc, timer: null, startedAt, pid: proc.pid, pgid, startTicks, status: 'running',
+            }
             host.jobs.set(jobId, job)
+            try {
+              host.store.jobPut({
+                jobId, sessionId: sessionId ?? null, projectId: rt.header.projectId, command, cwd,
+                pid: proc.pid ?? null, pgid, startTicks, startedAt, done: false, exitCode: null, status: 'running',
+              })
+            } catch { /* 持久化失败不影响运行 */ }
             const append = (s: string) => {
               job.buf += s
               if (job.buf.length > JOB_BUF_CAP) {
@@ -90,34 +105,41 @@ export class ToolExecutor {
             Promise.all([collect(proc.stdout as any), collect(proc.stderr as any)]).then(async () => {
               job.done = true
               try { job.exitCode = await proc.exited } catch { job.exitCode = null }
+              const status = job.status === 'timeout' ? 'timeout' : (job.status === 'killed' ? 'killed' : 'exited')
+              job.status = status
               if (job.timer) { clearTimeout(job.timer); job.timer = null }
+              try { if (job.jobId) host.store.jobFinish(job.jobId, job.exitCode, status) } catch { /* host 已关闭 */ }
             })
             // timeoutSec=0 → 无超时（后台任务默认不设上限）
             if (timeoutSec > 0) {
-              job.timer = setTimeout(() => { try { process.kill(-proc.pid, 'SIGKILL') } catch { try { proc.kill() } catch {} } }, timeoutSec * 1000)
+              job.timer = setTimeout(() => {
+                job.status = 'timeout'
+                try { process.kill(-(pgid || proc.pid), 'SIGKILL') } catch { try { proc.kill() } catch {} }
+              }, timeoutSec * 1000)
             }
             await new Promise((r) => setTimeout(r, 200))
             return { jobId, preview: job.buf.slice(0, 2000) }
           },
           output: (jobId, offset = 0) => {
             const job = host.jobs.get(jobId)
-            if (!job) throw new Error(`无此 job ${jobId}（可能已被淘汰或 host 重启）`)
+            if (!job) {
+              const row = host.store.jobGet(jobId)
+              if (!row) throw new Error(`无此 job ${jobId}（可能已被淘汰或 host 重启）`)
+              return {
+                output: `[输出不可用] 后台任务记录已持久化恢复（host 重启前的内存输出未落盘）：${row.command} · 状态 ${row.status}`,
+                total: 0, done: row.done, exitCode: row.exitCode, command: row.command, nextOffset: 0, droppedChars: 0,
+              }
+            }
             const droppedChars = offset < job.base ? job.base - offset : 0
             const start = Math.max(0, offset - job.base)
             const slice = job.buf.slice(start)
             return { output: slice, total: job.base + job.buf.length, done: job.done, exitCode: job.exitCode, command: job.command, nextOffset: job.base + job.buf.length, droppedChars }
           },
           kill: (jobId) => {
-            const job = host.jobs.get(jobId)
-            if (!job) throw new Error(`无此 job ${jobId}`)
-            if (job.done) return { ok: true, alreadyDone: true }
-            if (job.timer) { clearTimeout(job.timer); job.timer = null }
-            try { process.kill(-job.proc.pid, 'SIGKILL') } catch { try { job.proc.kill() } catch {} }
-            job.done = true
-            job.exitCode = -9
-            return { ok: true, alreadyDone: false }
+            if (!host.jobs.has(jobId) && !host.store.jobGet(jobId)) throw new Error(`无此 job ${jobId}`)
+            return host.killJob(jobId)
           },
-          list: () => [...host.jobs.entries()].map(([jobId, j]) => ({ jobId, command: j.command, done: j.done, exitCode: j.exitCode })),
+          list: () => host.listJobs(sessionId).map((j) => ({ jobId: j.id, command: j.command, done: j.done, exitCode: j.exitCode })),
         },
       },
     }
