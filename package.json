@@ -2,17 +2,26 @@
   "name": "aganto",
   "private": true,
   "type": "module",
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "dev": "bun run packages/host/src/main.ts",
     "test": "bun test packages/core/src packages/store/src packages/tools/src packages/host/src packages/ui/src",
     "build:ui": "cd packages/ui && bunx vite build",
     "build": "bun run build:ui && bun scripts/embed-ui.ts && bun build --compile --minify --outfile aganto packages/host/src/main.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && cd packages/ui && vue-tsc -p tsconfig.json --noEmit",
+    "typecheck:ui": "cd packages/ui && vue-tsc -p tsconfig.json --noEmit",
+    "test:e2e": "node scripts/ui-e2e.cjs"
   },
   "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "playwright": "^1.66.1",
     "typescript": "^5.7.0",
-    "@types/bun": "^1.2.0"
+    "vue-tsc": "^3.4.4"
   },
-  "trustedDependencies": ["esbuild", "@vscode/ripgrep"]
+  "trustedDependencies": [
+    "esbuild",
+    "@vscode/ripgrep"
+  ]
 }

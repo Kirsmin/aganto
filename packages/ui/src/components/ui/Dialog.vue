@@ -59,7 +59,7 @@ function onKeydown(e: KeyboardEvent) {
     ;(e.shiftKey ? last : first).focus()
     return
   }
-  if (e.shiftKey && (active === first || !list.includes(active))) { e.preventDefault(); last.focus() }
+  if (e.shiftKey && (active === first || !active || !list.includes(active))) { e.preventDefault(); last.focus() }
   else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus() }
 }
 

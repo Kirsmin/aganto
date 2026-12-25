@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -12,7 +13,7 @@ afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } }
 
 describe('usage 增量统计', () => {
   test('/api/usage 不在每次请求全量 fold；新会话累加、分叉不重复计费', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-usage-e2e-'))
+    const dir = mkTmpDir('aganto-usage-e2e-')
     const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
     const mock = mockProvider(() => ({ content: 'hi' }))
     cleanups.push(() => mock.stop())

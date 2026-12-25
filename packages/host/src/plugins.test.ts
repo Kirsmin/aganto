@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -32,7 +33,7 @@ rl.on('line', (line) => {
 `
 
 function makePlugin(): { dir: string; file: string } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-plugin-'))
+  const dir = mkTmpDir('aganto-plugin-')
   const file = path.join(dir, 'plugin.cjs')
   fs.writeFileSync(file, PLUGIN_SRC)
   return { dir, file }
@@ -83,7 +84,7 @@ describe('插件监督者', () => {
 
   test('挂起插件：deadline 到 → indeterminate，框架不卡死，run 继续', async () => {
     const { file } = makePlugin()
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-plug-e2e-'))
+    const dir = mkTmpDir('aganto-plug-e2e-')
     const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
     const mock = mockProvider((body) => {
       const hasTool = body.messages.some((m: any) => m.role === 'tool')
@@ -142,7 +143,7 @@ rl.on('line', (line) => {
 
 describe('插件剩余项（取消 / 日志 / 崩溃归属）', () => {
   test('tools/cancel 协议：超时先发 cancel 宽限，插件响应则返回结果且进程不重启', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-plugin-cancel-'))
+    const dir = mkTmpDir('aganto-plugin-cancel-')
     const file = path.join(dir, 'plugin.cjs'); fs.writeFileSync(file, PLUGIN_SRC_CANCEL)
     const sup = new PluginSupervisor(
       () => [{ id: 'demo', command: 'bun', args: [file], env: {}, autoStart: false }],
@@ -159,7 +160,7 @@ describe('插件剩余项（取消 / 日志 / 崩溃归属）', () => {
   })
 
   test('stdout 非 JSON 行与 log 通知进入环形日志并触发 onLog', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-plugin-log-'))
+    const dir = mkTmpDir('aganto-plugin-log-')
     const file = path.join(dir, 'plugin.cjs'); fs.writeFileSync(file, PLUGIN_SRC_CANCEL)
     const logs: Array<{ id: string; line: string }> = []
     const sup = new PluginSupervisor(
@@ -177,7 +178,7 @@ describe('插件剩余项（取消 / 日志 / 崩溃归属）', () => {
 
   test('plugin.crash 事件落到最近调用该插件的会话（而非第一个活跃会话）', async () => {
     const { file } = makePlugin()
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-plugin-crash-'))
+    const dir = mkTmpDir('aganto-plugin-crash-')
     const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
     const mock = mockProvider((body) => {
       const users = body.messages.filter((m: any) => m.role === 'user')

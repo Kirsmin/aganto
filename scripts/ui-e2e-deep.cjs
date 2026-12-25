@@ -1,6 +1,12 @@
 // UI 深度测试（重构版）：重命名 / 分支 / 右侧上下文占用与任务进度 / 新建草稿防跳回 / 复制下载二级菜单 / 搜索 / 归档导出恢复删除 / 认证墙 / 移动端抽屉
-const { chromium } = require('playwright')
 const fs = require('fs')
+const path = require('path')
+const { chromium } = require('playwright')
+// 可移植：优先 CHROMIUM_PATH/CHROME_PATH，其次常见系统路径，否则交给 Playwright 自带浏览器
+const CHROME_CANDIDATES = [process.env.CHROMIUM_PATH, process.env.CHROME_PATH, '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter(Boolean)
+const CHROME_EXE = CHROME_CANDIDATES.find((p) => fs.existsSync(p))
+const LAUNCH_OPTS = { args: ['--no-sandbox'], ...(CHROME_EXE ? { executablePath: CHROME_EXE } : {}) }
+
 const BASE_URL = process.argv[2]
 const SHOTS = process.env.SHOTS_DIR || '/tmp/aganto-shots-deep'
 fs.mkdirSync(SHOTS, { recursive: true })
@@ -9,7 +15,7 @@ function ok(name, cond) { console.log(`${cond ? 'PASS' : 'FAIL'} ${name}`); if (
 async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name}.png` }); console.log(`SHOT ${name}`) }
 
 ;(async () => {
-  const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] })
+  const browser = await chromium.launch(LAUNCH_OPTS)
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const consoleErrs = []
   page.on('console', m => { if (m.type() === 'error') consoleErrs.push(m.text()) })
@@ -85,10 +91,10 @@ async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name
   await page.locator('.se', { hasText: origName.trim() }).first().click()
   await page.waitForTimeout(800)
   await page.locator('.u-turn').first().hover()
-  await page.locator('.u-meta .u-op[title="从此处分支"]').first().click()
+  await page.locator('.u-meta .u-op[title*="从此处分支"]').first().click()
   await page.waitForTimeout(1200)
   ok('fork from user opened', (await page.locator('.ch-ses').textContent()).includes('fork'))
-  ok('fork from user has bubble', await page.locator('.u-bub').count() >= 1)
+  ok('fork from user prefilled original message (no bubble)', await page.locator('.u-bub').count() === 0 && (await page.inputValue('.ph')).trim().length > 0)
 
   // 会话右键 → 发消息弹窗
   const firstSe = page.locator('.se').first()

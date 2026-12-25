@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -7,7 +8,7 @@ import { Store } from './index.js'
 const dirs: string[] = []
 afterEach(() => { for (const d of dirs.splice(0)) { try { fs.rmSync(d, { recursive: true, force: true }) } catch {} } })
 function makeStore(): { store: Store; dir: string } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-usage-'))
+  const dir = mkTmpDir('aganto-usage-')
   dirs.push(dir)
   return { store: new Store(dir), dir }
 }

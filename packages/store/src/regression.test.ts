@@ -1,11 +1,12 @@
 import { describe, test, expect } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { Store } from './index.js'
 
 function tmp() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-store-reg-'))
+  return mkTmpDir('aganto-store-reg-')
 }
 
 describe('存储回归：llm.request 默认不还原历史报文', () => {

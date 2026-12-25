@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -13,7 +14,7 @@ function git(cwd: string, args: string[]) {
 
 describe('worktree 隔离工具', () => {
   test('git 仓库创建 worktree 目录 + 分支；删除目录保留分支', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-wt-'))
+    const dir = mkTmpDir('aganto-wt-')
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }))
     const repo = path.join(dir, 'repo'); fs.mkdirSync(repo)
     git(repo, ['init', '-b', 'main'])
@@ -46,7 +47,7 @@ describe('worktree 隔离工具', () => {
   })
 
   test('非 git 目录创建失败并给出原因', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-wt-nogit-'))
+    const dir = mkTmpDir('aganto-wt-nogit-')
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }))
     const r = createWorktree(path.join(dir, 'data'), 's_x', dir)
     expect(r.ok).toBe(false)

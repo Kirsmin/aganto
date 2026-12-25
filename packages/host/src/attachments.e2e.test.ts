@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -24,7 +25,7 @@ function lastUserText(body: any): string {
 }
 
 function setup(vision: boolean, handler?: (body: any) => any) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-att-e2e-'))
+  const dir = mkTmpDir('aganto-att-e2e-')
   const workspace = path.join(dir, 'ws')
   fs.mkdirSync(workspace)
   const mock = mockProvider(handler ?? (() => ({ content: '收到' })))

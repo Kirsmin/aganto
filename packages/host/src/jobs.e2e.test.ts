@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -19,7 +20,7 @@ function spawnSleep(sec = 30) {
 }
 
 function setupHost() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-jobs-'))
+  const dir = mkTmpDir('aganto-jobs-')
   const dataDir = path.join(dir, 'data')
   const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
   const mock = mockProvider((body) => {
@@ -57,7 +58,7 @@ describe('背景任务持久化与孤儿清理', () => {
   }, 15000)
 
   test('Host 启动清理孤儿：只杀 startTicks 校验通过的本人进程，PID 复用不误杀', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-jobs-orphan-'))
+    const dir = mkTmpDir('aganto-jobs-orphan-')
     const dataDir = path.join(dir, 'data')
     const verified = spawnSleep()
     const stat = readProcStat(verified.pid)!

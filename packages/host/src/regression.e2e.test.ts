@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -22,7 +23,7 @@ const finished = (host: Host, sid = 's1') => {
 }
 
 function setup(handler: (body: any) => ScriptStep | Promise<ScriptStep>, opts: { tools?: string[]; reviewer?: (pid: string, prompt: string) => Promise<string> } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-reg-'))
+  const dir = mkTmpDir('aganto-reg-')
   const dataDir = path.join(dir, 'data')
   const workspace = path.join(dir, 'ws'); fs.mkdirSync(workspace)
   const outside = path.join(dir, 'outside'); fs.mkdirSync(outside)
@@ -220,7 +221,7 @@ describe('P0 停止 / 超时 / 队列', () => {
   })
 
   test('崩溃恢复：待审明确终止并补终态（无幽灵待审）', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-reg-recover-'))
+    const dir = mkTmpDir('aganto-reg-recover-')
     const dataDir = path.join(dir, 'data')
     const host1 = new Host({ dataDir, retryDelays: [1, 1, 1, 1, 1] })
     host1.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'auto', createdAt: Date.now() })

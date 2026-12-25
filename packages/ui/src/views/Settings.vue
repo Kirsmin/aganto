@@ -752,7 +752,7 @@ const FONT_OPTS = [
                   </select>
                   <input type="text" class="rule-pat mono" v-model="r.pattern" :disabled="r.kind !== 'path-glob'" :placeholder="r.kind === 'path-glob' ? '例如 **/.ssh/**' : ruleHint(r.kind)" />
                   <Switch v-model="r.enabled" label="启用规则" />
-                  <button class="icon-btn xs danger" type="button" title="删除规则" @click="delRule(i)"><Icon name="trash" size="sm" /></button>
+                  <button class="icon-btn xs danger" type="button" title="删除规则" @click="delRule(Number(i))"><Icon name="trash" size="sm" /></button>
                 </div>
                 <div v-if="!settings.sensitiveRules.length" class="empty-state">暂无敏感规则</div>
               </div>

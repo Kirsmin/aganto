@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -19,7 +20,7 @@ function initGitRepo(dir: string) {
 }
 
 function setup(handler: (body: any) => any, opts: { git?: boolean } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-iso-'))
+  const dir = mkTmpDir('aganto-iso-')
   const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
   fs.writeFileSync(path.join(ws, 'README.md'), 'Hello world\nline2\n')
   if (opts.git) {

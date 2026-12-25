@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -11,7 +12,7 @@ const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
 
 function setup(vision: boolean) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-img-e2e-'))
+  const dir = mkTmpDir('aganto-img-e2e-')
   const workspace = path.join(dir, 'ws')
   fs.mkdirSync(workspace)
   const mock = mockProvider((body) => {

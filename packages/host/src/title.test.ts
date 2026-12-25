@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -19,7 +20,7 @@ function mkSession(name: string): SessionHeader {
 }
 
 function setup(name: string, handler: (body: any) => any) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-title-'))
+  const dir = mkTmpDir('aganto-title-')
   const mock = mockProvider(handler)
   cleanups.push(() => mock.stop())
   const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5] })
@@ -111,7 +112,7 @@ describe('自动生成标题', () => {
   })
 
   test('Host 启动迁移历史占位名（lead）为空串', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-title-migrate-'))
+    const dir = mkTmpDir('aganto-title-migrate-')
     const dataDir = path.join(dir, 'data')
     const s = new Store(dataDir)
     s.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'auto', createdAt: Date.now() })

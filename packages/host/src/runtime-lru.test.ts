@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test'
+import { mkTmpDir } from './test-utils.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -8,7 +9,7 @@ const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
 
 function setup(opts: { runtimeLimit?: number; runtimeIdleMs?: number } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-lru-'))
+  const dir = mkTmpDir('aganto-lru-')
   const host = new Host({ dataDir: path.join(dir, 'data'), ...opts })
   cleanups.push(() => { try { host.close() } catch {} })
   host.store.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'auto', createdAt: Date.now() })

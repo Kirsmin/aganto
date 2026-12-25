@@ -1,14 +1,21 @@
 // 测试共享辅助：真实临时目录 + mock services
 import * as fs from 'node:fs/promises'
+import * as fss from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { afterEach } from 'bun:test'
 import { createHash } from 'node:crypto'
 import type { ToolContext, FsJournalService, FileOpMeta, SubagentService, JobService } from './types.js'
 
 export const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16)
 
+const tmpDirs: string[] = []
+afterEach(() => { for (const d of tmpDirs.splice(0)) { try { fss.rmSync(d, { recursive: true, force: true }) } catch { /* ignore */ } } })
+
 export async function makeTmpDir(prefix = 'aganto-tools-test-'): Promise<string> {
-  return fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tmpDirs.push(dir)
+  return dir
 }
 
 /** 简单原子写实现（temp + rename），返回 fake meta */
