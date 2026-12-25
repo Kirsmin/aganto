@@ -134,3 +134,24 @@ describe('store', () => {
     s2.close()
   })
 })
+
+describe('llm.request 逐消息 blob 去重', () => {
+  test('messages 中的 $blob 引用在 hydrate 时还原', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-store-dedup-'))
+    const store = new Store(dir)
+    store.putSession({ id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
+    const bigMsg = { role: 'user', content: 'x'.repeat(2000) }
+    const ref = store.blobPut(JSON.stringify(bigMsg))
+    store.commit([{ t: 'llm.request', projectId: 'p1', sessionId: 's1', payload: { ctxHash: 'h', model: 'm', raw: { model: 'm', messages: [{ $blob: ref }, { role: 'system', content: 's' }] } } }])
+    const events = store.sessionEvents('s1')
+    const raw = (events[0].payload as any).raw
+    expect(raw.messages[0]).toEqual(bigMsg)
+    expect(raw.messages[1].content).toBe('s')
+    // 相同消息再次提交 → 复用同一 blob（CAS 不新增文件）
+    const before = fs.readdirSync(path.join(dir, 'blobs', ref.slice(0, 2))).length
+    store.commit([{ t: 'llm.request', projectId: 'p1', sessionId: 's1', payload: { ctxHash: 'h2', model: 'm', raw: { model: 'm', messages: [{ $blob: ref }] } } }])
+    const after = fs.readdirSync(path.join(dir, 'blobs', ref.slice(0, 2))).length
+    expect(after).toBe(before)
+    store.close()
+  })
+})

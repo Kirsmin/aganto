@@ -58,6 +58,14 @@ export class Store {
       resource_prefix TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL);
     `)
     try { this.db.exec('ALTER TABLE journal ADD COLUMN post_blob_ref TEXT') } catch { /* 已存在 */ }
+    // sessions 增加 project_id 列（真 WHERE 过滤，避免全表读 JSON）
+    try {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN project_id TEXT')
+      const rows = this.db.query('SELECT id, json FROM sessions').all() as any[]
+      const upd = this.db.query('UPDATE sessions SET project_id=? WHERE id=?')
+      for (const r of rows) { try { upd.run(JSON.parse(r.json).projectId, r.id) } catch { /* ignore */ } }
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id)')
+    } catch { /* 已存在 */ }
   }
 
   // ---------- blob CAS ----------
@@ -118,6 +126,11 @@ export class Store {
   private hydrate(r: any): Event {
     let payload = JSON.parse(r.payload)
     if (payload && payload.$blob) payload = JSON.parse(this.blobGet(payload.$blob))
+    // llm.request 逐消息 blob 去重：相同消息跨 step 共享同一 CAS 块
+    if (payload?.raw?.messages && Array.isArray(payload.raw.messages)) {
+      payload.raw.messages = payload.raw.messages.map((m: any) =>
+        m && m.$blob ? JSON.parse(this.blobGet(m.$blob)) : m)
+    }
     return upcast({
       seq: r.seq, ts: r.ts, projectId: r.project_id, sessionId: r.session_id,
       runId: r.run_id, branchId: r.branch_id, schemaVersion: r.schema_version,
@@ -160,7 +173,7 @@ export class Store {
 
   // ---------- sessions / projects ----------
   putSession(h: SessionHeader) {
-    this.db.query('INSERT INTO sessions(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(h.id, JSON.stringify(h))
+    this.db.query('INSERT INTO sessions(id,json,project_id) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json, project_id=excluded.project_id').run(h.id, JSON.stringify(h), h.projectId)
   }
   getSession(id: string): SessionHeader | null {
     const r = this.db.query('SELECT json FROM sessions WHERE id=?').get(id) as any
@@ -168,10 +181,9 @@ export class Store {
   }
   listSessions(projectId?: string): SessionHeader[] {
     const rows = (projectId
-      ? this.db.query('SELECT json FROM sessions').all()
+      ? this.db.query('SELECT json FROM sessions WHERE project_id=?').all(projectId)
       : this.db.query('SELECT json FROM sessions').all()) as any[]
-    const all = rows.map((r) => JSON.parse(r.json) as SessionHeader)
-    return projectId ? all.filter((s) => s.projectId === projectId) : all
+    return rows.map((r) => JSON.parse(r.json) as SessionHeader)
   }
   putProject(p: Project) {
     this.db.query('INSERT INTO projects(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(p.id, JSON.stringify(p))
@@ -269,13 +281,16 @@ export class Store {
     const rows = this.db.query('SELECT * FROM approval_memory WHERE project_id=? AND tool=? AND expires_at>? AND uses_left>0')
       .all(projectId, tool, Date.now()) as any[]
     if (!rows.length || !resourceKeys.length) return false
-    return resourceKeys.every((k) => rows.some((r) => k.startsWith(r.resource_prefix)))
+    // cmd: 键（Bash 命令记忆）要求精确相等，防止前缀命令放大授权
+    const covers = (k: string, prefix: string) => k.startsWith('cmd:') ? k === prefix : k.startsWith(prefix)
+    return resourceKeys.every((k) => rows.some((r) => covers(k, r.resource_prefix)))
   }
   memoryConsume(projectId: string, tool: string, resourceKeys: string[]) {
     const rows = this.db.query('SELECT * FROM approval_memory WHERE project_id=? AND tool=? AND expires_at>? AND uses_left>0')
       .all(projectId, tool, Date.now()) as any[]
+    const covers = (k: string, prefix: string) => k.startsWith('cmd:') ? k === prefix : k.startsWith(prefix)
     for (const k of resourceKeys) {
-      const r = rows.find((x) => k.startsWith(x.resource_prefix))
+      const r = rows.find((x) => covers(k, x.resource_prefix))
       if (r) this.db.query('UPDATE approval_memory SET uses_left=uses_left-1 WHERE id=?').run(r.id)
     }
   }
