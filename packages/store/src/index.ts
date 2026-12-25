@@ -159,6 +159,20 @@ export class Store {
     return (this.db.query('SELECT * FROM events WHERE session_id=? ORDER BY seq').all(sessionId) as any[]).map((r) => this.hydrate(r))
   }
 
+  /** 尾部窗口：最近 limit 条（长会话首屏懒加载），hasMore=还有更早事件 */
+  sessionEventsTail(sessionId: string, limit: number): { events: Event[]; hasMore: boolean } {
+    const rows = this.db.query('SELECT * FROM events WHERE session_id=? ORDER BY seq DESC LIMIT ?').all(sessionId, limit + 1) as any[]
+    const hasMore = rows.length > limit
+    return { events: rows.slice(0, limit).reverse().map((r) => this.hydrate(r)), hasMore }
+  }
+
+  /** 向前翻页：seq < before 的最近 limit 条（按 seq 升序返回） */
+  eventsBefore(sessionId: string, before: number, limit: number): { events: Event[]; hasMore: boolean } {
+    const rows = this.db.query('SELECT * FROM events WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(sessionId, before, limit + 1) as any[]
+    const hasMore = rows.length > limit
+    return { events: rows.slice(0, limit).reverse().map((r) => this.hydrate(r)), hasMore }
+  }
+
   sessionEventCounts(): Record<string, number> {
     const rows = this.db.query('SELECT session_id, COUNT(*) AS n FROM events GROUP BY session_id').all() as any[]
     const out: Record<string, number> = {}

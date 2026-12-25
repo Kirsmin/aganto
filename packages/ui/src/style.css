@@ -635,6 +635,10 @@ label.chk, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: p
   display: flex; flex-direction: column; gap: var(--space-4);
 }
 
+/* 更早历史加载 */
+.load-older { display: flex; justify-content: center; padding: var(--space-2) 0; }
+.load-older .lnk { font-size: var(--text-xs); }
+
 /* 用户消息：右对齐灰色气泡 */
 .u-turn { display: flex; flex-direction: column; align-items: flex-end; width: 100%; }
 .u-bub {
