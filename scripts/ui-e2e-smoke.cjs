@@ -1,10 +1,10 @@
-// UI 冒烟测试：系统 chromium + playwright
+// UI 冒烟测试（Kimi 风格重构版）：系统 chromium + playwright
 // 用法：NODE_PATH=/usr/lib/node_modules node scripts/ui-e2e-smoke.cjs <tokenURL>
 const { chromium } = require('playwright')
 const fs = require('fs')
 
 const URL = process.argv[2]
-const SHOTS = '/tmp/aganto-shots'
+const SHOTS = process.env.SHOTS_DIR || '/tmp/aganto-shots'
 fs.mkdirSync(SHOTS, { recursive: true })
 
 const errors = []
@@ -26,165 +26,306 @@ function ok(name, cond) {
 
   await page.goto(URL)
   await page.waitForSelector('.app', { timeout: 10000 })
-  await page.waitForTimeout(600)
+  await page.waitForTimeout(700)
 
-  ok('brand visible', await page.locator('.brand-name').textContent() === 'Aganto')
-  ok('project chip', (await page.locator('.proj-chip .pc-name').textContent()).includes('ws'))
+  ok('brand visible', (await page.locator('.brand-name').textContent()) === 'Aganto')
+  ok('project group header', (await page.locator('.ws-row .ws-name').first().textContent()).includes('ws'))
   ok('draft new session shown', (await page.locator('.ch-ses').textContent()).includes('无会话'))
-  ok('composer', await page.locator('.composer-card').isVisible())
-  ok('slash hint overlay', await page.locator('.ph-hint').isVisible())
-  await shot(page, '01-initial')
+  ok('composer card', await page.locator('.composer-card').isVisible())
+  ok('native placeholder hint', ((await page.locator('.ph').getAttribute('placeholder')) || '').includes('/'))
+  ok('no bottom dock status bar', await page.locator('.dock-bar').count() === 0)
+  await shot(page, '01-initial-light')
 
-  // 斜杠命令面板
+  // 斜杠命令：Esc 关闭菜单但不清空草稿
   await page.fill('.ph', '/')
   await page.waitForTimeout(200)
-  ok('slash menu', await page.locator('.slash-menu .slash-item').count() >= 5)
-  ok('slash hints', await page.locator('.slash-menu .composer-menu-hints').isVisible())
+  ok('slash menu items', await page.locator('.slash-menu .slash-item').count() >= 5)
+  ok('slash hints', await page.locator('.composer-menu-hints').isVisible())
   await shot(page, '01b-slash')
   await page.keyboard.press('Escape')
   await page.waitForTimeout(150)
-  ok('slash closed', await page.locator('.slash-menu').count() === 0)
+  ok('slash closed on Esc', await page.locator('.slash-menu').count() === 0)
+  ok('draft preserved after Esc', (await page.inputValue('.ph')) === '/')
 
-  // 发送简单消息
+  // 无匹配命令提示
+  await page.fill('.ph', '/zzzznotfound')
+  await page.waitForTimeout(150)
+  ok('slash empty state', (await page.locator('.slash-empty').textContent()).includes('无匹配'))
+  await page.fill('.ph', '')
+
+  // 简单回合：结束后过程折叠成一行，无 run.finished 噪音分隔线
   await page.fill('.ph', '你好')
   await page.press('.ph', 'Enter')
   await page.waitForSelector('.a-msg .md', { timeout: 15000 })
-  await page.waitForTimeout(400)
+  await page.waitForFunction(() => !document.querySelector('.stop'), null, { timeout: 15000 })
+  await page.waitForTimeout(300)
   ok('user bubble', (await page.locator('.u-bub').first().textContent()).includes('你好'))
-  ok('assistant reply', (await page.locator('.a-msg .md').first().textContent()).includes('Aganto 助手'))
-  await shot(page, '02-chat')
+  ok('assistant final reply', (await page.locator('.a-msg .md').first().textContent()).includes('Aganto 助手'))
+  ok('turn fold collapsed after settle', await page.locator('.turn-fold').count() >= 1 && await page.locator('.turn-fold.open').count() === 0)
+  const dividerText = await page.locator('.compact-divider').allTextContents()
+  ok('no noisy run.finished divider', !dividerText.some(t => t.includes('处理结束') || t.includes('开始处理')))
+  await shot(page, '02-chat-clean-folded')
 
-  // markdown 长回复
+  // 展开回合过程 → 思考块
+  await page.locator('.turn-fold .tf-head').first().click()
+  await page.waitForTimeout(250)
+  ok('turn fold opens', await page.locator('.turn-fold.open').count() === 1)
+  const thinkHead = page.locator('.turn-fold.open .think-head').first()
+  if (await thinkHead.count()) {
+    await thinkHead.click()
+    await page.waitForTimeout(200)
+    ok('thinking block opens with dashed leader', await page.locator('.turn-fold.open .think.open').count() >= 1)
+  }
+  await shot(page, '03-turn-process-expanded')
+  await page.locator('.turn-fold .tf-head').first().click()
+  await page.waitForTimeout(200)
+
+  // Markdown 长回复
   await page.fill('.ph', '长文')
   await page.press('.ph', 'Enter')
-  await page.waitForTimeout(2500)
-  ok('md h2', await page.locator('.md h2').count() >= 1)
-  ok('md code block', await page.locator('.md-code').count() >= 1)
-  ok('md table', await page.locator('.md table').count() >= 1)
-  ok('md blockquote', await page.locator('.md blockquote').count() >= 1)
-  await shot(page, '03-markdown')
+  await page.waitForFunction(() => document.querySelectorAll('.md-code').length >= 1 && document.querySelectorAll('.md table').length >= 1, null, { timeout: 15000 })
+  await page.waitForTimeout(400)
+  ok('md code/table/blockquote', await page.locator('.md-code').count() >= 1 && await page.locator('.md table').count() >= 1 && await page.locator('.md blockquote').count() >= 1)
+  await shot(page, '04-markdown')
 
-  // 工具调用 + todos
+  // 任务清单 → chip-trigger + dock-panel
   await page.fill('.ph', '任务清单')
   await page.press('.ph', 'Enter')
-  await page.waitForSelector('.workbar .pill', { timeout: 15000 })
-  await page.waitForTimeout(2500)
-  ok('todos pill', (await page.locator('.workbar').textContent()).includes('任务'))
-  await page.locator('.workbar .pill').first().click()
+  await page.waitForSelector('.workbar .chip-trigger', { timeout: 15000 })
+  await page.waitForFunction(() => !document.querySelector('.stop'), null, { timeout: 15000 })
   await page.waitForTimeout(300)
-  ok('todo panel', await page.locator('.dock-panel .todo-card').isVisible())
-  await shot(page, '04-todos')
+  await page.locator('.workbar .chip-trigger').first().click()
+  await page.waitForTimeout(250)
+  ok('todo dock panel rows', await page.locator('.dock-panel .td-row').count() >= 3)
+  ok('multi-tool turn grouped in fold', await page.locator('.turn-fold').count() >= 2)
+  await shot(page, '05-todos-panel')
   await page.keyboard.press('Escape')
+  await page.waitForTimeout(200)
+  ok('Esc closes dock panel', await page.locator('.dock-panel').count() === 0)
 
-  // 工具行展开 + diff
+  // 工具折叠链：TurnFold → ActivityRun → ToolLine → diff 自动加载
   await page.fill('.ph', '改文件')
   await page.press('.ph', 'Enter')
-  await page.waitForTimeout(3500)
-  const toolLines = page.locator('.tool-line')
-  ok('tool lines', await toolLines.count() >= 2)
-  const editLine = toolLines.filter({ hasText: '修改文件' }).last()
+  await page.waitForFunction(() => !document.querySelector('.stop'), null, { timeout: 20000 })
+  await page.waitForTimeout(500)
+  const lastFold = page.locator('.turn-fold').last()
+  await lastFold.locator('.tf-head').click()
+  await page.waitForTimeout(250)
+  const arHead = lastFold.locator('.ar-head').first()
+  if (await arHead.count()) {
+    const arText = await arHead.textContent()
+    ok('activity summary chinese clauses', arText.includes('读取') || arText.includes('运行') || arText.includes('工具'))
+    await arHead.click()
+    await page.waitForTimeout(250)
+  }
+  const editLine = lastFold.locator('.tool-line').filter({ hasText: '编辑' }).last()
+  ok('tool line inside activity run', await editLine.count() === 1)
   await editLine.locator('.tl-head').click()
-  await page.waitForTimeout(400)
-  ok('tool body open', await editLine.locator('.tl-body.open').count() === 1)
-  await editLine.locator('text=查看变更').click()
-  await page.waitForTimeout(600)
-  ok('diff rendered', await editLine.locator('.diff-view .add').count() >= 1)
-  await shot(page, '05-tool-diff')
+  await page.waitForSelector('.tl-body.open .diff-view .row-add', { timeout: 8000 })
+  ok('edit diff auto-loaded with +A −D chip', (await editLine.locator('.tl-add').first().textContent()).startsWith('+'))
+  await shot(page, '06-tool-diff-open')
 
-  // manual 审批
-  await page.locator('.ctl-pill').first().click()
-  await page.waitForTimeout(200)
+  // 审批卡：manual 档位 Enter 允许快捷键
+  await page.locator('.perm-pill').click()
+  await page.waitForTimeout(150)
   await page.locator('.menu-item', { hasText: '逐步确认' }).click()
   await page.waitForTimeout(300)
   await page.fill('.ph', '编辑文件')
   await page.press('.ph', 'Enter')
   await page.waitForSelector('.appr', { timeout: 15000 })
-  await shot(page, '06-approval')
-  ok('approval card', (await page.locator('.appr-title').textContent()).includes('确认'))
-  await page.keyboard.press('Enter') // 允许
-  await page.waitForTimeout(3000)
+  ok('approval card clean header', ((await page.locator('.appr .akind').textContent()) || '').length > 0)
+  ok('no old remember checkbox', await page.locator('.appr input[type="checkbox"]').count() === 0)
+  ok('session approve button', await page.locator('.appr .abtns', { hasText: '本会话内批准' }).count() === 1)
+  await shot(page, '07-approval-card')
+  await page.keyboard.press('Enter') // 快捷键允许第一次
+  await page.waitForTimeout(1200)
+  for (let i = 0; i < 6 && await page.locator('.appr').count() > 0; i++) {
+    await page.locator('.appr .abtns .btn.pri').click()
+    await page.waitForTimeout(1500)
+  }
   ok('approval resolved', await page.locator('.appr').count() === 0)
 
-  // 运行态 + 队列 + 停止
+  // 恢复 auto 权限
+  await page.locator('.perm-pill').click()
+  await page.locator('.menu-item', { hasText: '敏感操作确认' }).click()
+  await page.waitForTimeout(250)
+
+  // 运行中流式 + 队列气泡（编辑 / 立即插入 / 移除）+ Esc 两次中断
   await page.fill('.ph', '慢速输出')
   await page.press('.ph', 'Enter')
   await page.waitForSelector('.stop', { timeout: 10000 })
   await page.waitForTimeout(1200)
-  await shot(page, '07-running')
-  ok('stream text', await page.locator('.a-msg .md').last().isVisible())
-  // 排队一条
-  await page.fill('.ph', '排队消息')
+  ok('stream visible', await page.locator('.a-msg .md, .msg-standalone').last().isVisible())
+  await shot(page, '08-running-stream')
+
+  await page.fill('.ph', '排队A')
+  await page.press('.ph', 'Enter')
+  await page.waitForTimeout(350)
+  await page.fill('.ph', '排队B')
   await page.press('.ph', 'Enter')
   await page.waitForTimeout(500)
-  ok('inline queue', await page.locator('.queue-inline .queue-item').count() >= 1)
-  await shot(page, '08-queue')
-  // 立即停止
-  await page.locator('.stop-caret').click()
-  await page.waitForTimeout(200)
-  await page.locator('.menu-item', { hasText: '立即停止' }).click()
-  await page.waitForTimeout(1500)
-  ok('stopped', await page.locator('.stop').count() === 0)
+  ok('queue bubbles count 2', await page.locator('.q-stack .q-turn').count() === 2)
+  await shot(page, '09-queue-bubbles')
 
-  // 上下文读数（常显在 composer 工具条）
-  ok('context meter', (await page.locator('.ctx-meter').textContent()).includes('≈'))
-
-  // 信息面板（右侧抽屉，不再挤占消息流）
-  await page.locator('.chat-header .icon-btn[title*="会话信息"]').click()
+  await page.locator('.q-text').first().click()
+  await page.locator('.q-input').first().fill('排队A改')
+  await page.locator('.q-input').first().press('Tab')
   await page.waitForTimeout(400)
-  ok('info panel', await page.locator('.info-panel').isVisible())
-  ok('info drawer', await page.locator('.panel-right').isVisible())
-  await shot(page, '09-info')
-  await page.locator('.chat-header .icon-btn[title*="会话信息"]').click()
-  await page.waitForTimeout(200)
-  ok('info drawer closed', await page.locator('.panel-right').count() === 0)
+  ok('queue item inline edited', (await page.locator('.q-text').first().textContent()).includes('排队A改'))
 
-  // 上下文页
-  await page.locator('.chat-header .icon-btn[title="上下文管理"]').click()
-  await page.waitForTimeout(800)
-  ok('context rows', await page.locator('.ctx-row').count() >= 3)
+  await page.locator('.q-turn .q-send').first().click()
+  await page.waitForTimeout(600)
+  ok('queue send-now promotes to insert tag', (await page.locator('.q-stack').textContent()).includes('立即插入'))
+
+  const beforeRm = await page.locator('.q-turn').count()
+  await page.locator('.q-turn .q-rm').last().click()
+  await page.waitForTimeout(400)
+  ok('queue item removed', (await page.locator('.q-turn').count()) === beforeRm - 1)
+
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(200)
+  ok('esc first arms stop button', await page.locator('.stop.is-armed').count() === 1 && (await page.locator('.composer-tip').textContent()).includes('再按一次 Esc'))
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => !document.querySelector('.stop'), null, { timeout: 10000 })
+  await page.waitForTimeout(300)
+  ok('second Esc hard-stops run', await page.locator('.stop').count() === 0)
+
+  // 右侧详情面板（轻量 label-value 分组 + 上下文占用百分比与小圆环，无回放功能）
+  await page.locator('.chat-header .icon-btn[title*="会话详情"]').click()
+  await page.waitForTimeout(300)
+  ok('info panel shows usage rows', (await page.locator('.panel-right').textContent()).includes('输入 Token'))
+  ok('no trajectory lanes clutter', await page.locator('.traj-lane').count() === 0)
+  ok('no replay feature in info panel', !(await page.locator('.panel-right').textContent()).includes('回放') && await page.locator('.replay-step').count() === 0)
+  ok('ctx usage pct text', /%$/.test((await page.locator('.panel-right .ctx-pct').textContent()).trim()))
+  ok('ctx usage ring below pct', await page.locator('.panel-right .ctx-panel-ring').count() === 1)
+  const cacheRowText = await page.locator('.panel-right .sg-row', { hasText: '缓存命中' }).textContent()
+  const cacheHead = (cacheRowText.split('（')[0] || '').replace(/[^0-9.]/g, '')
+  ok('cache hit tokens > 0 in info panel', parseFloat(cacheHead || '0') > 0 && !(await page.locator('.panel-right').textContent()).includes('缓存命中0（'))
+  // 任务清单：当前进度 X/Y <进度标题>，右侧栏点击展开
+  if (await page.locator('.panel-right .todo-progress-btn').count()) {
+    const tpText = (await page.locator('.panel-right .todo-progress-btn .tp-text').textContent()).trim()
+    ok('right panel todo progress format 当前进度 X/Y title', /^当前进度 \d+\/\d+\s+\S+/.test(tpText))
+    await page.locator('.panel-right .todo-progress-btn').click()
+    await page.waitForTimeout(200)
+    ok('right panel todo click expands list', await page.locator('.panel-right .todo-row').count() >= 3)
+    await shot(page, '10b-right-panel-todos')
+    await page.locator('.panel-right .todo-progress-btn').click()
+    await page.waitForTimeout(150)
+    ok('right panel todo click again collapses', await page.locator('.panel-right .todo-row').count() === 0)
+  }
+  await shot(page, '10-info-panel')
+  await page.locator('.pr-head .icon-btn[title="关闭"]').click()
+  await page.waitForTimeout(150)
+
+  // ContextRing 点击打开上下文裁切弹窗：角色标签/筛选、工具摘要、内容完整度
+  await page.locator('.ctx-btn').click()
+  await page.waitForSelector('.cm', { timeout: 5000 })
+  await page.waitForTimeout(500)
+  ok('context modal rows', await page.locator('.ctx-row').count() >= 3)
+  ok('context role tags present', await page.locator('.ctx-row .role-tag').count() >= 3)
+  ok('context role filters 4', await page.locator('.ctx-filter').count() === 4)
+  await page.locator('.ctx-filter[data-role="tool"]').click()
+  await page.waitForTimeout(150)
+  const visibleRoles = await page.locator('.ctx-row').evaluateAll(els => els.map(e => e.getAttribute('data-role')))
+  ok('filter tool shows only tool rows', visibleRoles.length >= 1 && visibleRoles.every(r => r === 'tool'))
+  await page.locator('.ctx-filter[data-role="assistant"]').click()
+  await page.waitForTimeout(150)
+  const asstRoles = await page.locator('.ctx-row').evaluateAll(els => els.map(e => e.getAttribute('data-role')))
+  ok('filter assistant shows only assistant rows', asstRoles.length >= 1 && asstRoles.every(r => r === 'assistant'))
+  const tcCount = await page.locator('.tc-summary').count()
+  ok('tool call summary rows shown', tcCount >= 1)
+  if (tcCount) {
+    await page.locator('.tc-summary').first().click()
+    await page.waitForTimeout(150)
+    ok('tool args expandable', await page.locator('.ctx-pre.args').count() >= 1)
+  }
+  await shot(page, '11b-context-filter-assistant')
+  await page.locator('.ctx-filter[data-role="all"]').click()
+  await page.waitForTimeout(150)
   await page.locator('.ctx-row').nth(1).click()
   await page.waitForTimeout(600)
-  await shot(page, '10-context')
-  await page.locator('.page-head .icon-btn[title="返回会话"]').click()
+  ok('context token quote impact', await page.locator('.impact-bar').isVisible())
+  await shot(page, '11-context-modal')
+  await page.locator('.cm-head .icon-btn[title="关闭"]').click()
+  await page.waitForTimeout(200)
+  ok('context modal closed', await page.locator('.cm').count() === 0)
 
-  // 设置页
+  // 工作模式 AGENTS.md 注入开关（Settings → 工作模式）：切换后 save-bar 出现，再切回恢复干净
   await page.locator('.side-footer .icon-btn[title="设置"]').click()
-  await page.waitForTimeout(800)
-  ok('settings nav', await page.locator('.settings-nav button').count() === 7)
-  await page.locator('.sg-head .lnk', { hasText: '编辑' }).first().click()
+  await page.waitForSelector('.sd', { timeout: 5000 })
+  await page.locator('.st-tab', { hasText: '工作模式' }).click()
   await page.waitForTimeout(200)
-  ok('provider id readonly', (await page.locator('.sg-edit input[placeholder="例如 deepseek"]').getAttribute('readonly')) !== null)
-  await page.waitForTimeout(300)
-  await page.locator('text=测试连接').first().click()
-  await page.waitForTimeout(1500)
-  await shot(page, '11-settings')
+  ok('profile AGENTS.md switch visible', (await page.locator('.prof-agents-md').textContent()).includes('注入 AGENTS.md'))
+  const swBtn = page.locator('.prof-agents-md .ui-switch')
+  const beforeChecked = await swBtn.getAttribute('aria-checked')
+  await swBtn.click()
+  await page.waitForTimeout(200)
+  const afterChecked = await swBtn.getAttribute('aria-checked')
+  ok('AGENTS.md switch toggles & marks dirty', beforeChecked !== afterChecked && await page.locator('.save-bar').isVisible())
+  await shot(page, '11c-settings-profile-agentsmd')
+  await swBtn.click()
+  await page.waitForTimeout(200)
+  await page.locator('.region-header .icon-btn[title="关闭设置"]').click()
+  await page.waitForTimeout(250)
+  ok('settings closed cleanly after AGENTS.md toggle back', await page.locator('.sd').count() === 0)
+
+  // 设置弹窗：外观 SegmentedControl、模型服务编辑/探测、全局保存与关闭守卫
+  await page.locator('.side-footer .icon-btn[title="设置"]').click()
+  await page.waitForSelector('.sd', { timeout: 5000 })
+  await page.waitForTimeout(500)
+  ok('settings modal 7 tabs', await page.locator('.settings-tabs .st-tab').count() === 7)
+  ok('settings general switches/segmented', await page.locator('.settings-tabs').isVisible() && await page.locator('.ui-seg').count() >= 2)
+  await shot(page, '12-settings-general')
+
+  await page.locator('.st-tab', { hasText: '模型服务' }).click()
+  await page.locator('.prov-head .lnk', { hasText: '编辑' }).first().click()
+  await page.waitForTimeout(200)
+  ok('provider id readonly', (await page.locator('.prov-edit input[placeholder="例如 deepseek"]').getAttribute('readonly')) !== null)
+  await page.locator('.prov-head .lnk', { hasText: '测试' }).first().click()
+  await page.waitForSelector('.tag.ok', { timeout: 8000 })
+  await shot(page, '13-settings-providers')
   ok('probe ok', await page.locator('.tag.ok', { hasText: '连接正常' }).count() >= 1)
-  ok('save bar clean', (await page.locator('.save-bar').textContent()).includes('已保存'))
+  ok('save bar hidden when clean', await page.locator('.save-bar').count() === 0)
 
-  // 脏状态：改动后保存条亮起，可保存
-  await page.locator('.sg-edit input[placeholder="例如 deepseek-chat"]').fill('mock-model-2')
-  await page.waitForTimeout(200)
-  ok('save bar dirty', (await page.locator('.save-bar.on').count()) === 1)
-  await shot(page, '11b-settings-dirty')
+  await page.locator('.prov-edit input[placeholder="例如 deepseek-chat"]').first().fill('mock-model-2')
+  await page.waitForTimeout(150)
+  ok('save bar appears when dirty', await page.locator('.save-bar').isVisible())
   await page.locator('.save-bar .btn.pri').click()
-  await page.waitForTimeout(600)
-  ok('save bar clean again', (await page.locator('.save-bar.on').count()) === 0)
+  await page.waitForTimeout(700)
+  ok('saved → save bar hidden', await page.locator('.save-bar').count() === 0)
 
-  // 深色模式
-  await page.locator('.side-footer .icon-btn[title*="外观"]').click()
+  // 脏状态关闭守卫
+  await page.locator('.prov-edit input[placeholder="例如 deepseek-chat"]').first().fill('mock-model-dirty')
+  await page.waitForTimeout(150)
+  await page.locator('.region-header .icon-btn[title="关闭设置"]').click()
   await page.waitForTimeout(200)
-  ok('theme menu 3 options', await page.locator('.side-footer .menu .menu-item').count() === 3)
-  await page.locator('.side-footer .menu .menu-item', { hasText: '深色' }).click()
+  ok('unsaved guard dialog on close', (await page.locator('.ui-dialog__title').last().textContent()).includes('未保存'))
+  await shot(page, '13b-settings-dirty-guard')
+  await page.locator('.ui-dialog__foot .btn.pri.danger').click()
+  await page.waitForTimeout(250)
+  ok('discard closes settings', await page.locator('.sd').count() === 0)
+
+  // 深色主题
+  await page.locator('.side-footer .icon-btn[title*="外观"]').click()
+  await page.waitForTimeout(150)
+  await page.locator('.side-footer .menu-item', { hasText: '深色' }).click()
   await page.waitForTimeout(300)
-  await shot(page, '12-settings-dark')
-  await page.locator('.page-head .icon-btn[title="返回会话"]').click()
-  await page.waitForTimeout(400)
-  await shot(page, '13-chat-dark')
+  ok('dark scheme applied', (await page.getAttribute('html', 'data-color-scheme')) === 'dark')
+  await shot(page, '14-chat-dark')
+  await page.locator('.side-footer .icon-btn[title="设置"]').click()
+  await page.waitForTimeout(600)
+  await page.locator('.st-tab', { hasText: '模型服务' }).click()
+  await page.locator('.prov-head .lnk', { hasText: '编辑' }).first().click()
+  await page.waitForTimeout(200)
+  await shot(page, '15-settings-dark')
+  await page.locator('.region-header .icon-btn[title="关闭设置"]').click()
+  await page.waitForTimeout(200)
 
   // 移动端视口
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.waitForTimeout(400)
-  await shot(page, '14-mobile-dark')
+  await page.waitForTimeout(500)
+  ok('mobile sidebar auto-collapsed', await page.locator('.side.collapsed').count() === 1)
+  await shot(page, '16-mobile-dark')
 
   console.log('CONSOLE_ERRORS:', JSON.stringify(consoleErrs.slice(0, 10)))
   console.log(errors.length ? `RESULT: FAIL (${errors.length})` : 'RESULT: ALL PASS')
