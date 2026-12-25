@@ -52,8 +52,6 @@ export const api = {
   approval: (body: { approvalId: string; decision: 'approve' | 'reject'; remember?: boolean }) =>
     req('POST', '/api/approval', body),
   permission: (projectId: string, mode: PermissionMode) => req('POST', '/api/permission', { projectId, mode }),
-  undo: (body: { sessionId: string; callIds?: string[]; lastN?: number; confirmCompensate?: boolean }) =>
-    req('POST', '/api/undo', body),
 
   journal: (sessionId: string) => req('GET', `/api/journal/${encodeURIComponent(sessionId)}`),
   diff: (sessionId: string, callId: string) =>
