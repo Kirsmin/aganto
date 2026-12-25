@@ -29,6 +29,13 @@ function promptTokens(body: any): number {
 export function mockProvider(handler: (body: any, index: number) => ScriptStep | Promise<ScriptStep>) {
   const requests: any[] = []
   let index = 0
+  let lastPrompt = 0
+  const usageOf = (body: any) => {
+    const prompt = promptTokens(body)
+    const cached = lastPrompt > 0 ? Math.min(prompt, Math.floor(lastPrompt * 0.7)) : 0
+    lastPrompt = prompt
+    return { prompt_tokens: prompt, completion_tokens: 20, prompt_tokens_details: { cached_tokens: cached }, cached_tokens: cached }
+  }
   const server = Bun.serve({
     port: 0, hostname: '127.0.0.1',
     async fetch(req) {
@@ -44,7 +51,7 @@ export function mockProvider(handler: (body: any, index: number) => ScriptStep |
         if (step.toolCalls) message.tool_calls = step.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: JSON.stringify(tc.args) } }))
         return Response.json({
           model: body.model, choices: [{ index: 0, message, finish_reason: step.toolCalls?.length ? 'tool_calls' : 'stop' }],
-          usage: { prompt_tokens: promptTokens(body), completion_tokens: 20 },
+          usage: usageOf(body),
         })
       }
       const enc = new TextEncoder()
@@ -75,7 +82,7 @@ export function mockProvider(handler: (body: any, index: number) => ScriptStep |
               }
             }
             delta({}, step.toolCalls?.length ? 'tool_calls' : 'stop')
-            send({ choices: [], usage: { prompt_tokens: promptTokens(body), completion_tokens: 20 } })
+            send({ choices: [], usage: usageOf(body) })
             ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
             ctrl.close()
           } catch { try { ctrl.close() } catch {} }

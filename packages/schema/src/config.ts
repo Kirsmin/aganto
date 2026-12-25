@@ -36,7 +36,7 @@ export const PROVIDER_PRESETS: Record<string, Partial<ProviderProfile>> = {
   },
   kimi: {
     baseURL: 'https://api.moonshot.cn/v1', model: 'kimi-latest',
-    cacheUsageFields: 'none', reasoningPassback: 'never', vision: true,
+    cacheUsageFields: 'openai', reasoningPassback: 'never', vision: true,
     defaultMaxTokens: 4096, contextWindow: 128_000,
   },
   qwen: {

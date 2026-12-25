@@ -161,19 +161,24 @@ export function buildResponsesBody(
   return body
 }
 
-/** usage 三计数：input / output / cacheHit / cacheMiss（费用统计已移除） */
+/** usage 三计数：input / output / cacheHit / cacheMiss；缓存字段优先按配置读取，并自动兼容常见变体 */
 export function parseUsage(profile: ProviderProfile, u: any): Usage {
   if (!u) return { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
-  const input = u.prompt_tokens ?? 0
-  const output = u.completion_tokens ?? 0
-  let hit = 0
-  let miss: number | undefined
-  if (profile.cacheUsageFields === 'deepseek') {
-    hit = u.prompt_cache_hit_tokens ?? 0
-    miss = u.prompt_cache_miss_tokens
-  } else if (profile.cacheUsageFields === 'openai') {
-    hit = u.prompt_tokens_details?.cached_tokens ?? 0
+  const input = u.prompt_tokens ?? u.input_tokens ?? 0
+  const output = u.completion_tokens ?? u.output_tokens ?? 0
+  const dsHit = u.prompt_cache_hit_tokens
+  const oaHit = u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens
+  const moonshotHit = u.cached_tokens
+  const anthropicHit = u.cache_read_input_tokens
+  const pick = (...vals: unknown[]) => {
+    for (const v of vals) if (typeof v === 'number' && Number.isFinite(v)) return v
+    return undefined
   }
+  let hit: number
+  if (profile.cacheUsageFields === 'deepseek') hit = pick(dsHit, oaHit, moonshotHit, anthropicHit) ?? 0
+  else if (profile.cacheUsageFields === 'openai') hit = pick(oaHit, moonshotHit, dsHit, anthropicHit) ?? 0
+  else hit = pick(dsHit, oaHit, moonshotHit, anthropicHit) ?? 0
+  const miss = pick(u.prompt_cache_miss_tokens)
   return { inputTokens: input, outputTokens: output, cacheHitTokens: hit, cacheMissTokens: miss ?? Math.max(0, input - hit) }
 }
 
