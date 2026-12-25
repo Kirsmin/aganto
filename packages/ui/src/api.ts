@@ -39,6 +39,7 @@ export const api = {
   bootstrapState: () => req('GET', '/api/bootstrap-state'),
 
   createProject: (path: string) => req('POST', '/api/projects', { path }),
+  deleteProject: (id: string) => req('DELETE', `/api/projects/${encodeURIComponent(id)}`),
   createSession: (projectId: string, profileId: string, name?: string) =>
     req('POST', '/api/sessions', { projectId, profileId, name }),
   sessions: (projectId?: string) =>
@@ -52,6 +53,7 @@ export const api = {
   restore: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/restore`),
   deleteSession: (id: string) => req('DELETE', `/api/session/${encodeURIComponent(id)}`),
   renameSession: (id: string, name: string) => req('PATCH', `/api/session/${encodeURIComponent(id)}`, { name }),
+  setSessionCwd: (id: string, cwd: string) => req('PATCH', `/api/session/${encodeURIComponent(id)}`, { cwd }),
 
   // 输入框附件上传（图片/文档统一走 blob CAS）
   upload: async (file: File): Promise<{ attachment: UserAttachment }> => {

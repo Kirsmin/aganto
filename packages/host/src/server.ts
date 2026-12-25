@@ -100,6 +100,13 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({ session })
   })
 
+  app.delete('/api/projects/:id', (c) => {
+    const id = c.req.param('id')
+    if (!host.store.getProject(id)) return c.json({ error: '未知 project' }, 404)
+    try { return c.json(host.deleteProject(id)) }
+    catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
   app.get('/api/sessions', (c) => {
     const projectId = c.req.query('projectId')
     const counts = host.store.sessionEventCounts()
@@ -137,15 +144,23 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
 
-  // 会话改名（自动标题之外的显式改名入口）
+  // 会话改名 / 独立工作目录（monorepo 子包等）
   app.patch('/api/session/:id', async (c) => {
     const id = c.req.param('id')
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
-    const { name } = await c.req.json()
-    const next = String(name ?? '').trim()
-    if (!next || next.length > 80) return c.json({ error: '标题需为 1–80 个字符' }, 400)
-    host.renameSession(id, next)
-    return c.json({ ok: true, name: next })
+    const body = await c.req.json()
+    const out: any = { ok: true }
+    if (body.cwd !== undefined) {
+      try { out.cwd = host.updateSessionCwd(id, String(body.cwd)).cwd }
+      catch (e: any) { return c.json({ error: e.message }, 400) }
+    }
+    if (body.name !== undefined) {
+      const next = String(body.name ?? '').trim()
+      if (!next || next.length > 80) return c.json({ error: '标题需为 1–80 个字符' }, 400)
+      host.renameSession(id, next)
+      out.name = next
+    }
+    return c.json(out)
   })
 
   // 输入框附件上传：multipart/form-data（字段 file）或 JSON base64；字节进 blob CAS，返回附件元信息
