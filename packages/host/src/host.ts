@@ -69,6 +69,7 @@ export interface Runtime {
   queueHold: boolean // 用户硬停后暂停队列自动推进（直到新发送/继续队列）
   lastEnv: string // 最近一次 run 的环境上下文（system prompt 尾部）
   fixedPermission: PermissionMode | null // 子 Session 创建时永久固定
+  lastAccess: number // LRU / 空闲淘汰计时
 }
 
 export interface ApprovalDecisionInternal {
@@ -91,6 +92,8 @@ export interface HostOptions {
   dataDir: string
   retryDelays?: number[]
   reviewer?: (providerId: string, prompt: string) => Promise<string> // 测试注入
+  runtimeLimit?: number // 内存 runtime 上限（LRU 淘汰）
+  runtimeIdleMs?: number // 空闲 runtime 淘汰阈值
 }
 
 export class Host {
@@ -106,6 +109,8 @@ export class Host {
   closed = false
   shuttingDown = false
   retryDelays: number[]
+  runtimeLimit: number
+  runtimeIdleMs: number
   reviewerFn: (providerId: string, prompt: string) => Promise<string>
   fsService: ReturnType<typeof makeFsService>
   runLoop: RunLoop
@@ -118,6 +123,8 @@ export class Host {
     this.store = new Store(opts.dataDir)
     this.config = new Config(this.store)
     this.retryDelays = opts.retryDelays ?? [2000, 5000, 15000, 30000, 60000]
+    this.runtimeLimit = Math.max(1, opts.runtimeLimit ?? 64)
+    this.runtimeIdleMs = Math.max(1000, opts.runtimeIdleMs ?? 30 * 60_000)
     this.fsService = makeFsService(this.store)
     for (const t of createBuiltinTools()) this.builtin.set(t.name, t)
     const cfg = this.config
@@ -188,6 +195,11 @@ export class Host {
       run()
     }, 6 * 3600_000)
     ;(t2 as any)?.unref?.()
+    const t3 = setInterval(() => {
+      if (this.closed) { clearInterval(t3); return }
+      try { this.evictIdleRuntimes() } catch {}
+    }, 60_000)
+    ;(t3 as any)?.unref?.()
   }
 
   // ---------- 后台任务（持久化 + 孤儿清理） ----------
@@ -286,10 +298,41 @@ export class Host {
         header, activeRun: null, injections: [], approvalWaiters: new Map(), reads: new Set(), readHashes: new Map(), contextCache: null,
         folder: null, projCache: null, pinnedTools: null, pendingInsert: null, queueHold: false, lastEnv: '',
         fixedPermission: header.parentSession ? this.store.kvGet(`fixedPerm:${sessionId}`, null) : null,
+        lastAccess: Date.now(),
       }
+      this.runtimes.set(sessionId, rt)
+      this.evictRuntimes(sessionId)
+    } else {
+      // LRU：命中后移到队尾
+      rt.lastAccess = Date.now()
+      this.runtimes.delete(sessionId)
       this.runtimes.set(sessionId, rt)
     }
     return rt
+  }
+
+  /** 不可淘汰的 runtime：有活跃 run / 待审 / 队列暂停 / 未消费注入 / 挂起插入 */
+  private runtimePinned(rt: Runtime): boolean {
+    return !!rt.activeRun || rt.approvalWaiters.size > 0 || rt.queueHold || rt.injections.length > 0 || !!rt.pendingInsert || !!rt.pinnedTools
+  }
+
+  /** LRU 淘汰：超出上限时从最久未访问开始删，跳过不可淘汰会话；下次 runtime() 从 store 重建 */
+  evictRuntimes(protectSid?: string) {
+    if (this.runtimes.size <= this.runtimeLimit) return
+    for (const [sid, rt] of [...this.runtimes.entries()]) {
+      if (this.runtimes.size <= this.runtimeLimit) break
+      if (sid === protectSid) continue // 刚创建、调用方尚未设置 activeRun/注入等状态
+      if (this.runtimePinned(rt)) continue
+      this.runtimes.delete(sid)
+    }
+  }
+
+  /** 空闲淘汰（定期调用）：清理长时间未访问且可淘汰的 runtime */
+  evictIdleRuntimes(now = Date.now()) {
+    for (const [sid, rt] of [...this.runtimes.entries()]) {
+      if (this.runtimePinned(rt)) continue
+      if (now - rt.lastAccess >= this.runtimeIdleMs) this.runtimes.delete(sid)
+    }
   }
 
   projection(sessionId: string): SessionProjection {
