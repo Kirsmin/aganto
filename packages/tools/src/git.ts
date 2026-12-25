@@ -1,51 +1,34 @@
 import * as path from 'node:path'
-import { ToolParams, TOOL_VERSION, validateGitOp, GIT_UNDO } from '@aganto/schema'
+import { ToolParams, TOOL_VERSION, validateGitOp, GIT_READONLY_OPS, GIT_DESTRUCTIVE_OPS, GIT_NETWORK_OPS } from '@aganto/schema'
 import type { z } from 'zod'
 import type { ToolDef, ToolContext, ToolResultValue } from './types.js'
 import { absPath, errResult, inlineOrBlob, runProc } from './util.js'
 
 type Args = z.infer<typeof ToolParams.git>
 
-const isReadonly = (op: string) => GIT_UNDO[op] === 'readonly'
-
-/** undo 能力映射（GIT_UNDO → UndoCapability） */
-export function undoForGitOp(op: string) {
-  switch (GIT_UNDO[op]) {
-    case 'readonly':
-      return { kind: 'none', reason: '只读' } as const
-    case 'restore':
-      return { kind: 'restore', fidelity: 'exact' } as const
-    case 'compensate':
-      return { kind: 'compensate', fidelity: 'semantic', requiresConfirm: true } as const
-    case 'none':
-    default:
-      return { kind: 'none', reason: 'git restore 丢弃工作区改动不可逆' } as const
-  }
-}
-
 export const gitTool: ToolDef = {
   name: 'git',
   description:
-    'Run safe git operations (status/diff/log/show/add/commit/branch/switch/stash/blame/restore) against the session cwd repository via the git CLI. Dangerous operations (push --force, reset --hard, rebase, ...) have no op and are unreachable. switch is refused when the working tree is dirty; restore is irreversible by design.',
+    'Run safe git operations (status/diff/log/show/add/commit/branch/switch/stash/blame/restore/push) against the session cwd repository via the git CLI. Dangerous operations (push --force, reset --hard, rebase, ...) have no op and are unreachable. switch refuses a dirty working tree (pass create:true to create-and-switch a new branch). commit supports amend:true. push (never forced) goes to origin by default and requires approval. restore discards working-tree changes and requires approval.',
   params: ToolParams.git,
   version: TOOL_VERSION,
-  // GIT_FORBIDDEN 特性无对应 op，天然不可达。
-  // readonly 是静态属性、无法按 op 变化，故为 false；
-  // 只读 op 由 undoFor 返回 {kind:'none', reason:'只读'} 表达，host 据此免审。
+  // readonly 是静态属性；只读 op 由 readonlyFor 按参数表达
   readonly: false,
+  readonlyFor(argv: Args) {
+    return GIT_READONLY_OPS.has(argv.op)
+  },
+  destructiveFor(argv: Args) {
+    return GIT_DESTRUCTIVE_OPS.has(argv.op)
+  },
   resourceKeys(argv: Args, ctx: ToolContext): string[] {
     const paths = (argv.paths ?? []).map((p) => absPath(ctx, p))
     if (paths.length) return paths
     const gitDir = path.join(ctx.cwd, '.git')
-    // 无 paths 的写 op → git 目录 + unknown（副作用不可静态分析）
-    return isReadonly(argv.op) ? [gitDir] : [gitDir, 'unknown']
-  },
-  undoFor(argv: Args) {
-    return undoForGitOp(argv.op)
+    return GIT_READONLY_OPS.has(argv.op) ? [gitDir] : [gitDir, ctx.cwd]
   },
   intentFor(argv: Args, ctx: ToolContext) {
     return {
-      kind: 'git',
+      kind: GIT_NETWORK_OPS.has(argv.op) ? 'network' : 'git',
       resourceKeys: gitTool.resourceKeys(argv, ctx),
       summary: `执行 git ${argv.op}${argv.ref ? ` ${argv.ref}` : ''}${argv.paths?.length ? `（${argv.paths.length} 个路径）` : ''}`,
     }
@@ -84,14 +67,18 @@ export const gitTool: ToolDef = {
         args = paths.length ? ['add', '--', ...paths] : ['add', '-A']
         break
       case 'commit':
-        args = ['commit', '-m', argv.message!]
+        args = ['commit', ...(argv.amend ? ['--amend'] : []), ...(argv.message ? ['-m', argv.message] : ['--no-edit'])]
         break
       case 'branch':
         // 无 name = 列出；有 name = 创建
         args = argv.name ? ['branch', argv.name] : ['branch', ...(argv.all ? ['-a'] : [])]
         break
       case 'switch': {
-        // 工作区脏 → 拒绝（switch 是 compensate 级操作，脏树上切分支可能丢改动）
+        if (argv.create) {
+          args = ['switch', '-c', argv.name ?? argv.ref!]
+          break
+        }
+        // 工作区脏 → 拒绝（脏树上切分支可能丢改动）
         const st = await runProc(['git', 'status', '--porcelain'], ctx.cwd, timeoutMs, ctx.signal)
         if (st.exitCode !== 0) {
           return errResult(`git switch failed: cannot inspect working tree:\n${(st.stderr || st.stdout).trim()}`)
@@ -115,6 +102,10 @@ export const gitTool: ToolDef = {
       case 'restore':
         args = ['restore', ...(argv.staged ? ['--staged'] : []), '--', ...paths]
         break
+      case 'push':
+        // 永不 force；默认 origin + 当前分支
+        args = ['push', argv.remote ?? 'origin', ...(argv.ref ? [argv.ref] : [])]
+        break
       default:
         return errResult(`Unsupported git op: ${(argv as any).op}`)
     }
@@ -127,7 +118,7 @@ export const gitTool: ToolDef = {
         `git ${argv.op} failed (exit ${r.exitCode}):\n${(r.stderr || r.stdout).trim()}`,
       )
     }
-    const out = r.stdout.trimEnd()
+    const out = (r.stdout + (r.stderr ? (r.stdout && !r.stdout.endsWith('\n') ? '\n' : '') + r.stderr : '')).trimEnd()
     const content = out.length ? out : `git ${argv.op} completed (no output)`
     return { content: await inlineOrBlob(content, ctx.services.blobPut) }
   },

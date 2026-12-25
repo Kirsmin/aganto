@@ -76,10 +76,9 @@ describe('Edit', () => {
     expect(text(r)).toContain('identical')
   })
 
-  test('undoFor → restore/exact；resourceKeys 绝对路径', async () => {
+  test('resourceKeys 绝对路径', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
-    expect(await editTool.undoFor({}, ctx)).toEqual({ kind: 'restore', fidelity: 'exact' })
     expect(editTool.resourceKeys({ file_path: 'rel/x.txt' }, ctx)).toEqual([path.join(dir, 'rel/x.txt')])
   })
 })

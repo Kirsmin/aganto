@@ -43,11 +43,10 @@ describe('subagent', () => {
     expect(stub.created[0].background).toBe(true)
   })
 
-  test('readonly=true；undo none', async () => {
+  test('readonly=true；无资源键', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
     expect(subagentTool.readonly).toBe(true)
-    expect((await subagentTool.undoFor({}, ctx)).kind).toBe('none')
     expect(subagentTool.resourceKeys({}, ctx)).toEqual([])
   })
 })
@@ -63,11 +62,10 @@ describe('send_message', () => {
     expect(stub.sent).toEqual([{ to: 'reviewer', text: 'please check' }])
   })
 
-  test('readonly=true；undo none（已投递不可撤回）', async () => {
+  test('readonly=true', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
     expect(sendMessageTool.readonly).toBe(true)
-    expect((await sendMessageTool.undoFor({}, ctx)).kind).toBe('none')
   })
 })
 

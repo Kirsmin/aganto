@@ -18,9 +18,6 @@ export const expandTool: ToolDef = {
     // blob ref 不是文件系统路径，无资源键
     return []
   },
-  undoFor() {
-    return { kind: 'none', reason: '只读' } as const
-  },
   intentFor(argv: Args) {
     return { kind: 'none', resourceKeys: [], summary: `展开 blob 内容 ${argv.ref}` }
   },

@@ -69,13 +69,13 @@ describe('Bash', () => {
     expect(text(r)).toContain('job_1')
   })
 
-  test('resourceKeys 恒为 [unknown]；undo none', async () => {
+  test('resourceKeys：项目内命令 → cwd + cmd 键；越界路径被提取', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
-    expect(bashTool.resourceKeys({ command: 'ls' }, ctx)).toEqual(['unknown'])
-    expect(await bashTool.undoFor({ command: 'ls' }, ctx)).toEqual({
-      kind: 'none',
-      reason: 'shell 副作用不可精确逆',
-    })
+    expect(bashTool.resourceKeys({ command: 'ls' }, ctx)).toEqual([dir, 'cmd:ls'])
+    const keys = bashTool.resourceKeys({ command: 'cat /etc/passwd' }, ctx)
+    expect(keys).toContain('/etc/passwd')
+    const rel = bashTool.resourceKeys({ command: 'cat ../outside.txt' }, ctx)
+    expect(rel.some((k) => k.startsWith('/') && !k.startsWith(dir) && !k.startsWith('cmd:'))).toBe(true)
   })
 })

@@ -15,9 +15,6 @@ export const sendMessageTool: ToolDef = {
   resourceKeys(): string[] {
     return []
   },
-  undoFor() {
-    return { kind: 'none', reason: '消息先落盘再投递，不可撤回' } as const
-  },
   intentFor(argv: Args) {
     return { kind: 'none', resourceKeys: [], summary: `向 ${argv.agent_id} 发送消息` }
   },

@@ -3,15 +3,15 @@ import { createBuiltinTools, inlineOrBlob } from './index.js'
 import { ToolParams } from '@aganto/schema'
 
 describe('createBuiltinTools', () => {
-  test('导出 14 个工具，名称齐全', () => {
+  test('导出 18 个工具，名称齐全', () => {
     const tools = createBuiltinTools()
-    expect(tools.length).toBe(14)
+    expect(tools.length).toBe(18)
     const names = tools.map((t) => t.name).sort()
     expect(names).toEqual(
       [
-        'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash', 'git',
+        'Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Bash', 'git',
         'Delete', 'Move', 'TodoWrite', 'expand', 'subagent',
-        'send_message', 'list_agents',
+        'send_message', 'list_agents', 'job_output', 'job_kill', 'web_fetch',
       ].sort(),
     )
   })
@@ -20,10 +20,9 @@ describe('createBuiltinTools', () => {
     for (const t of createBuiltinTools()) {
       expect(typeof t.description).toBe('string')
       expect(t.description.length).toBeGreaterThan(10)
-      expect(t.version).toBe('1')
+      expect(t.version).toBe('2')
       expect(typeof t.readonly).toBe('boolean')
       expect(typeof t.resourceKeys).toBe('function')
-      expect(typeof t.undoFor).toBe('function')
       expect(typeof t.intentFor).toBe('function')
       expect(typeof t.execute).toBe('function')
       // params 来自 @aganto/schema ToolParams
