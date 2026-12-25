@@ -27,8 +27,11 @@ export const WsServer = z.discriminatedUnion('type', [
     attempt: z.number(), maxAttempts: z.number(), delayMs: z.number(), error: z.string(),
   }),
   z.object({ type: z.literal('queue'), projectId: z.string(), items: z.array(QueueItem) }),
-  // 会话元信息更新（自动生成标题 / 改名）
-  z.object({ type: z.literal('session'), sessionId: z.string(), name: z.string() }),
+  // 会话元信息更新（自动生成标题 / 改名 / 归档恢复 / 删除）
+  z.object({
+    type: z.literal('session'), sessionId: z.string(),
+    name: z.string().optional(), retiredAt: z.number().nullable().optional(), deleted: z.boolean().optional(),
+  }),
   z.object({ type: z.literal('revoked') }),
   z.object({ type: z.literal('pong') }),
 ])

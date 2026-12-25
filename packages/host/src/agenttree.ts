@@ -113,7 +113,8 @@ export class AgentTree {
       for (const w of waiters) w({ stopReason, finalText })
     }
     // 子 Session 结算：通知父级（前台已 await 消费过的跳过，避免重复注入）
-    const header = host.store.getSession(sessionId)!
+    const header = host.store.getSession(sessionId)
+    if (!header) return
     if (header.parentSession && !header.retiredAt && !host.store.kvGet(`settledConsumed:${sessionId}`, false)) {
       const parent = host.store.getSession(header.parentSession)
       if (parent && !parent.retiredAt) {
@@ -177,13 +178,23 @@ export class AgentTree {
     const host = this.host
     const header = host.store.getSession(sessionId)
     if (!header) throw new Error('未知 session')
-    if (header.parentSession) {
-      host.interrupt(sessionId, 'hard')
-      host.commit([{ t: 'subagent/retired', projectId: header.projectId, sessionId: header.parentSession, payload: { childId: sessionId, reason } }])
-    }
     header.retiredAt = Date.now()
     host.store.putSession(header)
     const rt = host.runtimes.get(sessionId)
-    if (rt) rt.header = header
+    if (rt) {
+      rt.header = header
+      rt.pendingInsert = null
+      rt.injections = []
+    }
+    // 清空该会话未发送队列并中断运行（先置 retiredAt，避免中断后 drainQueue 自动续跑）
+    for (const q of host.store.queueList(header.projectId)) {
+      if (q.sessionId === sessionId) host.store.queueRemove(q.id)
+    }
+    host.interrupt(sessionId, 'hard')
+    if (header.parentSession) {
+      host.commit([{ t: 'subagent/retired', projectId: header.projectId, sessionId: header.parentSession, payload: { childId: sessionId, reason } }])
+    }
+    host.broadcast({ type: 'session', sessionId, name: header.name, retiredAt: header.retiredAt })
+    host.broadcastQueue(header.projectId)
   }
 }

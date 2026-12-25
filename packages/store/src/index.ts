@@ -207,6 +207,22 @@ export class Store {
       : this.db.query('SELECT json FROM sessions').all()) as any[]
     return rows.map((r) => JSON.parse(r.json) as SessionHeader)
   }
+
+  /** 永久删除会话及其事件、journal、队列、设备授权与关联 kv（保留共享 blob CAS） */
+  deleteSessions(ids: string[]) {
+    if (!ids.length) return
+    const tx = this.db.transaction(() => {
+      for (const id of ids) {
+        this.db.query('DELETE FROM events WHERE session_id=?').run(id)
+        this.db.query('DELETE FROM journal WHERE session_id=?').run(id)
+        this.db.query('DELETE FROM queue WHERE session_id=?').run(id)
+        this.db.query('DELETE FROM grants WHERE session_id=?').run(id)
+        this.db.query('DELETE FROM sessions WHERE id=?').run(id)
+        this.db.query("DELETE FROM kv WHERE key='fixedPerm:' || ? OR key='settledConsumed:' || ?").run(id, id)
+      }
+    })
+    tx()
+  }
   putProject(p: Project) {
     this.db.query('INSERT INTO projects(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(p.id, JSON.stringify(p))
   }

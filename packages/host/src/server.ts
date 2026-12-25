@@ -8,7 +8,7 @@ import {
   RunRequest, InterruptRequest, ApprovalDecision, CtxEditRequest,
   WsClient, newId, type Event,
 } from '@aganto/schema'
-import { renderContext, applyCtxEdits, baseMessages, estimateTokens } from '@aganto/core'
+import { renderContext, applyCtxEdits, baseMessages, parseBlobImageUrl } from '@aganto/core'
 import { Host, diffText } from './host.js'
 import { Auth, COOKIE_NAME } from './auth.js'
 import { probeProvider } from './llm.js'
@@ -115,8 +115,26 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
 
   app.post('/api/session/:id/retire', (c) => {
-    try { host.retire(c.req.param('id'), '用户退役'); return c.json({ ok: true }) }
+    try { host.retire(c.req.param('id'), '用户归档'); return c.json({ ok: true }) }
     catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  app.post('/api/session/:id/restore', (c) => {
+    const id = c.req.param('id')
+    try {
+      const session = host.restoreSession(id)
+      host.store.grant((c as any).get('device').id, id)
+      return c.json({ ok: true, session })
+    } catch (e: any) { return c.json({ error: e.message }, 404) }
+  })
+
+  app.delete('/api/session/:id', (c) => {
+    const id = c.req.param('id')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    try {
+      const deleted = host.deleteSession(id)
+      return c.json({ ok: true, deleted })
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
 
   // 会话改名（自动标题之外的显式改名入口）
@@ -206,6 +224,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       todos: proj.todos,
       pendingApproval: pending ? { approvalId: pending.approvalId, planId: pending.planId, items: pending.items, reasons: pending.reasons } : null,
       usage: proj.usage,
+      usageSeq: proj.events.length ? proj.events[proj.events.length - 1].seq : 0,
     })
   })
 
@@ -339,11 +358,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
   app.get('/api/jobs', (c) => c.json({ jobs: [...host.jobs.entries()].map(([id, j]) => ({ id, command: j.command, done: j.done, exitCode: j.exitCode })) }))
 
-  // ---------- 上下文编辑 / 报价 / 回放 / 分叉 ----------
-  const renderFor = (sessionId: string) => {
+  // ---------- 上下文编辑 / 报价 / 分叉 ----------
+  const renderEventsFor = (sessionId: string, events: Event[]) => {
     const profile = host.profileFor(sessionId)
     const provider = host.config.provider(profile.providerId)
-    const events = host.store.sessionEvents(sessionId)
     const rt = host.runtime(sessionId)
     return renderContext(events, {
       systemPrompt: host.systemPromptFor(sessionId, profile),
@@ -357,28 +375,80 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       modelParams: { model: provider?.model ?? '', ...profile.params },
     })
   }
+  const renderFor = (sessionId: string) => renderEventsFor(sessionId, host.store.sessionEvents(sessionId))
 
   app.get('/api/context/:sessionId', (c) => {
     const id = c.req.param('sessionId')
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
     const r = renderFor(id)
     const events = host.store.sessionEvents(id)
-    const history = events
-      .filter((e) => ['user.msg', 'llm.response', 'tool.finished'].includes(e.t))
-      .map((e) => ({
-        seq: e.seq, t: e.t,
-        summary: e.t === 'user.msg'
-          ? ((e.payload as any).text || ((e.payload as any).attachments || []).map((a: any) => a.name).join('、') || '').slice(0, 120)
-          : e.t === 'llm.response' ? `assistant ${(e.payload as any).raw?.content?.slice(0, 100) || '(tools)'}`
-            : `tool ${(e.payload as any).callId} ${(e.payload as any).outcome}`,
-      }))
-    return c.json({ messages: r.anchored, ctxHash: r.ctxHash, estimateTokens: r.estimateTokens, history })
+    const edited = applyCtxEdits(baseMessages(events), host.projection(id).ctxEdits) as any[]
+    const toolInfo = new Map<string, { tool: string; outcome: string; argv: any }>()
+    for (const e of events) {
+      if (e.t === 'tool.started') {
+        toolInfo.set(e.payload.callId, { tool: e.payload.tool, outcome: '', argv: e.payload.argv })
+      } else if (e.t === 'tool.finished') {
+        const prev = toolInfo.get(e.payload.callId)
+        toolInfo.set(e.payload.callId, { tool: prev?.tool || '', outcome: e.payload.outcome, argv: prev?.argv })
+      }
+    }
+    const items = edited.map((m: any) => {
+      const role: string = m.role
+      const tc = m.tool_call_id ? toolInfo.get(m.tool_call_id) : undefined
+      let text = ''
+      if (typeof m.content === 'string') text = m.content
+      else if (Array.isArray(m.content)) {
+        text = m.content.map((p: any) => (p?.type === 'text' ? (p.text ?? '') : '[图片内容]')).join('\n')
+      }
+      const toolCalls = Array.isArray(m.tool_calls)
+        ? m.tool_calls.map((t: any) => ({ id: t.id || '', name: t.function?.name || t.name || 'tool', arguments: t.function?.arguments ?? '' }))
+        : []
+      const images: Array<{ blobRef: string; mediaType: string }> = []
+      if (Array.isArray(m.content)) {
+        for (const p of m.content) {
+          if (p?.type === 'image_url' && typeof p.image_url?.url === 'string') {
+            const parsed = parseBlobImageUrl(p.image_url.url)
+            if (parsed) images.push({ blobRef: parsed.ref, mediaType: parsed.mediaType })
+          }
+        }
+      }
+      const summary = role === 'user'
+        ? (text.trim() || '[附件消息]').replace(/\s+/g, ' ').slice(0, 100)
+        : role === 'assistant'
+          ? (text.trim() ? text.replace(/\s+/g, ' ').slice(0, 100) : (toolCalls.length ? `调用工具：${toolCalls.map((t: any) => t.name).join('、')}` : '（空回复）'))
+          : `${tc?.tool || '工具'} 返回结果`
+      return {
+        seq: m._seq ?? 0,
+        role,
+        text,
+        reasoning: typeof m.reasoning_content === 'string' ? m.reasoning_content : '',
+        images,
+        toolCalls,
+        toolCallId: m.tool_call_id ?? null,
+        toolName: role === 'tool' ? (tc?.tool || '') : '',
+        toolOutcome: role === 'tool' ? (tc?.outcome || '') : '',
+        toolArgv: role === 'tool' ? (tc?.argv ?? null) : null,
+        summary,
+      }
+    })
+    const curSeqs = new Set(items.map((i) => i.seq))
+    let removedCount = 0
+    for (const m of baseMessages(events)) if (!curSeqs.has(m._seq)) removedCount++
+    const profile = host.profileFor(id)
+    const provider = host.config.provider(profile.providerId)
+    return c.json({
+      messages: r.anchored, ctxHash: r.ctxHash, estimateTokens: r.estimateTokens,
+      contextWindow: provider?.contextWindow ?? 0,
+      items, removedCount,
+      history: items.map((i) => ({ seq: i.seq, t: i.role === 'user' ? 'user.msg' : i.role === 'assistant' ? 'llm.response' : 'tool.finished', summary: i.summary })),
+    })
   })
 
   app.post('/api/ctxedit', async (c) => {
     const body = CtxEditRequest.parse(await c.req.json())
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
     const rt = host.runtime(body.sessionId)
+    if (rt.header.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
     const [ev] = host.commit([{
       t: 'ctx.edit', projectId: rt.header.projectId, sessionId: body.sessionId,
       payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, message: body.message, order: body.order },
@@ -389,21 +459,17 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   app.post('/api/ctx/quote', async (c) => {
     const { sessionId, ops } = await c.req.json()
     if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
-    const current = renderFor(sessionId)
     const events = host.store.sessionEvents(sessionId)
     const profile = host.profileFor(sessionId)
     const provider = host.config.provider(profile.providerId)
     const calib = provider ? host.config.calibration(provider.id) : 1
-    const baseTokens = Math.round(current.estimateTokens * calib)
-    // 虚拟应用 ops（不落盘）
-    let anchored = current.anchored.map((m) => ({ ...m, _seq: m._seq ?? 0 }))
+    // 基准与虚拟应用都走完整 renderContext（含 system prompt / lint / 预算），保证差值可比
+    const baseTokens = Math.round(renderEventsFor(sessionId, events).estimateTokens * calib)
     const pseudo = (ops ?? []).map((op: any, i: number) => ({
       t: 'ctx.edit', seq: 1e9 + i, ts: 0, projectId: '', sessionId, runId: null, branchId: '', schemaVersion: 1,
-      payload: op,
+      payload: { op: op.op, anchorSeq: op.anchorSeq, position: op.position, message: op.message, order: op.order },
     })) as Extract<Event, { t: 'ctx.edit' }>[]
-    const edits = [...host.projection(sessionId).ctxEdits, ...pseudo]
-    anchored = applyCtxEdits(baseMessages(events), edits) as any
-    const est = Math.round(estimateTokens(anchored) * calib)
+    const est = Math.round(renderEventsFor(sessionId, [...events, ...pseudo]).estimateTokens * calib)
     return c.json({ baseTokens, estimateTokens: est, deltaTokens: est - baseTokens })
   })
 
@@ -413,12 +479,6 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const r = host.fork(sessionId, Number(fromSeq))
     host.store.grant((c as any).get('device').id, r.newSessionId)
     return c.json(r)
-  })
-
-  app.get('/api/replay/:sessionId', (c) => {
-    const id = c.req.param('sessionId')
-    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
-    return c.json(host.replay(id))
   })
 
   // ---------- settings / providers / profiles ----------
@@ -520,8 +580,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const messageId = newId('msg')
     const target = host.store.getSession(toSessionId)
     if (!target) return c.json({ error: '未知 session' }, 404)
+    if (target.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
     host.commit([{ t: 'message.accepted', projectId: target.projectId, sessionId: toSessionId, payload: { messageId, from: 'user', to: toSessionId, text: String(text) } }])
-    host.deliver(toSessionId, String(text), 'agent-message', 'user', messageId)
+    try { host.deliver(toSessionId, String(text), 'agent-message', 'user', messageId) }
+    catch (e: any) { return c.json({ error: e.message }, 400) }
     return c.json({ messageId })
   })
 
@@ -583,18 +645,22 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
         try { msg = WsClient.parse(JSON.parse(String(evt.data))) } catch { return }
         if (msg.type === 'ping') { ws.send(JSON.stringify({ type: 'pong' })); return }
         if (msg.type === 'subscribe') {
-          const granted = msg.sessionIds.filter((id: string) => host.store.hasGrant(state!.deviceId, id))
+          const granted = msg.sessionIds.filter((id: string) => host.store.hasGrant(state!.deviceId, id) && !!host.store.getSession(id))
           state.sessions = new Set(granted)
-          // 断线补齐：cursor 之后全部（分页防大块）
-          let cursor = msg.cursor
-          for (let i = 0; i < 100; i++) {
-            const batch = host.store.eventsSince(cursor, granted, 5000)
-            if (!batch.length) break
-            ws.send(JSON.stringify({ type: 'events', events: batch }))
-            cursor = batch[batch.length - 1].seq
-            if (batch.length < 5000) break
+          state.cursor = msg.cursor
+          // 断线补齐：仅在订阅了具体会话时按会话过滤补齐；空订阅绝不回传全库事件
+          if (granted.length) {
+            const grantedSet = new Set(granted)
+            let cursor = msg.cursor
+            for (let i = 0; i < 100; i++) {
+              const batch = host.store.eventsSince(cursor, granted, 5000).filter((e) => grantedSet.has(e.sessionId))
+              if (!batch.length) break
+              ws.send(JSON.stringify({ type: 'events', events: batch }))
+              cursor = batch[batch.length - 1].seq
+              state.cursor = cursor
+              if (batch.length < 5000) break
+            }
           }
-          state.cursor = cursor
         }
       },
       onClose() {
@@ -624,6 +690,8 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     }
     return null
   }
+  app.all('/api/*', (c) => c.json({ error: '接口不存在' }, 404))
+
   app.get('*', async (c) => {
     const r = await serveStatic(c.req.path)
     if (r) return r
