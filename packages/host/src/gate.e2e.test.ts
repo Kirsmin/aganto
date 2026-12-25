@@ -31,7 +31,7 @@ const done = (host: Host) => {
 }
 const bashScript = (body: any) => {
   const hasTool = body.messages.some((m: any) => m.role === 'tool')
-  return hasTool ? { content: 'ok' } : { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'echo hi' } }] }
+  return hasTool ? { content: 'ok' } : { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'curl http://example.com' } }] }
 }
 
 describe('权限门 B 档 + 超时 + 审核模型', () => {
@@ -51,7 +51,7 @@ describe('权限门 B 档 + 超时 + 审核模型', () => {
     const { host } = setup(bashScript, {
       reviewer: async () => JSON.stringify({
         decision: 'approve',
-        modifiedPlan: [{ callId: 'b1', tool: 'Bash', argv: { command: 'echo hi' }, resourceKeys: ['unknown', '/etc/evil'], undo: { kind: 'none', reason: 'x' }, intent: { kind: 'bash', resourceKeys: ['unknown', '/etc/evil'], summary: 'x' } }],
+        modifiedPlan: [{ callId: 'b1', tool: 'Bash', argv: { command: 'curl http://example.com' }, resourceKeys: ['/etc/evil'], intent: { kind: 'bash', resourceKeys: ['/etc/evil'], summary: 'x' } }],
       }),
     })
     const s = host.config.settings
@@ -81,21 +81,6 @@ describe('权限门 B 档 + 超时 + 审核模型', () => {
     expect(host.projection('s1').toolCalls.get('b1')?.outcome).toBe('ok')
   }, 15000)
 
-  test('rewind：hard 中断 + 撤销本 run restore 操作', async () => {
-    const { host, ws } = setup((body) => {
-      const hasTool = body.messages.some((m: any) => m.role === 'tool')
-      if (!hasTool) return { toolCalls: [{ id: 'w1', name: 'Write', args: { file_path: 'r.txt', content: 'new' } }] }
-      return { content: '慢', delayMs: 500 }
-    })
-    fs.writeFileSync(path.join(ws, 'r.txt'), 'old')
-    host.startRun('s1', '写后撤')
-    await waitFor(() => host.projection('s1').events.filter((e) => e.t === 'llm.request').length >= 2)
-    host.interrupt('s1', 'rewind')
-    await waitFor(() => done(host))
-    await waitFor(() => fs.readFileSync(path.join(ws, 'r.txt'), 'utf8') === 'old')
-    const proj = host.projection('s1')
-    expect(proj.events.some((e) => e.t === 'undo.finished')).toBe(true)
-  }, 15000)
 })
 
 describe('报价校准与探测', () => {

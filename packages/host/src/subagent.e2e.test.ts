@@ -8,13 +8,13 @@ import { mockProvider, waitFor } from './mock-provider.js'
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
 
-function setup() {
+function setup(delayMs = 0) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aganto-sa-'))
   const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
   const mock = mockProvider((body) => {
     const users = body.messages.filter((m: any) => m.role === 'user')
     const u = users[users.length - 1]?.content ?? ''
-    return { content: `答:${u.slice(0, 20)}` }
+    return { content: `答:${u.slice(0, 20)}`, delayMs }
   })
   cleanups.push(() => mock.stop())
   const mock2 = mockProvider(() => ({ content: '换模型答复' }))
@@ -53,19 +53,22 @@ describe('SubAgent 补充验收', () => {
     expect(host.projection('s1').agents.get(childId)?.mode).toBe('fork')
   })
 
-  test('容量 8：耗尽直接拒绝不排队', async () => {
-    const { host } = setup()
+  test('并发容量 8：运行中耗尽拒绝；结算后释放可再建', async () => {
+    const { host } = setup(600)
     const ids: string[] = []
     for (let i = 0; i < 8; i++) {
       const { childId } = await host.subagentCreate('s1', { description: `t${i}`, prompt: `任务${i}`, mode: 'spawn', background: true })
       ids.push(childId)
     }
-    await expect(host.subagentCreate('s1', { description: 't9', prompt: 'x', mode: 'spawn', background: true })).rejects.toThrow('容量')
-    // 退役一个后可再建
-    host.retire(ids[0], 'done')
+    await expect(host.subagentCreate('s1', { description: 't9', prompt: 'x', mode: 'spawn', background: true })).rejects.toThrow('上限')
+    // 结算后容量释放（无需退役）
+    await waitFor(() => ids.every((id) => {
+      const p = host.projection(id)
+      return p.runs.length > 0 && p.runs.every((r) => r.finishedSeq !== undefined)
+    }), 15000)
     const { childId } = await host.subagentCreate('s1', { description: 't9', prompt: 'x', mode: 'spawn', background: true })
     expect(childId).toBeTruthy()
-  }, 20000)
+  }, 30000)
 
   test('子→父 send_message（相邻双向）', async () => {
     const { host } = setup()

@@ -5,7 +5,7 @@ import * as path from 'node:path'
 import * as fs from 'node:fs'
 import {
   Settings, ProviderProfile, WorkProfile, PluginManifest, SessionHeader, Project,
-  RunRequest, InterruptRequest, ApprovalDecision, UndoRequest, CtxEditRequest,
+  RunRequest, InterruptRequest, ApprovalDecision, CtxEditRequest,
   WsClient, newId, type Event,
 } from '@aganto/schema'
 import { renderContext, applyCtxEdits, baseMessages, estimateTokens } from '@aganto/core'
@@ -152,11 +152,11 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   app.post('/api/interrupt', async (c) => {
     const body = InterruptRequest.parse(await c.req.json())
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
-    host.interrupt(body.sessionId, body.level)
     if (body.level === 'hard' && body.text) {
       const rt = host.runtime(body.sessionId)
-      rt.activeRun?.done.then(() => host.enqueueOrStart(body.sessionId, body.text!, 'queue'))
+      rt.pendingInsert = { text: body.text }
     }
+    host.interrupt(body.sessionId, body.level)
     return c.json({ ok: true })
   })
 
@@ -227,14 +227,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({ ok: true })
   })
 
-  // ---------- undo / journal / diff / blob ----------
-  app.post('/api/undo', async (c) => {
-    const body = UndoRequest.parse(await c.req.json())
-    if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
-    const r = host.undo(body.sessionId, body.callIds, body.lastN, body.confirmCompensate ?? false)
-    return c.json(r)
-  })
-
+  // ---------- journal / diff / blob ----------
   app.get('/api/journal/:sessionId', (c) => {
     const id = c.req.param('sessionId')
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
@@ -261,8 +254,9 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   app.get('/api/jobs/:id', (c) => {
     const job = host.jobs.get(c.req.param('id'))
     if (!job) return c.json({ error: '无此 job' }, 404)
-    return c.json({ command: job.command, output: job.output.slice(-30000), done: job.done })
+    return c.json({ command: job.command, output: job.buf.slice(-30000), done: job.done, exitCode: job.exitCode })
   })
+  app.get('/api/jobs', (c) => c.json({ jobs: [...host.jobs.entries()].map(([id, j]) => ({ id, command: j.command, done: j.done, exitCode: j.exitCode })) }))
 
   // ---------- 上下文编辑 / 报价 / 回放 / 分叉 ----------
   const renderFor = (sessionId: string) => {
@@ -277,7 +271,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
         reasoningPassback: provider?.reasoningPassback ?? 'always',
         supportsTools: provider?.supportsTools ?? true,
       },
-      toolVersions: rt.pinnedToolVersions ?? {},
+      toolVersions: Object.fromEntries((rt.pinnedTools ?? []).map((t) => [t.name, t.version])),
       modelParams: { model: provider?.model ?? '', ...profile.params },
     })
   }
@@ -448,24 +442,25 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({ messageId })
   })
 
-  // ---------- usage ----------
+  // ---------- usage（三计数：Cache Hit / Cache Miss / Output；费用统计已移除） ----------
   app.get('/api/usage', (c) => {
     const projectId = c.req.query('projectId')
     const sessions = host.store.listSessions(projectId || undefined)
-    const total = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cost: 0 }
-    const byModel: Record<string, { inputTokens: number; outputTokens: number; cost: number }> = {}
+    const total = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+    const byModel: Record<string, { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }> = {}
     for (const s of sessions) {
       const proj = host.projection(s.id)
       total.inputTokens += proj.usage.inputTokens
       total.outputTokens += proj.usage.outputTokens
       total.cacheHitTokens += proj.usage.cacheHitTokens
-      total.cost += proj.usage.cost
+      total.cacheMissTokens += proj.usage.cacheMissTokens
       for (const step of proj.steps) {
         if (!step.usage) continue
-        const m = byModel[step.model] ?? (byModel[step.model] = { inputTokens: 0, outputTokens: 0, cost: 0 })
+        const m = byModel[step.model] ?? (byModel[step.model] = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 })
         m.inputTokens += step.usage.inputTokens
         m.outputTokens += step.usage.outputTokens
-        m.cost += step.usage.cost ?? 0
+        m.cacheHitTokens += step.usage.cacheHitTokens ?? 0
+        m.cacheMissTokens += step.usage.cacheMissTokens ?? 0
       }
     }
     return c.json({ ...total, byModel })

@@ -98,3 +98,58 @@ export async function waitFor(cond: () => boolean, timeoutMs = 15000, intervalMs
     await new Promise((r) => setTimeout(r, intervalMs))
   }
 }
+
+// ---------- Responses API mock ----------
+export function mockResponsesProvider(handler: (body: any, index: number) => ScriptStep | Promise<ScriptStep>) {
+  const requests: any[] = []
+  let index = 0
+  const server = Bun.serve({
+    port: 0, hostname: '127.0.0.1',
+    async fetch(req) {
+      const body = await req.json()
+      requests.push(body)
+      const step = await handler(body, index++)
+      if (step.httpError) return new Response(JSON.stringify({ error: 'mock' }), { status: step.httpError })
+      const inputTokens = 100
+      if (body.stream === false) {
+        const output: any[] = []
+        if (step.reasoning) output.push({ type: 'reasoning', id: 'rs_1', encrypted_content: 'enc', summary: [] })
+        if (step.content) output.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: step.content }] })
+        for (const tc of step.toolCalls ?? []) output.push({ type: 'function_call', id: `fc_${tc.id}`, call_id: tc.id, name: tc.name, arguments: JSON.stringify(tc.args) })
+        return Response.json({ model: body.model, output, usage: { input_tokens: inputTokens, output_tokens: 20, input_tokens_details: { cached_tokens: 40 } } })
+      }
+      const enc = new TextEncoder()
+      const stream = new ReadableStream({
+        async start(ctrl) {
+          const send = (obj: any) => ctrl.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`))
+          try {
+            if (step.reasoning) {
+              send({ type: 'response.reasoning_summary_text.delta', delta: step.reasoning })
+              send({ type: 'response.output_item.done', item: { type: 'reasoning', id: 'rs_1', encrypted_content: 'enc', summary: [] } })
+            }
+            if (step.content) {
+              const n = step.chunks ?? 3
+              const size = Math.max(1, Math.ceil(step.content.length / n))
+              for (let i = 0; i < step.content.length; i += size) {
+                send({ type: 'response.output_text.delta', delta: step.content.slice(i, i + size) })
+              }
+              send({ type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: step.content }] } })
+            }
+            for (const tc of step.toolCalls ?? []) {
+              const args = JSON.stringify(tc.args)
+              const mid = Math.ceil(args.length / 2)
+              send({ type: 'response.function_call_arguments.delta', item_id: `fc_${tc.id}`, delta: args.slice(0, mid) })
+              send({ type: 'response.function_call_arguments.delta', item_id: `fc_${tc.id}`, delta: args.slice(mid) })
+              send({ type: 'response.output_item.done', item: { type: 'function_call', id: `fc_${tc.id}`, call_id: tc.id, name: tc.name, arguments: args } })
+            }
+            send({ type: 'response.completed', response: { usage: { input_tokens: inputTokens, output_tokens: 20, input_tokens_details: { cached_tokens: 40 } } } })
+            ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
+            ctrl.close()
+          } catch { try { ctrl.close() } catch {} }
+        },
+      })
+      return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+    },
+  })
+  return { url: `http://127.0.0.1:${server.port}/v1`, requests, stop: () => server.stop(true) }
+}

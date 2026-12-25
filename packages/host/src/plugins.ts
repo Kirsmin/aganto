@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { PluginManifest, UndoCapability } from '@aganto/schema'
+import type { PluginManifest } from '@aganto/schema'
 import { newId } from '@aganto/schema'
 
 // 插件契约：JSON-RPC 2.0 over stdio（NDJSON 帧）
@@ -11,7 +11,8 @@ export const PluginToolMeta = z.object({
   description: z.string().default(''),
   parameters: z.any().default({ type: 'object', properties: {} }),
   readonly: z.boolean().default(false),
-  undo: z.any().optional(), // UndoCapability；缺省 none
+  // 不可逆声明；缺省时非只读工具视为不可逆（auto 档人审，安全默认）
+  destructive: z.boolean().optional(),
   resourceKeys: z.array(z.string()).default(['unknown']),
 })
 export type PluginToolMeta = z.infer<typeof PluginToolMeta>
@@ -213,11 +214,20 @@ export class PluginSupervisor {
     }
   }
 
-  defaultUndo(meta: PluginToolMeta): UndoCapability {
-    if (meta.undo) {
-      const parsed = z.any().safeParse(meta.undo)
-      if (parsed.success && ['restore', 'compensate', 'none'].includes(meta.undo.kind)) return meta.undo
-    }
-    return { kind: 'none', reason: '插件未声明可逆性' }
+  defaultDestructive(meta: PluginToolMeta): boolean {
+    if (meta.readonly) return false
+    return meta.destructive ?? true
+  }
+
+  /** 按调用参数解析资源键（可选 RPC tools/resourceKeys，2s 超时降级静态声明） */
+  async resourceKeysFor(pluginId: string, toolName: string, argv: any, fallback: string[]): Promise<string[]> {
+    const c = this.children.get(pluginId)
+    if (!c || c.status !== 'ready' || !c.proc) return fallback
+    try {
+      const r = await this.rpc(c, 'tools/resourceKeys', { name: toolName, argv }, 2000)
+      const keys = z.array(z.string()).safeParse(r?.resourceKeys ?? r)
+      if (keys.success && keys.data.length) return keys.data
+    } catch { /* 插件未实现或超时 → 静态声明 */ }
+    return fallback
   }
 }

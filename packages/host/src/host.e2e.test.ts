@@ -49,7 +49,7 @@ const finished = (host: Host, sid = 's1') => {
 }
 
 describe('e2e：读→plan→人审→Edit→diff（首个 demo）', () => {
-  test('manual 档：阻塞→人审→执行→journal→diff→undo', async () => {
+  test('manual 档：阻塞→人审→执行→journal→diff', async () => {
     const file = 'a.txt'
     const { host, workspace } = setup((body) => {
       const u = lastUser(body)
@@ -86,23 +86,23 @@ describe('e2e：读→plan→人审→Edit→diff（首个 demo）', () => {
     const diff = host.diff('s1', 'c2')!
     expect(diff.diff).toContain('-hello aganto')
     expect(diff.diff).toContain('+world aganto')
-    // undo 一键还原
-    const undo = host.undo('s1', ['c2'], undefined, false)
-    expect(undo.results.find((r) => r.callId === 'c2')?.status).toBe('restored')
-    expect(fs.readFileSync(path.join(workspace, file), 'utf8')).toBe('hello aganto')
   })
 
-  test('auto 档：非敏感直接执行；Bash(undo:none) 拦截；记忆免审', async () => {
+  test('auto 档：项目内 Bash 免审；越界拦截；命令记忆精确免审', async () => {
     const { host, workspace } = setup((body) => {
       const u = lastUser(body)
-      if (u === '写') return { toolCalls: [{ id: 'w1', name: 'Write', args: { file_path: 'x.txt', content: 'hi' } }] }
+      if (u === '写') {
+        const done = body.messages.some((m: any) => m.role === 'tool' && m.tool_call_id === 'w1')
+        return done ? { content: 'ok' } : { toolCalls: [{ id: 'w1', name: 'Write', args: { file_path: 'x.txt', content: 'hi' } }] }
+      }
       if (u === 'bash') {
         const done = body.messages.some((m: any) => m.role === 'tool' && String(m.content).includes('bash-ok'))
         return done ? { content: 'done' } : { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'echo bash-ok' } }] }
       }
-      if (u === 'bash2') {
-        const done = body.messages.some((m: any) => m.role === 'tool' && String(m.content).includes('again'))
-        return done ? { content: 'done' } : { toolCalls: [{ id: 'b2', name: 'Bash', args: { command: 'echo again' } }] }
+      if (u === '越界' || u === '越界2') {
+        const cid = u === '越界' ? 'b2' : 'b3'
+        const done = body.messages.some((m: any) => m.role === 'tool' && m.tool_call_id === cid)
+        return done ? { content: 'done' } : { toolCalls: [{ id: cid, name: 'Bash', args: { command: 'cat /etc/hostname' } }] }
       }
       return { content: 'ok' }
     })
@@ -111,19 +111,25 @@ describe('e2e：读→plan→人审→Edit→diff（首个 demo）', () => {
     expect(fs.readFileSync(path.join(workspace, 'x.txt'), 'utf8')).toBe('hi')
     expect(host.projection('s1').pendingApprovals.length).toBe(0) // auto 非敏感免审
 
+    // 项目内 Bash：免审直接执行
     host.startRun('s1', 'bash')
+    await waitFor(() => host.projection('s1').runs.length >= 2 && host.projection('s1').runs[1].finishedSeq !== undefined)
+    expect(host.projection('s1').toolCalls.get('b1')?.outcome).toBe('ok')
+    expect(host.projection('s1').pendingApprovals.length).toBe(0)
+
+    // 越界路径：拦截人审；remember 按命令精确记忆
+    host.startRun('s1', '越界')
     await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
     const pa = host.projection('s1').pendingApprovals[0]
-    expect(pa.reasons.join()).toContain('不可逆')
-    host.decideApproval(pa.approvalId, 'approve', undefined, true) // remember
-    await waitFor(() => finished(host))
-    // 第二次 Bash：审批记忆命中（同资源键 unknown 前缀? Bash keys=['unknown'] 不入记忆 → 仍人审）
-    host.startRun('s1', 'bash2')
-    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
-    // Bash unknown 资源键不可记忆（保守）：仍人审
-    host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'approve')
+    expect(pa.reasons.join()).toContain('workspace 外路径')
+    host.decideApproval(pa.approvalId, 'approve', undefined, true)
     await waitFor(() => host.projection('s1').runs.length >= 3 && host.projection('s1').runs[2].finishedSeq !== undefined)
-    expect(host.projection('s1').runs[2].finishedSeq).toBeDefined()
+
+    // 相同命令：记忆命中免审（by memory）
+    host.startRun('s1', '越界2')
+    await waitFor(() => host.projection('s1').runs.length >= 4 && host.projection('s1').runs[3].finishedSeq !== undefined)
+    const decided = host.projection('s1').events.filter((e) => e.t === 'approval.decided')
+    expect((decided[decided.length - 1].payload as any).by).toBe('memory')
   })
 
   test('拒绝：模型收到结构化拒绝结果', async () => {
@@ -196,39 +202,6 @@ describe('中断与队列', () => {
     expect(p.runs.length).toBe(1)
     const texts = p.events.filter((e) => e.t === 'user.msg').map((e) => (e.payload as any).text)
     expect(texts).toEqual(['第一轮', '插队消息'])
-  })
-})
-
-describe('undo 对账与陈旧', () => {
-  test('外部干预：hash 既非 pre 也非 post → external 拒绝', async () => {
-    const { host, workspace } = setup((body) => {
-      const hasTool = body.messages.some((m: any) => m.role === 'tool')
-      if (!hasTool) return { toolCalls: [{ id: 'w1', name: 'Write', args: { file_path: 'v.txt', content: 'v1' } }] }
-      return { content: 'ok' }
-    })
-    fs.writeFileSync(path.join(workspace, 'v.txt'), 'v0')
-    host.startRun('s1', '写')
-    await waitFor(() => finished(host))
-    fs.writeFileSync(path.join(workspace, 'v.txt'), '外部修改')
-    const r = host.undo('s1', ['w1'], undefined, false)
-    expect(r.results[0].status).toBe('external')
-    expect(fs.readFileSync(path.join(workspace, 'v.txt'), 'utf8')).toBe('外部修改')
-  })
-
-  test('冲突级联：撤早期写入时后续同路径写入一并撤；后续不可逆则拒绝', async () => {
-    const { host, workspace } = setup((body) => {
-      const tools = body.messages.filter((m: any) => m.role === 'tool').length
-      if (tools === 0) return { toolCalls: [{ id: 'w1', name: 'Write', args: { file_path: 'c.txt', content: 'v1' } }] }
-      if (tools === 1) return { toolCalls: [{ id: 'w2', name: 'Write', args: { file_path: 'c.txt', content: 'v2' } }] }
-      return { content: 'ok' }
-    })
-    fs.writeFileSync(path.join(workspace, 'c.txt'), 'v0')
-    host.startRun('s1', '两次写')
-    await waitFor(() => finished(host))
-    const r = host.undo('s1', ['w1'], undefined, false)
-    expect(r.results.find((x) => x.callId === 'w1')?.status).toBe('restored')
-    expect(r.results.find((x) => x.callId === 'w2')?.status).toBe('restored') // 级联
-    expect(fs.readFileSync(path.join(workspace, 'c.txt'), 'utf8')).toBe('v0')
   })
 })
 
@@ -342,5 +315,57 @@ describe('上下文编辑', () => {
     const texts = lastReq.messages.filter((m: any) => m.role === 'user').map((m: any) => m.content)
     expect(texts).not.toContain('错误指令')
     expect(texts).toContain('正确指令')
+  })
+})
+
+describe('并行工具执行', () => {
+  test('同批只读工具并行：started 同事务提交，全部 ok', async () => {
+    const { host, workspace } = setup((body) => {
+      const done = body.messages.some((m: any) => m.role === 'tool' && m.tool_call_id === 'r2')
+      if (!done) return { toolCalls: [
+        { id: 'r1', name: 'Read', args: { file_path: 'a.txt' } },
+        { id: 'r2', name: 'Read', args: { file_path: 'b.txt' } },
+      ] }
+      return { content: '完成' }
+    })
+    fs.writeFileSync(path.join(workspace, 'a.txt'), 'A')
+    fs.writeFileSync(path.join(workspace, 'b.txt'), 'B')
+    host.startRun('s1', '并行读')
+    await waitFor(() => finished(host))
+    const proj = host.projection('s1')
+    expect(proj.toolCalls.get('r1')?.outcome).toBe('ok')
+    expect(proj.toolCalls.get('r2')?.outcome).toBe('ok')
+    // 同一批次的 tool.started 在一次 commit 中提交 → seq 相邻
+    const s1 = proj.events.find((e) => e.t === 'tool.started' && (e.payload as any).callId === 'r1')!
+    const s2 = proj.events.find((e) => e.t === 'tool.started' && (e.payload as any).callId === 'r2')!
+    expect(Math.abs(s1.seq - s2.seq)).toBe(1)
+  })
+
+  test('资源键不相交的写入并行；同路径写入顺序', async () => {
+    const { host, workspace } = setup((body) => {
+      const done = body.messages.some((m: any) => m.role === 'tool' && m.tool_call_id === 'w2')
+      if (!done) return { toolCalls: [
+        { id: 'w1', name: 'Write', args: { file_path: 'x.txt', content: 'X' } },
+        { id: 'w2', name: 'Write', args: { file_path: 'y.txt', content: 'Y' } },
+      ] }
+      const done2 = body.messages.some((m: any) => m.role === 'tool' && m.tool_call_id === 'w3')
+      if (!done2) return { toolCalls: [
+        { id: 'w3', name: 'Write', args: { file_path: 'x.txt', content: 'X2' } },
+        { id: 'w4', name: 'Write', args: { file_path: 'x.txt', content: 'X3' } },
+      ] }
+      return { content: '完成' }
+    })
+    host.startRun('s1', '写')
+    await waitFor(() => finished(host))
+    const proj = host.projection('s1')
+    expect(proj.toolCalls.get('w1')?.outcome).toBe('ok')
+    expect(proj.toolCalls.get('w2')?.outcome).toBe('ok')
+    const s1 = proj.events.find((e) => e.t === 'tool.started' && (e.payload as any).callId === 'w1')!
+    const s2 = proj.events.find((e) => e.t === 'tool.started' && (e.payload as any).callId === 'w2')!
+    expect(Math.abs(s1.seq - s2.seq)).toBe(1) // 不相交 → 同批
+    const s3 = proj.events.find((e) => e.t === 'tool.started' && (e.payload as any).callId === 'w3')!
+    const s4 = proj.events.find((e) => e.t === 'tool.started' && (e.payload as any).callId === 'w4')!
+    expect(Math.abs(s3.seq - s4.seq)).toBeGreaterThan(1) // 同路径 → 分批顺序
+    expect(fs.readFileSync(path.join(workspace, 'x.txt'), 'utf8')).toBe('X3')
   })
 })
