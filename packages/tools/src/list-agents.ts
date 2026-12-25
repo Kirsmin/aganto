@@ -15,9 +15,6 @@ export const listAgentsTool: ToolDef = {
   resourceKeys(): string[] {
     return []
   },
-  undoFor() {
-    return { kind: 'none', reason: '只读' } as const
-  },
   intentFor(argv: Args) {
     return { kind: 'none', resourceKeys: [], summary: `列出子代理（scope=${argv.scope ?? 'children'}）` }
   },

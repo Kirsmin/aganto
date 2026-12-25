@@ -19,9 +19,6 @@ export const readTool: ToolDef = {
   resourceKeys(argv: Args, ctx: ToolContext): string[] {
     return [absPath(ctx, argv.file_path)]
   },
-  undoFor() {
-    return { kind: 'none', reason: '只读' } as const
-  },
   intentFor(argv: Args, ctx: ToolContext) {
     const p = absPath(ctx, argv.file_path)
     return { kind: 'none', resourceKeys: [p], summary: `读取文件 ${p}` }

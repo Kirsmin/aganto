@@ -31,7 +31,7 @@ describe('Delete', () => {
     expect(text(r)).toContain('Deleted')
     expect(await exists(p)).toBe(false)
     expect(stub.blobs.size).toBeGreaterThan(0) // 前像已存
-    expect(await deleteTool.undoFor({}, ctx)).toEqual({ kind: 'restore', fidelity: 'exact' })
+    expect(deleteTool.destructiveFor?.({}, ctx)).toBe(true)
   })
 })
 
@@ -123,13 +123,9 @@ describe('TodoWrite', () => {
     expect(text(r)).toContain('Todos updated (3 items')
   })
 
-  test('undo none（状态展示，无副作用）', async () => {
+  test('无副作用：resourceKeys 为空', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
-    expect(await todoWriteTool.undoFor({ todos: [] }, ctx)).toEqual({
-      kind: 'none',
-      reason: '状态展示，无副作用',
-    })
     expect(todoWriteTool.resourceKeys({ todos: [] }, ctx)).toEqual([])
   })
 })

@@ -10,14 +10,10 @@ export const todoWriteTool: ToolDef = {
     'Record and update the session task list (todos). Returns a text confirmation; the host folds todos from events and the UI renders them. No filesystem side effects.',
   params: ToolParams.TodoWrite,
   version: TOOL_VERSION,
-  // CONTRACT §1：TodoWrite readonly=false，但 undo:none(reason:'状态展示，无副作用')
-  // → host 视为免审白名单（TodoWrite/expand/list_agents）
+  // 纯状态展示，无副作用 → host 免审白名单
   readonly: false,
   resourceKeys(): string[] {
     return []
-  },
-  undoFor() {
-    return { kind: 'none', reason: '状态展示，无副作用' } as const
   },
   intentFor(argv: Args) {
     const n = argv.todos?.length ?? 0

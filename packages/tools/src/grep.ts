@@ -30,6 +30,11 @@ export function grepBackend(): 'ripgrep' | 'system-grep' {
   return rgPath ? 'ripgrep' : 'system-grep'
 }
 
+/** 当前 rg 二进制路径（Glob 复用）；不可用返回 null */
+export function rgBinary(): string | null {
+  return rgPath
+}
+
 export const grepTool: ToolDef = {
   name: 'Grep',
   description:
@@ -39,9 +44,6 @@ export const grepTool: ToolDef = {
   readonly: true,
   resourceKeys(argv: Args, ctx: ToolContext): string[] {
     return [argv.path ? absPath(ctx, argv.path) : ctx.cwd]
-  },
-  undoFor() {
-    return { kind: 'none', reason: '只读' } as const
   },
   intentFor(argv: Args, ctx: ToolContext) {
     const base = argv.path ? absPath(ctx, argv.path) : ctx.cwd
@@ -67,8 +69,8 @@ export const grepTool: ToolDef = {
       if (target) cmd.push('--', target)
       // 无 path 时 rg 默认递归搜索 cwd
     } else {
-      // 降级：系统 grep -r（ERE），语义对齐 rg 常用子集
-      cmd.push('grep', '-rE')
+      // 降级：系统 grep -r（ERE），语义对齐 rg 常用子集；排除依赖/元数据目录
+      cmd.push('grep', '-rE', '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=.hg', '--exclude-dir=.svn')
       if (mode === 'files_with_matches') cmd.push('-l')
       else if (mode === 'count') cmd.push('-c')
       else cmd.push('-n')

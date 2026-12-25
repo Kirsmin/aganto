@@ -1,9 +1,10 @@
-// Aganto 工具插件契约类型（docs/CONTRACT.md 第 1 节，逐字实现）
+// Aganto 工具契约类型（docs/CONTRACT.md 第 1 节）
 // 共享类型从 @aganto/schema 导入，禁止手写重复类型。
-import type { UndoCapability, ToolIntent } from '@aganto/schema'
+// Undo 机制已移除：以 readonly/destructive 表达审批语义。
+import type { ToolIntent } from '@aganto/schema'
 import type { ZodType } from 'zod'
 
-export type { UndoCapability, ToolIntent }
+export type { ToolIntent }
 
 export interface ToolResultValue {
   content: string | { blobRef: string; size: number; preview: string; truncated: true }
@@ -25,7 +26,7 @@ export interface FileOpMeta {
 export interface FsJournalService {
   // 原子写：读前像 hash → 同目录 temp → fsync → chmod → rename → fsync 目录
   writeFile(path: string, content: string): Promise<FileOpMeta>
-  deleteFile(path: string): Promise<FileOpMeta> // 前像落 blob
+  deleteFile(path: string): Promise<FileOpMeta> // 前像落 blob（diff/对账用）
   moveFile(src: string, dst: string): Promise<FileOpMeta>
 }
 
@@ -48,8 +49,13 @@ export interface SubagentService {
   }>
 }
 
+export interface JobInfo { jobId: string; command: string; done: boolean; exitCode: number | null }
+
 export interface JobService {
   start(command: string, cwd: string, timeoutSec: number): Promise<{ jobId: string; preview: string }>
+  output(jobId: string, offset?: number): { output: string; total: number; done: boolean; exitCode: number | null; command: string; nextOffset: number }
+  kill(jobId: string): { ok: boolean; alreadyDone: boolean }
+  list(): JobInfo[]
 }
 
 export interface ToolContext {
@@ -74,10 +80,11 @@ export interface ToolDef {
   name: string
   description: string // 给模型看的英文描述
   params: ZodType // 从 @aganto/schema ToolParams 取
-  version: string // '1'
-  readonly: boolean // 只读免审
-  resourceKeys(argv: any, ctx: ToolContext): string[] // 绝对路径；Bash → ['unknown']
-  undoFor(argv: any, ctx: ToolContext): UndoCapability | Promise<UndoCapability>
+  version: string
+  readonly: boolean // 静态只读（免审 + 可并行）
+  readonlyFor?(argv: any, ctx: ToolContext): boolean // 按参数判定的只读（如 git status）
+  destructiveFor?(argv: any, ctx: ToolContext): boolean // 不可逆操作（auto 档人审）
+  resourceKeys(argv: any, ctx: ToolContext): string[] // 绝对路径；无法静态分析时 best-effort
   intentFor(argv: any, ctx: ToolContext): ToolIntent
   execute(argv: any, ctx: ToolContext): Promise<ToolResultValue>
 }

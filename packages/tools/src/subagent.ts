@@ -16,9 +16,6 @@ export const subagentTool: ToolDef = {
   resourceKeys(): string[] {
     return []
   },
-  undoFor() {
-    return { kind: 'none', reason: '子会话生命周期与副作用由 host/子会话权限门管理，本调用不可逆' } as const
-  },
   intentFor(argv: Args) {
     return {
       kind: 'none',

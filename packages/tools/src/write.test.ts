@@ -30,12 +30,11 @@ describe('Write', () => {
     expect(await fs.readFile(p, 'utf8')).toBe('new')
   })
 
-  test('intentFor kind=write-file，undoFor restore/exact', async () => {
+  test('intentFor kind=write-file', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
     const intent = writeTool.intentFor({ file_path: 'a.txt', content: '12345' }, ctx)
     expect(intent.kind).toBe('write-file')
     expect(intent.resourceKeys).toEqual([path.join(dir, 'a.txt')])
-    expect(await writeTool.undoFor({}, ctx)).toEqual({ kind: 'restore', fidelity: 'exact' })
   })
 })

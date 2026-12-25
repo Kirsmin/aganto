@@ -8,15 +8,15 @@ type Args = z.infer<typeof ToolParams.Delete>
 export const deleteTool: ToolDef = {
   name: 'Delete',
   description:
-    'Delete a file via the journalled fs service (pre-image is stored in a blob first, so the delete is exactly restorable through undo).',
+    'Delete a file permanently (the pre-image is journalled for diff/audit only). Destructive: requires user approval in auto mode.',
   params: ToolParams.Delete,
   version: TOOL_VERSION,
   readonly: false,
+  destructiveFor() {
+    return true
+  },
   resourceKeys(argv: Args, ctx: ToolContext): string[] {
     return [absPath(ctx, argv.file_path)]
-  },
-  undoFor() {
-    return { kind: 'restore', fidelity: 'exact' } as const
   },
   intentFor(argv: Args, ctx: ToolContext) {
     const p = absPath(ctx, argv.file_path)

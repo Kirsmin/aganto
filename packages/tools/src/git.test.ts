@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
-import { gitTool, undoForGitOp } from './git.js'
+import { gitTool } from './git.js'
 import { gitSync, initGitRepo, makeCtx, makeTmpDir } from './testutil.js'
 
 function text(v: any): string {
@@ -96,7 +96,7 @@ describe('git', () => {
     expect(await fs.readFile(path.join(dir, 'a.txt'), 'utf8')).toBe('modified\n')
   })
 
-  test('restore：撤销工作区改动；undoFor → none(不可逆)', async () => {
+  test('restore：丢弃工作区改动（destructive）', async () => {
     const dir = await makeTmpDir()
     await initGitRepo(dir)
     await fs.writeFile(path.join(dir, 'a.txt'), 'a\n')
@@ -123,15 +123,28 @@ describe('git', () => {
     expect(r3.isError).toBe(true)
   })
 
-  test('undoFor 映射与 resourceKeys', async () => {
+  test('readonlyFor/destructiveFor 分类与 resourceKeys', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
-    expect(undoForGitOp('status')).toEqual({ kind: 'none', reason: '只读' })
-    expect(undoForGitOp('commit')).toEqual({ kind: 'restore', fidelity: 'exact' })
-    expect(undoForGitOp('switch')).toEqual({ kind: 'compensate', fidelity: 'semantic', requiresConfirm: true })
-    expect(undoForGitOp('restore')).toEqual({ kind: 'none', reason: 'git restore 丢弃工作区改动不可逆' })
+    expect(gitTool.readonlyFor?.({ op: 'status' }, ctx)).toBe(true)
+    expect(gitTool.readonlyFor?.({ op: 'commit' }, ctx)).toBe(false)
+    expect(gitTool.destructiveFor?.({ op: 'restore' }, ctx)).toBe(true)
+    expect(gitTool.destructiveFor?.({ op: 'commit' }, ctx)).toBe(false)
+    expect(gitTool.intentFor({ op: 'push' }, ctx).kind).toBe('network')
     expect(gitTool.resourceKeys({ op: 'diff', paths: ['x/y.txt'] }, ctx)).toEqual([path.join(dir, 'x/y.txt')])
-    expect(gitTool.resourceKeys({ op: 'commit' }, ctx)).toEqual([path.join(dir, '.git'), 'unknown'])
+    expect(gitTool.resourceKeys({ op: 'commit' }, ctx)).toEqual([path.join(dir, '.git'), dir])
     expect(gitTool.resourceKeys({ op: 'log' }, ctx)).toEqual([path.join(dir, '.git')])
+  })
+
+  test('switch -c：创建并切换新分支', async () => {
+    const dir = await makeTmpDir()
+    await initGitRepo(dir)
+    await fs.writeFile(path.join(dir, 'a.txt'), 'a\n')
+    gitSync(['add', '.'], dir)
+    gitSync(['commit', '-m', 'c1'], dir)
+    const { ctx } = makeCtx(dir)
+    const r = await gitTool.execute({ op: 'switch', name: 'dev', create: true }, ctx)
+    expect(r.isError).toBeFalsy()
+    expect(gitSync(['rev-parse', '--abbrev-ref', 'HEAD'], dir).stdout.trim()).toBe('dev')
   })
 })

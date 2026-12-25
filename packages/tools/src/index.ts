@@ -1,4 +1,4 @@
-// @aganto/tools —— Aganto 14 个内置工具
+// @aganto/tools —— Aganto 18 个内置工具
 export type {
   ToolDef,
   ToolContext,
@@ -7,16 +7,18 @@ export type {
   FileOpMeta,
   SubagentService,
   JobService,
-  UndoCapability,
+  JobInfo,
   ToolIntent,
 } from './types.js'
 
 export { inlineOrBlob, INLINE_LIMIT, PREVIEW_LIMIT } from './util.js'
-export { grepBackend, setRgPath } from './grep.js'
+export { grepBackend, setRgPath, rgBinary } from './grep.js'
+export { bashResourceKeys } from './bash.js'
 
 import type { ToolDef } from './types.js'
 import { readTool } from './read.js'
 import { editTool } from './edit.js'
+import { multiEditTool } from './multi-edit.js'
 import { writeTool } from './write.js'
 import { globTool } from './glob.js'
 import { grepTool } from './grep.js'
@@ -29,10 +31,14 @@ import { expandTool } from './expand.js'
 import { subagentTool } from './subagent.js'
 import { sendMessageTool } from './send-message.js'
 import { listAgentsTool } from './list-agents.js'
+import { jobOutputTool } from './job-output.js'
+import { jobKillTool } from './job-kill.js'
+import { webFetchTool } from './web-fetch.js'
 
 export {
   readTool,
   editTool,
+  multiEditTool,
   writeTool,
   globTool,
   grepTool,
@@ -45,13 +51,17 @@ export {
   subagentTool,
   sendMessageTool,
   listAgentsTool,
+  jobOutputTool,
+  jobKillTool,
+  webFetchTool,
 }
 
-/** 14 个内置工具（顺序即注册顺序） */
+/** 18 个内置工具（顺序即注册顺序） */
 export function createBuiltinTools(): ToolDef[] {
   return [
     readTool,
     editTool,
+    multiEditTool,
     writeTool,
     globTool,
     grepTool,
@@ -64,5 +74,8 @@ export function createBuiltinTools(): ToolDef[] {
     subagentTool,
     sendMessageTool,
     listAgentsTool,
+    jobOutputTool,
+    jobKillTool,
+    webFetchTool,
   ]
 }

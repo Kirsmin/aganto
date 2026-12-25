@@ -99,6 +99,20 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
       stub.jobs.push({ command, cwd: jobCwd, timeoutSec })
       return { jobId: `job_${stub.jobs.length}`, preview: `(running) ${command}` }
     },
+    output(jobId, offset = 0) {
+      const i = Number(jobId.replace('job_', '')) - 1
+      const j = stub.jobs[i]
+      if (!j) throw new Error(`no such job ${jobId}`)
+      return { output: `(stub output) ${j.command}`.slice(offset), total: `(stub output) ${j.command}`.length, done: true, exitCode: 0, command: j.command, nextOffset: `(stub output) ${j.command}`.length }
+    },
+    kill(jobId) {
+      const i = Number(jobId.replace('job_', '')) - 1
+      if (!stub.jobs[i]) throw new Error(`no such job ${jobId}`)
+      return { ok: true, alreadyDone: true }
+    },
+    list() {
+      return stub.jobs.map((j, i) => ({ jobId: `job_${i + 1}`, command: j.command, done: true, exitCode: 0 }))
+    },
   }
   const ctx: ToolContext = {
     sessionId: 'sess_test',

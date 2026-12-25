@@ -17,9 +17,6 @@ export const writeTool: ToolDef = {
   resourceKeys(argv: Args, ctx: ToolContext): string[] {
     return [absPath(ctx, argv.file_path)]
   },
-  undoFor() {
-    return { kind: 'restore', fidelity: 'exact' } as const
-  },
   intentFor(argv: Args, ctx: ToolContext) {
     const p = absPath(ctx, argv.file_path)
     return { kind: 'write-file', resourceKeys: [p], summary: `写入文件 ${p}（${Buffer.byteLength(argv.content)} 字节）` }

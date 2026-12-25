@@ -9,15 +9,12 @@ type Args = z.infer<typeof ToolParams.Move>
 export const moveTool: ToolDef = {
   name: 'Move',
   description:
-    'Move/rename a file via the journalled fs service (pre-image recorded; exactly restorable through undo). Refuses to overwrite an existing destination.',
+    'Move/rename a file via the journalled fs service (pre-image recorded for diff/audit). Refuses to overwrite an existing destination.',
   params: ToolParams.Move,
   version: TOOL_VERSION,
   readonly: false,
   resourceKeys(argv: Args, ctx: ToolContext): string[] {
     return [absPath(ctx, argv.source), absPath(ctx, argv.destination)]
-  },
-  undoFor() {
-    return { kind: 'restore', fidelity: 'exact' } as const
   },
   intentFor(argv: Args, ctx: ToolContext) {
     const src = absPath(ctx, argv.source)
