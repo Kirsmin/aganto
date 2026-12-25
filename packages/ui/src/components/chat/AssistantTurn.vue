@@ -10,7 +10,7 @@ import Markdown from '../Markdown.vue'
 import { copyTextSafe } from '../../clipboard'
 
 const props = defineProps<{ turn: AssistantTurn }>()
-const emit = defineEmits<{ fork: [seq: number]; retry: [] }>()
+const emit = defineEmits<{ fork: [seq: number]; retry: []; undo: [runId: string] }>()
 
 const open = ref(false)
 const copied = ref(false)
@@ -102,6 +102,9 @@ const showUsage = computed(() => props.turn.usage.inputTokens > 0 || props.turn.
         </button>
         <button class="a-cpbtn" type="button" title="从此处分支" @click="emit('fork', turn.lastSeq)">
           <Icon name="git-fork" size="sm" />
+        </button>
+        <button v-if="turn.runId" class="a-cpbtn" type="button" title="撤销本回合文件修改（校验 hash，冲突拒绝）" @click="emit('undo', turn.runId)">
+          <Icon name="undo" size="sm" />
         </button>
         <span v-if="showUsage" class="a-usage mono">↑{{ fmtTok(turn.usage.inputTokens) }} ↓{{ fmtTok(turn.usage.outputTokens) }}</span>
         <span class="a-time">{{ hhmm(turn.createdMs) }}</span>

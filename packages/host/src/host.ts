@@ -887,6 +887,80 @@ export class Host {
     return { path: intent.path, diff: diffText(pre, post, intent.path), pre, post }
   }
 
+  // ---------- 回合级撤销（Checkpoints：基于 journal pre/post blob；仅 Write/Edit/MultiEdit/Delete/Move） ----------
+  undoRun(sessionId: string, opts: { runId?: string } = {}): {
+    ok: boolean; restored: number; skipped: string[]; error?: string; conflicts?: string[]
+  } {
+    const rt = this.runtime(sessionId)
+    if (rt.activeRun) return { ok: false, restored: 0, skipped: [], error: '运行中无法撤销本回合' }
+    const proj = this.projection(sessionId)
+    const run = opts.runId ? proj.runs.find((r) => r.runId === opts.runId) : proj.runs[proj.runs.length - 1]
+    if (!run) return { ok: false, restored: 0, skipped: [], error: '没有可撤销的回合' }
+    // 该回合的工具调用（按执行顺序）
+    const callIds: string[] = []
+    for (const e of proj.events) {
+      if (e.t === 'tool.started' && e.runId === run.runId && !callIds.includes(e.payload.callId)) callIds.push(e.payload.callId)
+    }
+    const undoable = new Set(['Write', 'Edit', 'MultiEdit', 'Delete', 'Move'])
+    const calls = callIds.map((id) => proj.toolCalls.get(id)).filter((tc): tc is NonNullable<typeof tc> => !!tc && undoable.has(tc.tool) && tc.outcome === 'ok')
+    if (!calls.length) return { ok: false, restored: 0, skipped: [], error: '该回合没有可撤销的文件修改' }
+
+    interface Action { path: string; exists: boolean; restore: string | null } // restore=null → 删除
+    const actions: Action[] = []
+    const conflicts: string[] = []
+    const seen = new Set<string>()
+    // 逆序处理调用（后一次写入先回滚），每个路径只处理第一次（最新状态）
+    for (const tc of [...calls].reverse()) {
+      const entries = this.store.journalForCall(tc.callId).filter((j) => j.sessionId === sessionId)
+      const intents = entries.filter((j) => j.kind === 'intent')
+      const results = entries.filter((j) => j.kind === 'result')
+      const paths = [...new Set([...intents.map((i) => i.path), ...results.map((r) => r.path)])]
+      for (const p of paths) {
+        if (seen.has(p)) continue
+        seen.add(p)
+        const intent = intents.find((i) => i.path === p)
+        const result = results.find((r) => r.path === p)
+        let curExists = false
+        let curHash: string | null = null
+        try {
+          if (fs.existsSync(p) && fs.statSync(p).isFile()) { curHash = hashBytes(fs.readFileSync(p)); curExists = true }
+        } catch { curExists = false }
+        // 校验当前文件仍是该回合写入后的状态：result.postHash（null=应已删除）；无 result 的 Move 源路径应不存在
+        const expectedHash = result ? (result.postHash ?? null) : null
+        if (expectedHash === null) {
+          if (curExists) { conflicts.push(`${p}（应不存在，但当前存在）`); continue }
+        } else if (!curExists || curHash !== expectedHash) {
+          conflicts.push(`${p}（当前内容与该回合写入后的 hash 不一致）`)
+          continue
+        }
+        // 还原到 intent 前像：有 preBlobRef → 写回；existed=false 或 deleted → 删除
+        const pre = intent?.preBlobRef ? this.store.blobGet(intent.preBlobRef) : null
+        const expectedPreExists = intent ? (intent.existed === true || !!intent.preBlobRef) : false
+        const restore = expectedPreExists ? (pre ?? '') : null
+        actions.push({ path: p, exists: curExists, restore })
+      }
+    }
+    if (conflicts.length) return { ok: false, restored: 0, skipped: [], error: '冲突：文件已变化，拒绝撤销', conflicts }
+    // 两阶段：全部校验通过后统一应用
+    let restored = 0
+    for (const a of actions) {
+      try {
+        if (a.restore === null) {
+          if (fs.existsSync(a.path)) fs.unlinkSync(a.path)
+        } else {
+          fs.mkdirSync(path.dirname(a.path), { recursive: true })
+          const tmp = `${a.path}.aganto-undo-${process.pid}-${Date.now()}`
+          fs.writeFileSync(tmp, a.restore)
+          fs.renameSync(tmp, a.path)
+        }
+        restored++
+      } catch (e: any) {
+        return { ok: false, restored, skipped: actions.filter((x) => x.path !== a.path).map((x) => x.path), error: `还原失败 ${a.path}: ${e?.message ?? e}` }
+      }
+    }
+    return { ok: true, restored, skipped: [] }
+  }
+
   // ---------- 崩溃恢复 ----------
   recoverOnStartup() {
     const autoResume = this.config.settings.recovery.autoResume

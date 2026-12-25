@@ -95,6 +95,7 @@ export const api = {
   killJob: (id: string) => req('POST', `/api/jobs/${encodeURIComponent(id)}/kill`),
 
   compact: (sessionId: string) => req('POST', `/api/compact/${encodeURIComponent(sessionId)}`),
+  undoRun: (sessionId: string, runId?: string) => req('POST', '/api/checkpoint/undo', { sessionId, ...(runId ? { runId } : {}) }),
   ctxEdit: (body: any) => req('POST', '/api/ctxedit', body),
   ctxEditMany: (sessionId: string, ops: any[]) => req('POST', '/api/ctxedit', { sessionId, ops }),
   resumeQueue: (sessionId: string) => req('POST', `/api/session/${encodeURIComponent(sessionId)}/queue/resume`),

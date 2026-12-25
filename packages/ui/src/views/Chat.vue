@@ -191,6 +191,25 @@ async function sendQueueNow(id: string) {
   finally { sendingQueueId.value = '' }
 }
 
+// ---------- 撤销本回合文件修改（Checkpoints：基于 journal pre/post blob，冲突拒绝）----------
+async function undoRun(runId: string) {
+  if (!store.sessionId) return
+  try {
+    const r = await api.undoRun(store.sessionId, runId)
+    if (r?.ok) { toast(`已撤销该回合的文件修改（${r.restored} 个文件）`); refreshContextEstimate() }
+    else toast(r?.error || '撤销失败', true)
+  } catch (e: any) { toast('撤销失败：' + e.message, true) }
+}
+async function undoLastRun() {
+  kebab.value = false
+  if (!store.sessionId) return
+  try {
+    const r = await api.undoRun(store.sessionId)
+    if (r?.ok) { toast(`已撤销最近回合的文件修改（${r.restored} 个文件）`); refreshContextEstimate() }
+    else toast(r?.error || '撤销失败', true)
+  } catch (e: any) { toast('撤销失败：' + e.message, true) }
+}
+
 // ---------- 重试（以失败回合自己的用户消息为界，而不是全 session 最后一条用户文本）----------
 async function retryTurn(turn: AssistantTurnType) {
   if (!store.sessionId) return
@@ -475,6 +494,7 @@ onUnmounted(() => {
               <button class="menu-item" type="button" @click="kebab = false; store.modal = 'context'"><Icon class="mi-icon" name="layers" size="sm" />上下文裁切</button>
               <button class="menu-item" type="button" @click="kebab = false; forkLatest()"><Icon class="mi-icon" name="git-fork" size="sm" />从最新处分叉会话</button>
               <button class="menu-item" type="button" @click="kebab = false; forkLatest('worktree')"><Icon class="mi-icon" name="git-fork" size="sm" />分叉会话（worktree 隔离）</button>
+              <button class="menu-item" type="button" @click="undoLastRun"><Icon class="mi-icon" name="undo" size="sm" />撤销最近回合的文件修改</button>
               <div class="menu-sep"></div>
               <button class="menu-item" type="button" @click="copyAll"><Icon class="mi-icon" name="copy" size="sm" />复制全部对话为 Markdown</button>
               <SessionExportMenuItem :session-id="store.sessionId" side="left" @done="kebab = false" />
@@ -530,7 +550,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" @fork="fork" @retry="retryTurn(item as AssistantTurnType)" />
+              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" @fork="fork" @retry="retryTurn(item as AssistantTurnType)" @undo="undoRun" />
 
               <BlockList
                 v-else-if="item.kind === 'cue'"
