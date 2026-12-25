@@ -84,6 +84,7 @@ export class Host {
   config: Config
   supervisor: PluginSupervisor
   runtimes = new Map<string, Runtime>()
+  deletedSessions = new Set<string>()
   listeners = new Set<(msg: WsServer) => void>()
   settleWaiters = new Map<string, ((r: { stopReason: string; finalText: string }) => void)[]>()
   jobs = new Map<string, Job>()
@@ -150,7 +151,9 @@ export class Host {
 
   commit(events: NewEvent[], journal: JournalEntry[] = []): Event[] {
     if (this.closed) return []
-    const { events: committed } = this.store.commit(events, journal)
+    const alive = this.deletedSessions.size ? events.filter((e) => !this.deletedSessions.has(e.sessionId)) : events
+    if (!alive.length) return []
+    const { events: committed } = this.store.commit(alive, journal)
     const bySession = new Map<string, Event[]>()
     for (const e of committed) {
       const list = bySession.get(e.sessionId) ?? []
@@ -168,6 +171,7 @@ export class Host {
   }
 
   runtime(sessionId: string): Runtime {
+    if (this.deletedSessions.has(sessionId)) throw new Error(`未知 session ${sessionId}`)
     let rt = this.runtimes.get(sessionId)
     if (!rt) {
       const header = this.store.getSession(sessionId)
@@ -183,7 +187,7 @@ export class Host {
   }
 
   projection(sessionId: string): SessionProjection {
-    if (this.closed) return emptyProjection()
+    if (this.closed || this.deletedSessions.has(sessionId)) return emptyProjection()
     const rt = this.runtime(sessionId)
     if (!rt.folder) {
       rt.folder = new Folder()
@@ -308,9 +312,56 @@ export class Host {
   isDescendant(s: SessionHeader, ancestorId: string): boolean { return this.agentTree.isDescendant(s, ancestorId) }
   retire(sessionId: string, reason: string) { this.agentTree.retire(sessionId, reason) }
 
+  /** 恢复已归档会话：清除 retiredAt，广播元信息并允许继续对话 */
+  restoreSession(sessionId: string): SessionHeader {
+    const header = this.store.getSession(sessionId)
+    if (!header) throw new Error('未知 session')
+    header.retiredAt = null
+    this.store.putSession(header)
+    const rt = this.runtimes.get(sessionId)
+    if (rt) rt.header = header
+    this.broadcast({ type: 'session', sessionId, name: header.name, retiredAt: null })
+    return header
+  }
+
+  /** 永久删除会话及其所有子孙会话、事件、journal、队列与授权 */
+  deleteSession(sessionId: string): string[] {
+    const root = this.store.getSession(sessionId)
+    if (!root) throw new Error('未知 session')
+    const all = this.store.listSessions(root.projectId)
+    const ids: string[] = []
+    const walk = (id: string) => {
+      if (ids.includes(id)) return
+      ids.push(id)
+      for (const s of all) if (s.parentSession === id) walk(s.id)
+    }
+    walk(sessionId)
+
+    // 先打墓碑，阻止运行中回调再写入孤儿事件
+    for (const id of ids) this.deletedSessions.add(id)
+    for (const id of ids) {
+      const rt = this.runtimes.get(id)
+      if (rt?.activeRun) {
+        try { rt.activeRun.abort.abort() } catch {}
+        rt.activeRun = null
+      }
+      const waiters = this.settleWaiters.get(id)
+      if (waiters?.length) {
+        this.settleWaiters.delete(id)
+        for (const w of waiters) { try { w({ stopReason: 'aborted', finalText: '会话已删除' }) } catch {} }
+      }
+      this.runtimes.delete(id)
+    }
+    this.store.deleteSessions(ids)
+    for (const id of ids) this.broadcast({ type: 'session', sessionId: id, deleted: true })
+    this.broadcastQueue(root.projectId)
+    return ids
+  }
+
   // ---------- 队列与运行入口 ----------
   enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string, attachmentsIn?: UserAttachment[]): { runId?: string; queued?: QueueItem } {
     const rt = this.runtime(sessionId)
+    if (rt.header.retiredAt || this.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
     const attachments = this.runLoop.prepareAttachments(attachmentsIn)
     if (mode === 'abort-insert' && rt.activeRun) {
       // 打断后由 drainQueue 优先启动，避免与队列推进竞态
@@ -347,9 +398,9 @@ export class Host {
   // 说明：队列与 pendingInsert 中的附件已在入队时校验/补齐文本；startRun 再校验一次兜底
 
   drainQueue(sessionId: string) {
-    if (this.closed) return
+    if (this.closed || this.deletedSessions.has(sessionId)) return
     const rt = this.runtime(sessionId)
-    if (rt.activeRun) return
+    if (rt.activeRun || rt.header.retiredAt) return
     // abort-insert / 硬停后补发：最高优先
     if (rt.pendingInsert) {
       const p = rt.pendingInsert
@@ -385,6 +436,7 @@ export class Host {
   /** 投递：空闲即启动；运行中注入 Step 边界 */
   deliver(sessionId: string, text: string, source: Injection['source'], from?: string, causationId?: string) {
     const rt = this.runtime(sessionId)
+    if (rt.header.retiredAt) throw new Error('会话已归档，请先恢复会话')
     if (rt.activeRun) {
       rt.injections.push({ text, source, from, causationId })
     } else {
@@ -392,16 +444,17 @@ export class Host {
     }
   }
 
-  // ---------- 分叉 / 回放 ----------
+  // ---------- 分叉 ----------
   fork(sessionId: string, fromSeq: number): { newSessionId: string } {
     const src = this.store.getSession(sessionId)!
     const events = this.store.sessionEvents(sessionId).filter((e) => e.seq <= fromSeq)
     const newSessionId = newId('s')
     const branchId = newId('br')
-    const baseName = isUntitledSessionName(src.name) ? '会话' : (src.name.split('/').pop() || '会话')
+    const baseName = isUntitledSessionName(src.name) ? '会话' : (src.name.split('/').pop() || '会话').split('-fork-')[0]
+    const shortBr = branchId.replace(/^br_/, '').slice(0, 4)
     const header: SessionHeader = {
       ...src, id: newSessionId, parentSession: null, origin: 'fork', delegationDepth: 0,
-      isSeeded: true, name: `${baseName}-fork-${branchId.slice(0, 4)}`, branchId, createdAt: Date.now(), retiredAt: null,
+      isSeeded: true, name: `${baseName}-fork-${shortBr}`, branchId, createdAt: Date.now(), retiredAt: null,
     }
     this.store.putSession(header)
     const copies: NewEvent[] = events.map((e) => ({
@@ -414,26 +467,6 @@ export class Host {
     })
     this.commit(copies)
     return { newSessionId }
-  }
-
-  replay(sessionId: string): { steps: { request: any; response: any; tools: { started: any; finished: any }[] }[] } {
-    const events = this.store.sessionEvents(sessionId)
-    const steps: { request: any; response: any; tools: { started: any; finished: any }[] }[] = []
-    let cur: { request: any; response: any; tools: { started: any; finished: any }[] } | null = null
-    const byCall = new Map<string, { started: any; finished: any }>()
-    for (const e of events) {
-      if (e.t === 'llm.request') { cur = { request: e.payload, response: null, tools: [] }; steps.push(cur) }
-      else if (e.t === 'llm.response' && cur) cur.response = e.payload
-      else if (e.t === 'tool.started') {
-        const t = { started: e.payload, finished: null }
-        byCall.set(e.payload.callId, t)
-        cur?.tools.push(t)
-      } else if (e.t === 'tool.finished') {
-        const t = byCall.get(e.payload.callId)
-        if (t) t.finished = e.payload
-      }
-    }
-    return { steps }
   }
 
   diff(sessionId: string, callId: string): { path: string; diff: string; pre: string; post: string } | null {

@@ -41,13 +41,16 @@ export const api = {
   createProject: (path: string) => req('POST', '/api/projects', { path }),
   createSession: (projectId: string, profileId: string, name?: string) =>
     req('POST', '/api/sessions', { projectId, profileId, name }),
-  sessions: (projectId: string) => req('GET', `/api/sessions?projectId=${encodeURIComponent(projectId)}`),
+  sessions: (projectId?: string) =>
+    req('GET', projectId ? `/api/sessions?projectId=${encodeURIComponent(projectId)}` : '/api/sessions'),
   sessionState: (id: string, cursor = 0, tail?: number) =>
     req('GET', `/api/session/${encodeURIComponent(id)}?cursor=${cursor}${tail ? `&tail=${tail}` : ''}`),
   sessionEventsBefore: (id: string, before: number, limit: number) =>
     req('GET', `/api/session/${encodeURIComponent(id)}?before=${before}&limit=${limit}`),
   grant: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/grant`),
   retire: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/retire`),
+  restore: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/restore`),
+  deleteSession: (id: string) => req('DELETE', `/api/session/${encodeURIComponent(id)}`),
   renameSession: (id: string, name: string) => req('PATCH', `/api/session/${encodeURIComponent(id)}`, { name }),
 
   // 输入框附件上传（图片/文档统一走 blob CAS）
@@ -67,7 +70,7 @@ export const api = {
     sessionId: string; text: string; mode: 'queue' | 'insert' | 'abort-insert'
     providerIdOverride?: string; attachments?: UserAttachment[]
   }) => req('POST', '/api/run', body),
-  interrupt: (body: { sessionId: string; level: 'soft' | 'hard' | 'rewind'; text?: string }) =>
+  interrupt: (body: { sessionId: string; level: 'soft' | 'hard'; text?: string }) =>
     req('POST', '/api/interrupt', body),
   patchQueue: (id: string, text: string) => req('PATCH', `/api/queue/${encodeURIComponent(id)}`, { text }),
   deleteQueue: (id: string) => req('DELETE', `/api/queue/${encodeURIComponent(id)}`),
@@ -91,7 +94,6 @@ export const api = {
   context: (sessionId: string) => req('GET', `/api/context/${encodeURIComponent(sessionId)}`),
   ctxQuote: (body: { sessionId: string; ops: any[] }) => req('POST', '/api/ctx/quote', body),
   fork: (sessionId: string, fromSeq: number) => req('POST', '/api/fork', { sessionId, fromSeq }),
-  replay: (sessionId: string) => req('GET', `/api/replay/${encodeURIComponent(sessionId)}`),
 
   getSettings: () => req('GET', '/api/settings'),
   putSettings: (settings: any) => req('PUT', '/api/settings', settings),

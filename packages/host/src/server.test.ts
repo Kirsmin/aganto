@@ -279,4 +279,118 @@ describe('附件上传 API 与会话命名', () => {
     expect(host.store.getSession('s1')?.name).toBe('新标题')
     expect((await fetch(`${base}/api/session/s1`, { method: 'PATCH', headers, body: JSON.stringify({ name: '   ' }) })).status).toBe(400)
   })
+
+  test('归档→恢复→删除生命周期；归档阻断发送；删除清理事件与授权并级联子会话', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const headers = { cookie, 'content-type': 'application/json' }
+    host.store.grant(host.store.deviceList()[0].id, 's1')
+    host.commit([{ t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: 'hi', source: 'user' } }])
+    host.store.putSession({
+      id: 'child1', projectId: 'p1', cwd: '/tmp', parentSession: 's1', origin: 'spawn', delegationDepth: 1,
+      isSeeded: false, profileId: 'default', name: 'agent-1', branchId: 'main', createdAt: Date.now(),
+    })
+
+    // 归档
+    expect((await fetch(`${base}/api/session/s1/retire`, { method: 'POST', headers })).status).toBe(200)
+    expect(host.store.getSession('s1')?.retiredAt).toBeGreaterThan(0)
+    // 归档后不能发送消息
+    expect((await fetch(`${base}/api/run`, { method: 'POST', headers, body: JSON.stringify({ sessionId: 's1', text: 'x', mode: 'queue' }) })).status).toBe(400)
+
+    // 恢复
+    const rr = await fetch(`${base}/api/session/s1/restore`, { method: 'POST', headers })
+    expect(rr.status).toBe(200)
+    expect(host.store.getSession('s1')?.retiredAt).toBeNull()
+
+    // 再归档后删除（无授权的新设备不可删）
+    await fetch(`${base}/api/session/s1/retire`, { method: 'POST', headers })
+    const token2 = new Auth(host.store).newBootstrapToken()
+    const cookie2 = await bootstrap(base, token2)
+    expect((await fetch(`${base}/api/session/s1`, { method: 'DELETE', headers: { cookie: cookie2 } })).status).toBe(403)
+
+    const dr = await fetch(`${base}/api/session/s1`, { method: 'DELETE', headers })
+    expect(dr.status).toBe(200)
+    expect(host.store.getSession('s1')).toBeNull()
+    expect(host.store.getSession('child1')).toBeNull()
+    expect(host.store.sessionEvents('s1')).toEqual([])
+    expect((await fetch(`${base}/api/session/s1`, { headers })).status).toBe(403)
+    // 删除后运行态访问返回空投影而非抛错
+    expect(host.projection('s1').events).toEqual([])
+  })
+
+  test('WS 订阅 sessionIds=[] 时不回传其它会话事件；订阅具体会话只回该会话', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    host.store.grant(host.store.deviceList()[0].id, 's1')
+    host.store.grant(host.store.deviceList()[0].id, 's2')
+    host.store.putSession({
+      id: 's2', projectId: 'p1', cwd: '/tmp', parentSession: null, origin: 'user', delegationDepth: 0,
+      isSeeded: false, profileId: 'default', name: '', branchId: 'main', createdAt: Date.now(),
+    })
+    host.commit([
+      { t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: 'from s1', source: 'user' } },
+      { t: 'user.msg', projectId: 'p1', sessionId: 's2', payload: { text: 'from s2', source: 'user' } },
+    ])
+    const ws = new WebSocket(`ws${base.slice(4)}/ws`, { headers: { cookie } } as any)
+    const got: any[] = []
+    ws.onmessage = (e) => got.push(JSON.parse(String(e.data)))
+    await waitFor(() => got.some((m) => m.type === 'hello'))
+    // 空订阅：不回传任何会话事件
+    ws.send(JSON.stringify({ type: 'subscribe', cursor: 0, sessionIds: [] }))
+    await new Promise((r) => setTimeout(r, 120))
+    expect(got.filter((m) => m.type === 'events')).toEqual([])
+    // 订阅 s2：只回 s2 的事件
+    ws.send(JSON.stringify({ type: 'subscribe', cursor: 0, sessionIds: ['s2'] }))
+    await waitFor(() => got.some((m) => m.type === 'events'))
+    const evs = got.filter((m) => m.type === 'events').flatMap((m) => m.events)
+    expect(evs.length).toBe(1)
+    expect(evs[0].sessionId).toBe('s2')
+    ws.close()
+  })
+
+  test('上下文接口返回角色/完整文本/工具摘要字段；报价差值基于完整渲染管道', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const headers = { cookie, 'content-type': 'application/json' }
+    host.store.grant(host.store.deviceList()[0].id, 's1')
+    const longText = '详细内容'.repeat(100)
+    host.commit([
+      { t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: '请读取文件', source: 'user' } },
+      { t: 'llm.response', projectId: 'p1', sessionId: 's1', payload: { raw: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{"file_path":"a.txt"}' } }] }, usage: { inputTokens: 10, outputTokens: 5 }, stopReason: 'tool_calls' } },
+      { t: 'tool.started', projectId: 'p1', sessionId: 's1', payload: { callId: 'c1', tool: 'Read', toolVersion: '1', argv: { file_path: 'a.txt' }, resourceKeys: [], intent: { kind: 'none', resourceKeys: [], summary: '' } } },
+      { t: 'tool.finished', projectId: 'p1', sessionId: 's1', payload: { callId: 'c1', outcome: 'ok', result: longText } },
+    ])
+    const ctx = await (await fetch(`${base}/api/context/s1`, { headers })).json()
+    expect(ctx.items.length).toBe(3)
+    expect(ctx.items.map((i: any) => i.role)).toEqual(['user', 'assistant', 'tool'])
+    const toolItem = ctx.items[2]
+    expect(toolItem.toolName).toBe('Read')
+    expect(toolItem.toolOutcome).toBe('ok')
+    expect(toolItem.text).toBe(longText) // 完整内容不截断
+    expect(toolItem.argv ?? toolItem.toolArgv?.file_path).toBe('a.txt')
+    expect(ctx.items[1].toolCalls[0].name).toBe('Read')
+
+    // 移除 user 消息后的报价：baseTokens 接近 estimateTokens + 被删消息 token（差值不应出现减去 system prompt 的巨负值）
+    const q = await (await fetch(`${base}/api/ctx/quote`, {
+      method: 'POST', headers, body: JSON.stringify({ sessionId: 's1', ops: [{ op: 'remove', anchorSeq: ctx.items[0].seq }] }),
+    })).json()
+    expect(q.deltaTokens).toBeLessThan(0)
+    expect(q.estimateTokens).toBeGreaterThan(q.baseTokens / 2)
+    expect(q.baseTokens).toBe(Math.round(ctx.estimateTokens * (host.config.calibration(host.profileFor('s1').providerId || '') || 1)) || q.baseTokens)
+
+    // 归档会话不可裁切
+    await fetch(`${base}/api/session/s1/retire`, { method: 'POST', headers })
+    const ce = await fetch(`${base}/api/ctxedit`, { method: 'POST', headers, body: JSON.stringify({ sessionId: 's1', op: 'remove', anchorSeq: ctx.items[0].seq }) })
+    expect(ce.status).toBe(400)
+  })
+
+  test('回放接口已移除；/api/session/:id 返回 usageSeq 与 usage', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    host.store.grant(host.store.deviceList()[0].id, 's1')
+    expect((await fetch(`${base}/api/replay/s1`, { headers: { cookie } })).status).toBe(404)
+    const st = await (await fetch(`${base}/api/session/s1`, { headers: { cookie } })).json()
+    expect(typeof st.usageSeq).toBe('number')
+    expect(st.usage && typeof st.usage.inputTokens === 'number').toBe(true)
+  })
 })

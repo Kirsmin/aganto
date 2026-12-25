@@ -284,8 +284,8 @@ describe('SubAgent', () => {
   })
 })
 
-describe('分叉与回放', () => {
-  test('fork 复制历史到新 branch；replay 不调模型', async () => {
+describe('分叉', () => {
+  test('fork 复制历史到新 branch 且不额外调模型', async () => {
     const { host, mock } = setup(() => ({ content: '答复' }))
     host.startRun('s1', '问题')
     await waitFor(() => finished(host))
@@ -296,8 +296,6 @@ describe('分叉与回放', () => {
     expect(forked.events.some((e) => e.t === 'session.fork')).toBe(true)
     expect(forked.events[0].branchId).not.toBe('main')
     expect(forked.runs[0].finalText).toBe('答复')
-    const replay = host.replay(newSessionId)
-    expect(replay.steps.length).toBe(1)
     expect(mock.requests.length).toBe(reqCount) // 未调模型
   })
 })

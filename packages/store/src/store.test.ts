@@ -75,6 +75,22 @@ describe('store', () => {
     store.commit([ue('a'), ue('b', 's2'), ue('c')], [])
     expect(store.eventsSince(1).map((e) => e.seq)).toEqual([2, 3])
     expect(store.eventsSince(0, ['s2']).map((e) => e.seq)).toEqual([2])
+    expect(store.eventsSince(0, [])).toEqual([])
+  })
+
+  test('deleteSessions 清理会话/事件/队列/授权/kv，不影响其它会话', () => {
+    store.commit([ue('a', 's1'), ue('b', 's2')], [])
+    store.queuePush({ id: 'q1', projectId: 'p1', sessionId: 's1', text: 'q', mode: 'queue', createdAt: Date.now() })
+    store.grant('dev1', 's1')
+    store.kvSet('fixedPerm:s1', 'manual')
+    store.deleteSessions(['s1'])
+    expect(store.getSession('s1')).toBeNull()
+    expect(store.getSession('s2')?.id).toBe('s2')
+    expect(store.sessionEvents('s1')).toEqual([])
+    expect(store.sessionEvents('s2').length).toBe(1)
+    expect(store.queueList('p1')).toEqual([])
+    expect(store.hasGrant('dev1', 's1')).toBe(false)
+    expect(store.kvGet('fixedPerm:s1', null)).toBeNull()
   })
 
   test('permission.change 项目级最新值', () => {
