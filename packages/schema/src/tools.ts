@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-// 14 内置工具参数（snake_case，命名对齐 Claude Code）
+// 18 内置工具参数（snake_case，命名对齐 Claude Code）
 export const ToolParams = {
   Read: z.object({
     file_path: z.string(),
@@ -12,6 +12,14 @@ export const ToolParams = {
     old_string: z.string(),
     new_string: z.string(),
     replace_all: z.boolean().optional(),
+  }),
+  MultiEdit: z.object({
+    file_path: z.string(),
+    edits: z.array(z.object({
+      old_string: z.string(),
+      new_string: z.string(),
+      replace_all: z.boolean().optional(),
+    })).min(1),
   }),
   Write: z.object({ file_path: z.string(), content: z.string() }),
   Glob: z.object({ pattern: z.string(), path: z.string().optional(), limit: z.number().int().optional() }),
@@ -29,7 +37,7 @@ export const ToolParams = {
     run_in_background: z.boolean().optional(),
   }),
   git: z.object({
-    op: z.enum(['status', 'diff', 'log', 'show', 'add', 'commit', 'branch', 'switch', 'stash', 'blame', 'restore']),
+    op: z.enum(['status', 'diff', 'log', 'show', 'add', 'commit', 'branch', 'switch', 'stash', 'blame', 'restore', 'push']),
     paths: z.array(z.string()).optional(),
     message: z.string().optional(),
     ref: z.string().optional(),
@@ -37,6 +45,9 @@ export const ToolParams = {
     name: z.string().optional(),
     limit: z.number().optional(),
     all: z.boolean().optional(),
+    create: z.boolean().optional(), // switch -c：创建并切换
+    amend: z.boolean().optional(), // commit --amend
+    remote: z.string().optional(), // push 远端，默认 origin
   }),
   Delete: z.object({ file_path: z.string() }),
   Move: z.object({ source: z.string(), destination: z.string() }),
@@ -57,6 +68,15 @@ export const ToolParams = {
   }),
   send_message: z.object({ agent_id: z.string(), message: z.string() }),
   list_agents: z.object({ scope: z.enum(['children', 'descendants']).default('children') }),
+  job_output: z.object({
+    job_id: z.string(),
+    offset: z.number().int().min(0).optional(), // 字符偏移，增量读取
+  }),
+  job_kill: z.object({ job_id: z.string() }),
+  web_fetch: z.object({
+    url: z.string(),
+    max_chars: z.number().int().min(100).optional(),
+  }),
 } as const
 
 export type ToolName = keyof typeof ToolParams
@@ -73,7 +93,7 @@ export function validateGitOp(a: z.infer<typeof ToolParams.git>): { ok: true } |
     case 'add':
       return need(!!(a.paths?.length || a.all), 'add 需要 paths 或 all:true') ?? { ok: true }
     case 'commit':
-      return need(!!a.message, 'commit 需要 message') ?? { ok: true }
+      return need(!!(a.message || a.amend), 'commit 需要 message（或 amend:true 沿用上次 message）') ?? { ok: true }
     case 'branch':
       return { ok: true } // 无 name = 列出
     case 'switch':
@@ -82,17 +102,16 @@ export function validateGitOp(a: z.infer<typeof ToolParams.git>): { ok: true } |
       return { ok: true }
     case 'restore':
       return need(!!a.paths?.length, 'restore 需要 paths') ?? { ok: true }
+    case 'push':
+      return { ok: true } // 默认 origin + 当前分支；禁止 force
   }
 }
 
-// git op → 可逆性
-export const GIT_UNDO: Record<string, 'readonly' | 'restore' | 'compensate' | 'none'> = {
-  status: 'readonly', diff: 'readonly', log: 'readonly', show: 'readonly', blame: 'readonly',
-  add: 'restore', commit: 'restore', branch: 'restore', stash: 'restore',
-  switch: 'compensate', restore: 'none',
-}
+// git op 分类（替代已移除的 GIT_UNDO）
+export const GIT_READONLY_OPS = new Set(['status', 'diff', 'log', 'show', 'blame'])
+export const GIT_DESTRUCTIVE_OPS = new Set(['restore']) // 丢弃工作区改动，不可逆
+export const GIT_NETWORK_OPS = new Set(['push'])
 
 export const GIT_FORBIDDEN = ['push --force', 'reset --hard', 'clean -fd', 'filter-branch', 'rebase', 'worktree', 'bisect']
 
-// Bash 硬禁止模式（git 危险操作走人审而非直接禁；这些在 git 工具中不存在 op）
-export const TOOL_VERSION = '1'
+export const TOOL_VERSION = '2'

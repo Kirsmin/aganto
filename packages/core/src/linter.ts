@@ -8,6 +8,7 @@ export interface OpenAIMessage {
   tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]
   tool_call_id?: string
   name?: string
+  responses_items?: any[] // Responses API 回传 items（reasoning 加密块等）；chat 发送前由白名单清洗剔除
   _seq?: number // 内部锚点，发送前剥离
 }
 

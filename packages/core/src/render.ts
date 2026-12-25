@@ -34,6 +34,7 @@ export function baseMessages(events: Event[]): Anchored[] {
         content: raw.content ?? '',
         ...(raw.reasoning_content !== undefined ? { reasoning_content: raw.reasoning_content } : {}),
         ...(Array.isArray(raw.tool_calls) && raw.tool_calls.length ? { tool_calls: raw.tool_calls } : {}),
+        ...(Array.isArray(raw.responses_items) && raw.responses_items.length ? { responses_items: raw.responses_items } : {}),
         _seq: e.seq,
       })
     } else if (e.t === 'tool.finished') {

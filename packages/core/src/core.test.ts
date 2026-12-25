@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { fold, seedEvents, renderContext, upcast, lintMessages, applyCtxEdits, baseMessages, SYNTHETIC_RESULT } from './index.js'
+import { fold, Folder, seedEvents, renderContext, upcast, lintMessages, applyCtxEdits, baseMessages, SYNTHETIC_RESULT } from './index.js'
 import type { Event, NewEvent } from '@aganto/schema'
 import { SCHEMA_VERSION } from '@aganto/schema'
 
@@ -181,5 +181,33 @@ describe('renderContext + linter', () => {
       { role: 'user', content: 'u' },
     ], cap)
     expect(msgs.map((m) => m.role)).toEqual(['system', 'user'])
+  })
+})
+
+describe('Folder 增量投影', () => {
+  test('分批 push 与一次性 fold 深相等', () => {
+    seq = 0
+    const events = [
+      ev('user.msg', { text: 'hi', source: 'user' }),
+      ev('run.started', { profileId: 'default', model: 'm', providerId: 'pr' }),
+      ev('llm.request', { ctxHash: 'h', model: 'm', raw: {} }),
+      assistantWithTool('c1'),
+      ev('tool.started', { callId: 'c1', tool: 'Read', toolVersion: '2', argv: { file_path: '/a' }, resourceKeys: ['/a'], readonly: true, destructive: false, intent: { kind: 'none', resourceKeys: [], summary: '' } }),
+      ev('tool.finished', { callId: 'c1', outcome: 'ok', result: 'content' }),
+      ev('run.finished', { stopReason: 'stop', finalText: 'done' }),
+      ev('user.msg', { text: 'again', source: 'user' }, { runId: 'r2' }),
+      ev('run.started', { profileId: 'default', model: 'm', providerId: 'pr' }, { runId: 'r2' }),
+      ev('run.finished', { stopReason: 'stop', finalText: 'ok' }, { runId: 'r2' }),
+    ]
+    const whole = fold(events)
+    const f = new Folder()
+    f.push(events.slice(0, 4))
+    f.push(events.slice(4, 7))
+    const inc = f.push(events.slice(7))
+    expect(JSON.stringify([...inc.toolCalls])).toEqual(JSON.stringify([...whole.toolCalls]))
+    expect(inc.runs.length).toBe(whole.runs.length)
+    expect(inc.usage).toEqual(whole.usage)
+    expect(inc.lastCompletedRunSeq).toBe(whole.lastCompletedRunSeq)
+    expect(inc.reads.has('/a')).toBe(true)
   })
 })
