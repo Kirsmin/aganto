@@ -1,25 +1,23 @@
 import { reactive, computed } from 'vue'
 import { sessionTitle } from './utils'
+import { buildTurns, type TimelineItem } from './turns'
+import type { ToolPair } from './toolsMeta'
 import type {
-  Event, Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
+  Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
   QueueItem, PermissionMode, SessionHeader,
 } from '@aganto/schema'
 
-export type TabId = 'chat' | 'context' | 'settings'
+export type ModalId = '' | 'settings' | 'context' | 'project' | 'archived'
 export type RunStatus = 'running' | 'idle' | 'waiting-approval' | 'paused'
 export type SessionSummary = SessionHeader & { eventCount?: number }
 
-export interface ToolPair { callId: string; tool: string; started: any | null; finished: any | null }
-export interface StepRow { kind: 'step'; key: string; req: any | null; resp: any | null; tools: ToolPair[]; runId: string | null }
-export interface UserRow { kind: 'user'; key: string; ev: any }
-export interface SysRow { kind: 'sys'; key: string; ev: any }
-export type TimelineRow = StepRow | UserRow | SysRow
+export type { ToolPair, TimelineItem }
 
 export interface UsageSum { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }
 
 interface DeltaState { text: string; reasoning: string; toolArgs: Record<string, string>; active: boolean }
 
-// 分块渲染：首屏只渲染尾部若干行，向上滚动逐块揭示（再往上才向服务端翻页）
+// 分块渲染：首屏只渲染尾部若干回合，向上滚动逐块揭示（再往上才向服务端翻页）
 export const INITIAL_RENDER_ROWS = 120
 export const RENDER_CHUNK = 100
 
@@ -39,11 +37,11 @@ export const store = reactive({
   sessionId: '',
   session: null as SessionSummary | null,
   profileId: '',
+  allSessions: [] as SessionSummary[],
   projectSessions: [] as SessionSummary[],
 
   // live session data
   events: [] as any[],
-  // 长会话懒加载：hasMore=服务端还有更早事件；renderLimit=分块渲染窗口（行数）
   hasMore: false,
   loadingOlder: false,
   renderLimit: INITIAL_RENDER_ROWS,
@@ -53,14 +51,16 @@ export const store = reactive({
   agents: [] as any[],
   serverTodos: [] as any[],
   serverApproval: null as any,
+  sessionRuns: {} as Record<string, { runId: string | null; status: string }>,
 
   // usage
   projectUsage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, byModel: [] as any[] },
   ctxTokens: 0,
+  usageBase: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 } as UsageSum,
+  usageSeq: 0,
 
   // streaming deltas
   delta: { text: '', reasoning: '', toolArgs: {}, active: false } as DeltaState,
-  // LLM 重试可视化（瞬态）
   llmRetry: null as null | { attempt: number; maxAttempts: number; delayMs: number; error: string; at: number },
 
   // ws
@@ -68,13 +68,16 @@ export const store = reactive({
   lastSeq: 0,
   revokedMsg: '',
 
-  // ui
-  tab: 'chat' as TabId,
-  unsaved: false, // 设置页有未保存改动（离开时用于守卫）
-  toast: { show: false, text: '', err: false, seq: 0 },
+  // ui（Settings / Context 以 modal 叠在会话上方；右侧详情用 infoOpen）
+  modal: '' as ModalId,
+  infoOpen: false,
+  stopArmed: false,
+  toast: { show: false, text: '', err: false, seq: 0, action: null as null | { label: string; onClick: () => void } },
 })
 
-// ---- 去重集合（非响应式，切换 session 时重置）----
+// 按会话暂存未发送输入草稿（'' 键代表新建会话草稿态）
+export const draftCache = new Map<string, string>()
+
 let seenSeq = new Set<number>()
 
 export function resetEvents() {
@@ -84,11 +87,15 @@ export function resetEvents() {
   store.hasMore = false
   store.loadingOlder = false
   store.renderLimit = INITIAL_RENDER_ROWS
+  store.usageBase = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+  store.usageSeq = 0
   clearDelta()
 }
 
 export function pushEvents(list: any[]) {
   if (!Array.isArray(list) || !list.length) return
+  // 草稿态（无 sessionId）不接收任何会话事件，避免旧会话事件灌入新会话草稿
+  if (!store.sessionId) return
   let added = false
   let ordered = true
   let maxSeq = store.events.length ? (store.events[store.events.length - 1].seq ?? 0) : 0
@@ -99,14 +106,12 @@ export function pushEvents(list: any[]) {
       seenSeq.add(seq)
       if (seq > store.lastSeq) store.lastSeq = seq
     }
-    // 只保留当前 session 的事件（WS 可能推送已 grant 的其它 session）
     if (ev.sessionId && store.sessionId && ev.sessionId !== store.sessionId) continue
     if ((seq ?? 0) < maxSeq) ordered = false
     maxSeq = Math.max(maxSeq, seq ?? 0)
     store.events.push(ev)
     added = true
   }
-  // 常态为有序追加；仅乱序到达时才全量排序
   if (added && !ordered) store.events.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
 }
 
@@ -128,85 +133,34 @@ export function applyDelta(d: { kind: string; callId?: string; text: string }) {
 }
 
 let toastTimer: any = null
-export function toast(text: string, err = false) {
+export function toast(text: string, err = false, action?: { label: string; onClick: () => void }) {
   store.toast.text = text
   store.toast.err = err
+  store.toast.action = action ?? null
   store.toast.show = true
   store.toast.seq++
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { store.toast.show = false }, err ? 5000 : 2400)
+  toastTimer = setTimeout(() => { store.toast.show = false }, action ? 5200 : err ? 5000 : 2400)
 }
 
-// ---------- 派生：时间线 ----------
-const SYS_TYPES = new Set([
-  'run.started', 'run.finished', 'run.pause', 'run.resume', 'ctx.edit', 'permission.change',
-  'plan.proposed', 'approval.requested', 'approval.decided', 'undo.started', 'undo.finished',
-  'subagent/catalog', 'subagent/retired', 'subagent/descriptor', 'message.accepted',
-  'plugin.crash', 'session.fork',
-])
-
-export function buildTimeline(evs: any[]): TimelineRow[] {
-  const rows: TimelineRow[] = []
-  let cur: StepRow | null = null
-  const toolByCall = new Map<string, ToolPair>()
-  const mkStep = (req: any, resp: any, runId: any): StepRow =>
-    ({ kind: 'step', key: '', req, resp, tools: [], runId: runId ?? null })
-  for (const ev of evs) {
-    switch (ev.t) {
-      case 'user.msg':
-        rows.push({ kind: 'user', key: '', ev }); cur = null; break
-      case 'llm.request':
-        cur = mkStep(ev, null, ev.runId)
-        rows.push(cur); break
-      case 'llm.response':
-        if (cur && !cur.resp) cur.resp = ev
-        else { cur = mkStep(null, ev, ev.runId); rows.push(cur) }
-        break
-      case 'tool.started': {
-        const tp: ToolPair = { callId: ev.payload.callId, tool: ev.payload.tool, started: ev, finished: null }
-        toolByCall.set(tp.callId, tp)
-        if (!cur) { cur = mkStep(null, null, ev.runId); rows.push(cur) }
-        cur.tools.push(tp); break
-      }
-      case 'tool.finished': {
-        const tp = toolByCall.get(ev.payload.callId)
-        if (tp) tp.finished = ev
-        break
-      }
-      default:
-        if (SYS_TYPES.has(ev.t)) {
-          // 同一 plan 会随每个审批请求重复发 plan.proposed —— 连续重复只保留一条
-          const last = rows[rows.length - 1]
-          const dupPlan = ev.t === 'plan.proposed' && last?.kind === 'sys'
-            && last.ev.t === 'plan.proposed' && last.ev.payload?.planId === ev.payload?.planId
-          if (!dupPlan) rows.push({ kind: 'sys', key: '', ev })
-          if (ev.t === 'run.finished') cur = null
-        }
-    }
-  }
-  // 分配稳定 key
-  rows.forEach((r, i) => {
-    if (r.kind === 'step') {
-      const s = r as StepRow
-      s.key = 's' + (s.req?.seq ?? s.resp?.seq ?? s.tools[0]?.started?.seq ?? 'i' + i)
-    } else {
-      ;(r as any).key = 'e' + ((r as any).ev?.seq ?? i)
-    }
-  })
-  return rows
+export function runToastAction() {
+  const act = store.toast.action
+  store.toast.show = false
+  store.toast.action = null
+  clearTimeout(toastTimer)
+  if (act) act.onClick()
 }
 
-export const timeline = computed<TimelineRow[]>(() => buildTimeline(store.events))
+// ---------- 派生：回合时间线 ----------
+export const turns = computed<TimelineItem[]>(() => buildTurns(store.events, store.run?.status === 'running'))
 
-/** 尾部窗口：只渲染最近 limit 行（纯函数，便于测试） */
 export function windowRows<T>(rows: T[], limit: number): T[] {
   return limit > 0 && rows.length > limit ? rows.slice(rows.length - limit) : rows
 }
 
-export const visibleTimeline = computed<TimelineRow[]>(() => windowRows(timeline.value, store.renderLimit))
-export const hiddenRowCount = computed<number>(() => Math.max(0, timeline.value.length - store.renderLimit))
+export const visibleTimeline = computed<TimelineItem[]>(() => windowRows(turns.value, store.renderLimit))
+export const hiddenRowCount = computed<number>(() => Math.max(0, turns.value.length - store.renderLimit))
 
-/** 向上揭示一块已加载但未渲染的行；返回是否还有隐藏行被揭示 */
 export function revealMoreRows(): boolean {
   if (hiddenRowCount.value <= 0) return false
   store.renderLimit += RENDER_CHUNK
@@ -248,16 +202,16 @@ export const pendingApproval = computed<any>(() => {
   return store.serverApproval
 })
 
-// ---------- 派生：会话用量（当前 session 事件求和）----------
+// ---------- 派生：会话用量（服务端全量基线 + 水位之后增量，避免 tail 分页漏算早期用量） ----------
 export const sessionUsage = computed<UsageSum>(() => {
-  const u: UsageSum = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+  const u: UsageSum = { ...store.usageBase }
   for (const ev of store.events) {
-    if (ev.t === 'llm.response' && ev.payload?.usage) {
+    if (ev.t === 'llm.response' && ev.payload?.usage && (ev.seq ?? 0) > store.usageSeq) {
       const s = ev.payload.usage
       u.inputTokens += s.inputTokens || 0
       u.outputTokens += s.outputTokens || 0
       u.cacheHitTokens += s.cacheHitTokens || 0
-      u.cacheMissTokens += s.cacheMissTokens || Math.max(0, (s.inputTokens || 0) - (s.cacheHitTokens || 0))
+      u.cacheMissTokens += s.cacheMissTokens ?? Math.max(0, (s.inputTokens || 0) - (s.cacheHitTokens || 0))
     }
   }
   return u
@@ -268,7 +222,8 @@ export interface TreeNode { id: string; name: string; label: string; status: str
 export const sessionTree = computed<TreeNode[]>(() => {
   const nodes: TreeNode[] = []
   const rootName = sessionTitle(store.session?.name)
-  const rootStatus = store.run?.status === 'running' ? 'running' : (store.session?.retiredAt ? 'retired' : 'idle')
+  const rootRun = store.run?.status
+  const rootStatus = rootRun === 'running' ? 'running' : rootRun === 'waiting-approval' ? 'waiting-approval' : (store.session?.retiredAt ? 'retired' : 'idle')
   nodes.push({ id: store.sessionId, name: rootName, label: store.session?.profileId || '', status: rootStatus, mode: store.session?.origin || 'user', depth: 0, retired: !!store.session?.retiredAt })
   const seen = new Set<string>([store.sessionId])
   for (const a of store.agents || []) {
@@ -276,16 +231,10 @@ export const sessionTree = computed<TreeNode[]>(() => {
     if (!id || seen.has(id)) continue
     seen.add(id)
     const depth = typeof a.depth === 'number' ? a.depth : (String(a.name || '').split('/').length)
-    nodes.push({ id, name: a.name || id, label: a.label || '', status: a.status || 'idle', mode: a.mode || 'spawn', depth: Math.max(1, depth), retired: a.status === 'retired' })
+    const st = store.sessionRuns[id]?.status
+    nodes.push({ id, name: a.name || id, label: a.label || '', status: st === 'running' || a.status === 'running' ? 'running' : (a.status || 'idle'), mode: a.mode || 'spawn', depth: Math.max(1, depth), retired: a.status === 'retired' })
   }
   return nodes
-})
-
-// ---------- 派生：命中率 ----------
-export const hitRate = computed<number>(() => {
-  const u = store.projectUsage
-  const denom = u.inputTokens || 0
-  return denom > 0 ? (u.cacheHitTokens / denom) : 0
 })
 
 export function findProject(id: string): Project | undefined {

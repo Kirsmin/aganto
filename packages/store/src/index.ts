@@ -146,6 +146,7 @@ export class Store {
   }
 
   eventsSince(cursor: number, sessionIds?: string[], limit = 5000): Event[] {
+    if (sessionIds && !sessionIds.length) return []
     let rows: any[]
     if (sessionIds?.length) {
       const ph = sessionIds.map(() => '?').join(',')

@@ -23,13 +23,13 @@ function sendSubscribe() {
 
 export function connect() {
   stopped = false
-  if (store.revokedMsg) return // 已撤销，不再重连
+  if (store.revokedMsg) return
   clearTimeout(timer)
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
   store.wsState = 'connecting'
   try {
     ws = new WebSocket(wsUrl())
-  } catch (e) {
+  } catch {
     scheduleReconnect()
     return
   }
@@ -38,16 +38,16 @@ export function connect() {
     retry = 1000
     store.wsState = 'open'
     sendSubscribe()
+    window.dispatchEvent(new Event('aganto:ws-open'))
   }
 
   ws.onmessage = (m) => {
     let msg: any
     try { msg = JSON.parse(m.data) } catch { return }
-    handle(msg)
+    handleWsMessage(msg)
   }
 
   ws.onerror = () => {
-    // onclose 会随后触发；此处仅标记
     if (store.wsState === 'connecting') store.wsState = 'closed'
   }
 
@@ -63,7 +63,7 @@ function scheduleReconnect() {
   if (stopped || store.revokedMsg) return
   clearTimeout(timer)
   timer = setTimeout(() => { connect() }, retry)
-  retry = Math.min(retry * 2, 3000) // 指数退避，上限 3s
+  retry = Math.min(retry * 2, 3000)
 }
 
 export function disconnect() {
@@ -73,50 +73,74 @@ export function disconnect() {
   store.wsState = 'closed'
 }
 
-function handle(msg: any) {
-  switch (msg.type) {
+export function handleWsMessage(msg: any) {
+  switch (msg?.type) {
     case 'hello':
-      // 连接确认；订阅已在 onopen 发送
       break
     case 'events': {
       const evs = msg.events || []
       pushEvents(evs)
-      // 每步边界清空流式缓冲：llm.response 已进时间线 / 新 llm.request 开始新一步
-      const mine = evs.filter((e: any) => !store.sessionId || e.sessionId === store.sessionId)
+      const mine = store.sessionId ? evs.filter((e: any) => e.sessionId === store.sessionId) : []
       if (mine.some((e: any) => e.t === 'llm.response' || e.t === 'llm.request')) clearDelta()
       if (mine.some((e: any) => e.t === 'llm.request')) store.llmRetry = null
+      if (evs.some((e: any) => e.t === 'run.finished' || e.t === 'user.msg' || e.t === 'session.fork' || e.t === 'llm.response')) {
+        window.dispatchEvent(new Event('aganto:sessions-changed'))
+      }
       break
     }
     case 'llm-retry':
-      if (msg.sessionId && store.sessionId && msg.sessionId !== store.sessionId) break
-      clearDelta() // 重试从头重发 SSE，丢弃半成品
+      if (!msg.sessionId || msg.sessionId !== store.sessionId) break
+      clearDelta()
       store.llmRetry = { attempt: msg.attempt, maxAttempts: msg.maxAttempts, delayMs: msg.delayMs, error: msg.error, at: Date.now() }
       break
     case 'delta':
-      if (msg.sessionId && store.sessionId && msg.sessionId !== store.sessionId) break
+      if (!msg.sessionId || msg.sessionId !== store.sessionId) break
       if (msg.runId && store.run?.runId && msg.runId !== store.run.runId) {
-        // 新 run 开始，清理旧 delta
         clearDelta()
         store.run = { runId: msg.runId, status: 'running' }
       }
       applyDelta({ kind: msg.kind, callId: msg.callId, text: msg.text || '' })
       break
-    case 'run':
-      if (msg.sessionId && store.sessionId && msg.sessionId !== store.sessionId) break
-      store.run = { runId: msg.runId, status: msg.status }
-      if (msg.status === 'idle' || msg.status === 'paused') { clearDelta(); store.llmRetry = null }
+    case 'run': {
+      if (msg.sessionId) {
+        store.sessionRuns[msg.sessionId] = { runId: msg.runId ?? null, status: msg.status }
+      }
+      if (!msg.sessionId || msg.sessionId !== store.sessionId) {
+        if (msg.status === 'idle' || msg.status === 'paused') window.dispatchEvent(new Event('aganto:sessions-changed'))
+        break
+      }
+      store.run = { runId: msg.runId ?? null, status: msg.status }
+      if (msg.status === 'idle' || msg.status === 'paused') {
+        clearDelta()
+        store.llmRetry = null
+        window.dispatchEvent(new Event('aganto:sessions-changed'))
+      }
       break
+    }
     case 'queue':
       if (msg.projectId && store.projectId && msg.projectId !== store.projectId) break
       store.queue = msg.items || []
       break
     case 'session': {
-      // 会话元信息更新（自动生成标题 / 改名）
-      if (msg.sessionId && store.sessionId && msg.sessionId === store.sessionId && store.session) {
-        store.session.name = msg.name
+      const sid = msg.sessionId
+      if (!sid) break
+      if (msg.deleted) {
+        store.allSessions = store.allSessions.filter(x => x.id !== sid)
+        store.projectSessions = store.allSessions.filter(x => x.projectId === store.projectId)
+        delete store.sessionRuns[sid]
+        window.dispatchEvent(new CustomEvent('aganto:session-deleted', { detail: { sessionId: sid } }))
+        break
       }
-      const ps = store.projectSessions.find(s => s.id === msg.sessionId)
-      if (ps && ps !== store.session) ps.name = msg.name
+      const s = store.allSessions.find(x => x.id === sid)
+      if (s) {
+        if (typeof msg.name === 'string') s.name = msg.name
+        if (msg.retiredAt !== undefined) s.retiredAt = msg.retiredAt
+      }
+      if (store.sessionId === sid && store.session) {
+        if (typeof msg.name === 'string') store.session.name = msg.name
+        if (msg.retiredAt !== undefined) store.session.retiredAt = msg.retiredAt
+      }
+      window.dispatchEvent(new Event('aganto:sessions-changed'))
       break
     }
     case 'revoked':
@@ -131,9 +155,9 @@ function handle(msg: any) {
   }
 }
 
-// 心跳保活
-setInterval(() => {
+const pingTimer = setInterval(() => {
   if (ws && ws.readyState === WebSocket.OPEN) {
     try { ws.send(JSON.stringify({ type: 'ping' })) } catch { /* ignore */ }
   }
 }, 25000)
+;(pingTimer as any)?.unref?.()
