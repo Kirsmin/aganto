@@ -10,15 +10,15 @@ export function resolveAgentStatus(
 ): string {
   if (opts.retired) return 'retired'
   const l = live || ''
-  if (l === 'running' || l === 'waiting-approval' || l === 'paused') return l
+  if (l === 'running' || l === 'waiting-approval') return l
   if (l === 'idle') return 'idle' // 明确收到过结束信号，优先于 catalog 的旧值
   const c = catalog || ''
-  if (c === 'waiting-approval' || c === 'paused') return c
+  if (c === 'waiting-approval') return c
   if (c === 'retired') return 'retired'
   return c === 'running' ? 'running' : (c || 'idle')
 }
 
 export function isAgentBusy(status: string | undefined | null): boolean {
   const s = status || ''
-  return s === 'running' || s === 'waiting-approval' || s === 'paused'
+  return s === 'running' || s === 'waiting-approval'
 }

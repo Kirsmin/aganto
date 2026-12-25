@@ -281,26 +281,8 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     catch (e: any) { return c.json({ error: e.message }, 400) }
   })
 
-  // ---------- pause / resume ----------
-  app.post('/api/pause', async (c) => {
-    const { sessionId } = await c.req.json()
-    if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
-    const rt = host.runtime(sessionId)
-    if (rt.activeRun) {
-      host.interrupt(sessionId, 'soft')
-      const proj = host.projection(sessionId)
-      host.commit([{ t: 'run.pause', projectId: rt.header.projectId, sessionId, runId: rt.activeRun.runId, payload: { reason: '用户暂停' } }])
-    }
-    return c.json({ ok: true })
-  })
-  app.post('/api/resume', async (c) => {
-    const { sessionId } = await c.req.json()
-    if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
-    const rt = host.runtime(sessionId)
-    host.commit([{ t: 'run.resume', projectId: rt.header.projectId, sessionId, payload: {} }])
-    host.enqueueOrStart(sessionId, '继续', 'queue')
-    return c.json({ ok: true })
-  })
+  // 说明：旧 /api/pause、/api/resume 已删除（D13）。暂停队列的语义统一走硬停 + queueHold +
+  // POST /api/session/:id/queue/resume；run.pause / run.resume 事件 schema 仅为历史日志读兼容保留。
 
   // ---------- approval / permission ----------
   app.post('/api/approval', async (c) => {

@@ -23,7 +23,6 @@ const overrideProvider = ref('')
 const awaitingApproval = computed(() => store.run?.status === 'waiting-approval')
 // waiting-approval 同样是“这一轮还没跑完”：停止按钮、发送模式、/stop 都必须可用
 const running = computed(() => store.run?.status === 'running' || awaitingApproval.value)
-const paused = computed(() => store.run?.status === 'paused')
 const isRetired = computed(() => !!store.session?.retiredAt)
 
 const phRef = ref<HTMLTextAreaElement | null>(null)
@@ -56,7 +55,7 @@ const permissionLabelShort = computed(() => permissionLabel(store.permission))
 const placeholder = computed(() => {
   if (isRetired.value) return '该会话已归档'
   if (awaitingApproval.value) return '等待操作确认中，可继续输入（消息将排队）…'
-  if (running.value || paused.value) {
+  if (running.value) {
     if (mode.value === 'insert') return '运行中，消息将在当前步骤结束后插入…'
     if (mode.value === 'abort-insert') return '运行中，发送将中断当前任务…'
     return '运行中，消息将加入发送队列…'
@@ -472,7 +471,7 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
             <ContextRing :pct="ctxWindowPct" />
           </button>
 
-          <div v-if="running || paused" class="stop-wrap">
+          <div v-if="running" class="stop-wrap">
             <button class="stop" :class="{ 'is-armed': store.stopArmed }" type="button" :title="store.stopArmed ? '再点一次立即中断' : '停止（Esc）'" @click="doInterrupt('hard')">
               <span v-if="store.stopArmed" class="stop-esc">ESC</span>
               <Icon v-else name="stop" size="md" />

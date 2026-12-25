@@ -361,7 +361,7 @@ export async function refreshRunState() {
     if (status) {
       store.run = { runId: st.run.runId ?? null, status }
       store.sessionRuns[sid] = { runId: st.run.runId ?? null, status }
-      if (status === 'idle' || status === 'paused') clearDelta()
+      if (status === 'idle') clearDelta()
     } else {
       store.run = null
       delete store.sessionRuns[sid]

@@ -133,11 +133,11 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
         store.sessionRuns[msg.sessionId] = { runId: msg.runId ?? null, status: msg.status }
       }
       if (!msg.sessionId || msg.sessionId !== store.sessionId) {
-        if (msg.status === 'idle' || msg.status === 'paused') window.dispatchEvent(new Event('aganto:sessions-changed'))
+        if (msg.status === 'idle') window.dispatchEvent(new Event('aganto:sessions-changed'))
         break
       }
       store.run = { runId: msg.runId ?? null, status: msg.status }
-      if (msg.status === 'idle' || msg.status === 'paused') {
+      if (msg.status === 'idle') {
         clearDelta()
         store.llmRetry = null
         window.dispatchEvent(new Event('aganto:sessions-changed'))
