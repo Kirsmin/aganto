@@ -214,3 +214,69 @@ describe('长会话分页 API', () => {
     expect(inc.events.map((e: any) => e.seq)).toEqual([9, 10])
   })
 })
+
+describe('附件上传 API 与会话命名', () => {
+  test('上传文档（multipart）：进 blob CAS，返回元信息与抽取文本；图片不抽文本', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const fd = new FormData()
+    fd.append('file', new File(['hello doc\n第二行'], 'note.txt', { type: 'text/plain' }))
+    const r = await fetch(`${base}/api/upload`, { method: 'POST', headers: { cookie }, body: fd })
+    expect(r.status).toBe(200)
+    const j = await r.json()
+    expect(j.attachment.name).toBe('note.txt')
+    expect(j.attachment.kind).toBe('document')
+    expect(j.attachment.mediaType).toBe('text/plain')
+    expect(j.attachment.text).toContain('hello doc')
+    expect(j.attachment.blobRef).toMatch(/^[0-9a-f]{64}$/)
+    expect(host.store.blobExists(j.attachment.blobRef)).toBe(true)
+    expect(host.store.blobGet(j.attachment.blobRef)).toBe('hello doc\n第二行')
+
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const fd2 = new FormData()
+    fd2.append('file', new File([png], 'shot.png', { type: 'image/png' }))
+    const r2 = await fetch(`${base}/api/upload`, { method: 'POST', headers: { cookie }, body: fd2 })
+    const j2 = await r2.json()
+    expect(j2.attachment.kind).toBe('image')
+    expect(j2.attachment.mediaType).toBe('image/png')
+    expect(j2.attachment.text).toBeUndefined()
+    expect(Buffer.from(host.store.blobGetBytes(j2.attachment.blobRef))).toEqual(Buffer.from(png))
+  })
+
+  test('上传鉴权与错误输入：未登录 401；缺文件 400；JSON base64 也可上传', async () => {
+    const { base, token } = setup()
+    const fd = new FormData()
+    fd.append('file', new File(['x'], 'a.txt', { type: 'text/plain' }))
+    expect((await fetch(`${base}/api/upload`, { method: 'POST', body: fd })).status).toBe(401)
+    const cookie = await bootstrap(base, token)
+    const bad = await fetch(`${base}/api/upload`, { method: 'POST', headers: { cookie }, body: new FormData() })
+    expect(bad.status).toBe(400)
+    const b64 = Buffer.from('JSON 上传文本').toString('base64')
+    const r = await fetch(`${base}/api/upload`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'j.md', mediaType: 'text/markdown', dataBase64: b64 }),
+    })
+    expect(r.status).toBe(200)
+    const j = await r.json()
+    expect(j.attachment.text).toBe('JSON 上传文本')
+    expect(j.attachment.kind).toBe('document')
+  })
+
+  test('新建会话不再预置 lead/session-N；PATCH 改名并广播会话更新', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const headers = { cookie, 'content-type': 'application/json' }
+    const r = await fetch(`${base}/api/sessions`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'p1', profileId: 'default' }) })
+    expect(r.status).toBe(200)
+    const { session } = await r.json()
+    expect(session.name).toBe('')
+    expect(session.name).not.toBe('lead')
+    // 未 grant 不可改名
+    expect((await fetch(`${base}/api/session/s1`, { method: 'PATCH', headers, body: JSON.stringify({ name: 'x' }) })).status).toBe(403)
+    await fetch(`${base}/api/session/s1/grant`, { method: 'POST', headers: { cookie } })
+    const pr = await fetch(`${base}/api/session/s1`, { method: 'PATCH', headers, body: JSON.stringify({ name: '  新标题  ' }) })
+    expect(pr.status).toBe(200)
+    expect(host.store.getSession('s1')?.name).toBe('新标题')
+    expect((await fetch(`${base}/api/session/s1`, { method: 'PATCH', headers, body: JSON.stringify({ name: '   ' }) })).status).toBe(400)
+  })
+})

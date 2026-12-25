@@ -1,7 +1,7 @@
 import { store, resetEvents, pushEvents, clearDelta, toast, currentProject } from './store'
 import { api } from './api'
 import { connect, subscribe } from './ws'
-import { permissionLabel } from './utils'
+import { permissionLabel, sessionTitle } from './utils'
 
 const LS = {
   project: 'aganto.projectId',
@@ -122,10 +122,14 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     store.serverApproval = st.pendingApproval || null
     refreshContextEstimate()
     if (st.session?.profileId) store.profileId = st.session.profileId
-    if (st.session && !store.projectSessions.some(s => s.id === st.session!.id)) store.projectSessions.push(st.session)
+    if (st.session) {
+      const existing = store.projectSessions.find(s => s.id === st.session!.id)
+      if (existing) Object.assign(existing, st.session)
+      else store.projectSessions.push(st.session)
+    }
     localStorage.setItem(LS.session(store.projectId), id)
     resubscribe()
-    if (!quiet) toast('已切换会话：' + (st.session?.name || id))
+    if (!quiet) toast('已切换会话：' + sessionTitle(st.session?.name))
     return true
   } catch (e: any) {
     if (!quiet) toast('打开会话失败：' + e.message, true)
@@ -177,7 +181,7 @@ export async function createSession(name?: string): Promise<boolean> {
     if (r?.session) {
       if (!store.projectSessions.some(s => s.id === r.session.id)) store.projectSessions.push(r.session)
       const ok = await openSession(r.session.id, true)
-      if (ok) toast('已新建会话：' + r.session.name)
+      if (ok) toast('已新建会话')
       return ok
     }
   } catch (e: any) { toast('新建会话失败：' + e.message, true) }

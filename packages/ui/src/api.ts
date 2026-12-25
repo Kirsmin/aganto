@@ -1,19 +1,7 @@
 import { store, toast } from './store'
-import type { PermissionMode } from '@aganto/schema'
+import type { PermissionMode, UserAttachment } from '@aganto/schema'
 
-// 同源 fetch 封装：cookie 认证，401 → 提示用启动链接打开
-async function req<T = any>(method: string, path: string, body?: any): Promise<T> {
-  let res: Response
-  try {
-    res = await fetch(path, {
-      method,
-      credentials: 'same-origin',
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    })
-  } catch (e: any) {
-    throw new Error('网络错误：' + (e?.message || e))
-  }
+async function parseRes<T>(res: Response): Promise<T> {
   if (res.status === 401) {
     store.authFailed = true
     toast('未认证：请用启动时打印的链接打开', true)
@@ -31,6 +19,22 @@ async function req<T = any>(method: string, path: string, body?: any): Promise<T
   try { return JSON.parse(text) as T } catch { return text as any }
 }
 
+// 同源 fetch 封装：cookie 认证，401 → 提示用启动链接打开
+async function req<T = any>(method: string, path: string, body?: any): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+  } catch (e: any) {
+    throw new Error('网络错误：' + (e?.message || e))
+  }
+  return parseRes<T>(res)
+}
+
 export const api = {
   bootstrapState: () => req('GET', '/api/bootstrap-state'),
 
@@ -44,9 +48,25 @@ export const api = {
     req('GET', `/api/session/${encodeURIComponent(id)}?before=${before}&limit=${limit}`),
   grant: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/grant`),
   retire: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/retire`),
+  renameSession: (id: string, name: string) => req('PATCH', `/api/session/${encodeURIComponent(id)}`, { name }),
 
-  run: (body: { sessionId: string; text: string; mode: 'queue' | 'insert' | 'abort-insert'; providerIdOverride?: string }) =>
-    req('POST', '/api/run', body),
+  // 输入框附件上传（图片/文档统一走 blob CAS）
+  upload: async (file: File): Promise<{ attachment: UserAttachment }> => {
+    const fd = new FormData()
+    fd.append('file', file)
+    let res: Response
+    try {
+      res = await fetch('/api/upload', { method: 'POST', credentials: 'same-origin', body: fd })
+    } catch (e: any) {
+      throw new Error('网络错误：' + (e?.message || e))
+    }
+    return parseRes<{ attachment: UserAttachment }>(res)
+  },
+
+  run: (body: {
+    sessionId: string; text: string; mode: 'queue' | 'insert' | 'abort-insert'
+    providerIdOverride?: string; attachments?: UserAttachment[]
+  }) => req('POST', '/api/run', body),
   interrupt: (body: { sessionId: string; level: 'soft' | 'hard' | 'rewind'; text?: string }) =>
     req('POST', '/api/interrupt', body),
   patchQueue: (id: string, text: string) => req('PATCH', `/api/queue/${encodeURIComponent(id)}`, { text }),

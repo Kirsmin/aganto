@@ -12,6 +12,7 @@ import { renderContext, applyCtxEdits, baseMessages, estimateTokens } from '@aga
 import { Host, diffText } from './host.js'
 import { Auth, COOKIE_NAME } from './auth.js'
 import { probeProvider } from './llm.js'
+import { MAX_ATTACHMENTS, MAX_UPLOAD_BYTES, buildAttachment } from './attachments.js'
 
 const { upgradeWebSocket, websocket } = createBunWebSocket<ServerWebSocket>()
 
@@ -87,12 +88,12 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const { projectId, profileId, name } = await c.req.json()
     const project = host.store.getProject(projectId)
     if (!project) return c.json({ error: '未知 project' }, 404)
-    const counts = host.store.sessionEventCounts()
-    const roots = host.store.listSessions(projectId).filter((s) => !s.parentSession && (counts[s.id] || 0) > 0)
+    // 不预置 lead/session-N 这类无意义占位名：空串表示尚未生成标题（UI 显示「无会话」），首条消息发送成功后自动生成
+    const givenName = typeof name === 'string' ? name.trim() : ''
     const session: SessionHeader = {
       id: newId('s'), projectId, cwd: project.path, parentSession: null, origin: 'user',
       delegationDepth: 0, isSeeded: false, profileId: profileId ?? (host.config.profiles[0]?.id ?? 'default'),
-      name: name ?? (roots.length ? `session-${roots.length + 1}` : 'lead'), branchId: 'main', createdAt: Date.now(),
+      name: givenName, branchId: 'main', createdAt: Date.now(),
     }
     host.store.putSession(session)
     host.store.grant((c as any).get('device').id, session.id)
@@ -116,6 +117,57 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   app.post('/api/session/:id/retire', (c) => {
     try { host.retire(c.req.param('id'), '用户退役'); return c.json({ ok: true }) }
     catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  // 会话改名（自动标题之外的显式改名入口）
+  app.patch('/api/session/:id', async (c) => {
+    const id = c.req.param('id')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    const { name } = await c.req.json()
+    const next = String(name ?? '').trim()
+    if (!next || next.length > 80) return c.json({ error: '标题需为 1–80 个字符' }, 400)
+    host.renameSession(id, next)
+    return c.json({ ok: true, name: next })
+  })
+
+  // 输入框附件上传：multipart/form-data（字段 file）或 JSON base64；字节进 blob CAS，返回附件元信息
+  app.post('/api/upload', async (c) => {
+    const declared = Number(c.req.header('content-length') || 0)
+    if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES + 1024 * 1024) {
+      return c.json({ error: `文件过大（上限 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)}MB）` }, 413)
+    }
+    let name = '', mediaType = '', bytes: Uint8Array | null = null
+    const ct = (c.req.header('content-type') || '').toLowerCase()
+    try {
+      if (ct.startsWith('multipart/form-data')) {
+        const form = await c.req.parseBody()
+        const picked = form['file'] ?? Object.values(form).find((v) => v instanceof File)
+        const f = Array.isArray(picked) ? picked[0] : picked
+        if (f instanceof File) {
+          name = f.name || 'file'
+          mediaType = f.type || ''
+          bytes = new Uint8Array(await f.arrayBuffer())
+        }
+      } else if (ct.startsWith('application/json')) {
+        const j: any = await c.req.json()
+        if (typeof j?.dataBase64 === 'string') {
+          name = String(j.name ?? 'file')
+          mediaType = String(j.mediaType ?? j.type ?? '')
+          bytes = new Uint8Array(Buffer.from(j.dataBase64, 'base64'))
+        }
+      } else {
+        name = String(c.req.query('name') ?? 'file')
+        mediaType = String(c.req.query('type') ?? '')
+        bytes = new Uint8Array(await c.req.arrayBuffer())
+      }
+    } catch {
+      return c.json({ error: '无法解析上传内容' }, 400)
+    }
+    if (!bytes) return c.json({ error: '缺少上传文件' }, 400)
+    if (bytes.length > MAX_UPLOAD_BYTES) return c.json({ error: `文件过大（上限 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)}MB）` }, 413)
+    const blobRef = host.store.blobPut(bytes)
+    const attachment = buildAttachment(blobRef, name, mediaType, bytes)
+    return c.json({ attachment, maxAttachments: MAX_ATTACHMENTS })
   })
 
   app.get('/api/session/:id', (c) => {
@@ -162,7 +214,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const body = RunRequest.parse(await c.req.json())
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
     try {
-      const r = host.enqueueOrStart(body.sessionId, body.text, body.mode, body.providerIdOverride)
+      const r = host.enqueueOrStart(body.sessionId, body.text, body.mode, body.providerIdOverride, body.attachments)
       return c.json(r)
     } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
@@ -315,7 +367,8 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       .filter((e) => ['user.msg', 'llm.response', 'tool.finished'].includes(e.t))
       .map((e) => ({
         seq: e.seq, t: e.t,
-        summary: e.t === 'user.msg' ? (e.payload as any).text.slice(0, 120)
+        summary: e.t === 'user.msg'
+          ? ((e.payload as any).text || ((e.payload as any).attachments || []).map((a: any) => a.name).join('、') || '').slice(0, 120)
           : e.t === 'llm.response' ? `assistant ${(e.payload as any).raw?.content?.slice(0, 100) || '(tools)'}`
             : `tool ${(e.payload as any).callId} ${(e.payload as any).outcome}`,
       }))
@@ -515,7 +568,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
               if (!filtered.length) return
               state.cursor = Math.max(state.cursor, ...filtered.map((e: any) => e.seq))
               ws.send(JSON.stringify({ type: 'events', events: filtered }))
-            } else if (msg.type === 'delta' || msg.type === 'run') {
+            } else if (msg.type === 'delta' || msg.type === 'run' || msg.type === 'session') {
               if (state.sessions.has(msg.sessionId)) ws.send(JSON.stringify(msg))
             } else if (msg.type === 'queue') {
               ws.send(JSON.stringify(msg))

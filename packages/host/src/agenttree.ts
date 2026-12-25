@@ -1,5 +1,5 @@
 // AgentTree：子代理创建/结算/消息/退役。从 host.ts 拆出，行为不变。
-import { newId, type SessionHeader, type NewEvent } from '@aganto/schema'
+import { newId, isUntitledSessionName, type SessionHeader, type NewEvent } from '@aganto/schema'
 import { seedEvents } from '@aganto/core'
 import type { Host } from './host.js'
 
@@ -43,7 +43,9 @@ export class AgentTree {
       local = `agent-${n}`
     }
     if (siblings.some((s) => s.name.split('/').pop() === local)) throw new Error(`同级重名 ${local}`)
-    const fullName = `${parent.header.name}/${local}`
+    // 根会话尚未生成标题（空串/占位名）时，子会话只用局部名，避免出现 lead/ 或 / 前缀
+    const parentName = isUntitledSessionName(parent.header.name) ? '' : parent.header.name.trim()
+    const fullName = parentName ? `${parentName}/${local}` : local
     const childId = newId('s')
     const mode = req.mode
     const header: SessionHeader = {

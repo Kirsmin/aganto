@@ -38,7 +38,7 @@ async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name
   await page.locator('.btn-new-chat').click()
   await page.waitForTimeout(500)
   ok('no session created before send', await page.locator('.side-item').count() === beforeCount)
-  ok('draft shows 新会话', (await page.locator('.ch-ses').textContent()).includes('新会话'))
+  ok('draft shows 无会话', (await page.locator('.ch-ses').textContent()).includes('无会话'))
   ok('no logo mark', await page.locator('.brand-mark').count() === 0)
   ok('no mode pill in toolbar', !(await page.locator('.toolbar').textContent()).includes('排队发送'))
 

@@ -5,7 +5,7 @@ import * as fs from 'node:fs'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   NewEvent, JournalEntry, SessionHeader, QueueItem, PlanItem,
-  PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, newId, type Event,
+  PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, newId, isUntitledSessionName, type Event, type UserAttachment,
 } from '@aganto/schema'
 import { Store } from '@aganto/store'
 import { Folder, emptyProjection, type SessionProjection } from '@aganto/core'
@@ -18,6 +18,7 @@ import { RunLoop } from './runloop.js'
 import { ToolExecutor } from './toolexecutor.js'
 import { ApprovalGate } from './approvalgate.js'
 import { AgentTree } from './agenttree.js'
+import { TitleGenerator } from './title.js'
 
 export interface ActiveRun {
   runId: string
@@ -51,7 +52,7 @@ export interface Runtime {
   folder: Folder | null
   projCache: SessionProjection | null
   pinnedTools: HostTool[] | null // run 期间钉住整个工具集（成员 + schema）
-  pendingInsert: { text: string; providerIdOverride?: string } | null
+  pendingInsert: { text: string; providerIdOverride?: string; attachments?: UserAttachment[] } | null
   lastEnv: string // 最近一次 run 的环境上下文（system prompt 尾部）
   fixedPermission: PermissionMode | null // 子 Session 创建时永久固定
 }
@@ -95,6 +96,7 @@ export class Host {
   toolExecutor: ToolExecutor
   approvalGate: ApprovalGate
   agentTree: AgentTree
+  titleGen: TitleGenerator
 
   constructor(opts: HostOptions) {
     this.store = new Store(opts.dataDir)
@@ -133,6 +135,14 @@ export class Host {
     this.toolExecutor = new ToolExecutor(this)
     this.approvalGate = new ApprovalGate(this)
     this.agentTree = new AgentTree(this)
+    this.titleGen = new TitleGenerator(this)
+    // 迁移历史占位会话名（lead / session-N）：根会话置空 → UI 显示「无会话」，首条消息后自动生成标题
+    for (const s of this.store.listSessions()) {
+      if (!s.parentSession && s.name.trim() && isUntitledSessionName(s.name)) {
+        s.name = ''
+        this.store.putSession(s)
+      }
+    }
   }
 
   // ---------- 基础设施 ----------
@@ -256,8 +266,23 @@ export class Host {
   decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user'): { ok: boolean; error?: string } {
     return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by)
   }
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[] } = {}): string {
     return this.runLoop.startRun(sessionId, text, opts)
+  }
+
+  /** 更新会话标题/名称并广播（自动生成标题使用；保留用户手动改名的空间） */
+  renameSession(sessionId: string, name: string): boolean {
+    if (this.closed) return false
+    const header = this.store.getSession(sessionId)
+    if (!header) return false
+    const next = String(name ?? '').trim()
+    if (header.name === next) return false
+    header.name = next
+    this.store.putSession(header)
+    const rt = this.runtimes.get(sessionId)
+    if (rt) rt.header = header
+    this.broadcast({ type: 'session', sessionId, name: next })
+    return true
   }
   drainInjections(sessionId: string, runId: string) { this.runLoop.drainInjections(sessionId, runId) }
   systemPromptFor(sessionId: string, profile: WorkProfile): string { return this.runLoop.systemPromptFor(sessionId, profile) }
@@ -284,22 +309,26 @@ export class Host {
   retire(sessionId: string, reason: string) { this.agentTree.retire(sessionId, reason) }
 
   // ---------- 队列与运行入口 ----------
-  enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string): { runId?: string; queued?: QueueItem } {
+  enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string, attachmentsIn?: UserAttachment[]): { runId?: string; queued?: QueueItem } {
     const rt = this.runtime(sessionId)
+    const attachments = this.runLoop.prepareAttachments(attachmentsIn)
     if (mode === 'abort-insert' && rt.activeRun) {
       // 打断后由 drainQueue 优先启动，避免与队列推进竞态
-      rt.pendingInsert = { text, providerIdOverride }
+      rt.pendingInsert = { text, providerIdOverride, attachments }
       this.interrupt(sessionId, 'hard')
       if (!rt.activeRun) this.drainQueue(sessionId) // run 恰好已结束的兜底
       return {}
     }
     if (rt.activeRun) {
-      const item: QueueItem = { id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: mode === 'insert' ? 'insert' : 'queue', createdAt: Date.now() }
+      const item: QueueItem = {
+        id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: mode === 'insert' ? 'insert' : 'queue', createdAt: Date.now(),
+        ...(attachments?.length ? { attachments } : {}),
+      }
       this.store.queuePush(item)
       this.broadcast({ type: 'queue', projectId: rt.header.projectId, items: this.store.queueList(rt.header.projectId) })
       return { queued: item }
     }
-    const runId = this.startRun(sessionId, text, { providerIdOverride })
+    const runId = this.startRun(sessionId, text, { providerIdOverride, attachments })
     return { runId }
   }
 
@@ -313,8 +342,9 @@ export class Host {
     if (!item) throw new Error('无此队列项')
     this.store.queueRemove(id)
     this.broadcastQueue(item.projectId)
-    return this.enqueueOrStart(item.sessionId, item.text, 'insert')
+    return this.enqueueOrStart(item.sessionId, item.text, 'insert', undefined, item.attachments)
   }
+  // 说明：队列与 pendingInsert 中的附件已在入队时校验/补齐文本；startRun 再校验一次兜底
 
   drainQueue(sessionId: string) {
     if (this.closed) return
@@ -324,7 +354,7 @@ export class Host {
     if (rt.pendingInsert) {
       const p = rt.pendingInsert
       rt.pendingInsert = null
-      this.startRun(sessionId, p.text, { providerIdOverride: p.providerIdOverride })
+      this.startRun(sessionId, p.text, { providerIdOverride: p.providerIdOverride, attachments: p.attachments })
       return
     }
     // 先投递未消费的注入（结算/消息）
@@ -338,7 +368,7 @@ export class Host {
       const next = items[0]
       this.store.queueRemove(next.id)
       this.broadcastQueue(rt.header.projectId)
-      this.startRun(sessionId, next.text)
+      this.startRun(sessionId, next.text, { attachments: next.attachments })
     }
   }
 
@@ -368,9 +398,10 @@ export class Host {
     const events = this.store.sessionEvents(sessionId).filter((e) => e.seq <= fromSeq)
     const newSessionId = newId('s')
     const branchId = newId('br')
+    const baseName = isUntitledSessionName(src.name) ? '会话' : (src.name.split('/').pop() || '会话')
     const header: SessionHeader = {
       ...src, id: newSessionId, parentSession: null, origin: 'fork', delegationDepth: 0,
-      isSeeded: true, name: `${src.name.split('/').pop()}-fork-${branchId.slice(0, 4)}`, branchId, createdAt: Date.now(), retiredAt: null,
+      isSeeded: true, name: `${baseName}-fork-${branchId.slice(0, 4)}`, branchId, createdAt: Date.now(), retiredAt: null,
     }
     this.store.putSession(header)
     const copies: NewEvent[] = events.map((e) => ({

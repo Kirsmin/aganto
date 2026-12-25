@@ -64,12 +64,24 @@ export function isImageResult(r: unknown): r is ToolImageResult {
   return !!r && typeof r === 'object' && (r as any).kind === 'image' && typeof (r as any).blobRef === 'string'
 }
 
+// 用户消息附件：字节走 blob CAS；图片进入多模态输入，文档抽取文本随消息进入上下文
+export const UserAttachment = z.object({
+  blobRef: z.string(),
+  name: z.string(),
+  mediaType: z.string(),
+  size: z.number(),
+  kind: z.enum(['image', 'document']),
+  text: z.string().optional(), // 文档文本抽取（有上限）；图片无
+})
+export type UserAttachment = z.infer<typeof UserAttachment>
+
 // ---------- 事件 payload ----------
 const P = {
   'user.msg': z.object({
     text: z.string(),
     source: z.enum(['user', 'agent-message', 'subagent-settled']),
     from: z.string().optional(),
+    attachments: z.array(UserAttachment).optional(),
   }),
   'run.started': z.object({ profileId: z.string(), model: z.string(), providerId: z.string() }),
   'run.finished': z.object({ stopReason: StopReason, finalText: z.string().optional(), error: z.string().optional() }),
@@ -199,12 +211,18 @@ export const SessionHeader = z.object({
   delegationDepth: z.number(),
   isSeeded: z.boolean(),
   profileId: z.string(),
-  name: z.string(), // 全名 lead / reviewer/checker
+  name: z.string(), // 全名（根会话可为空串 = 尚未生成标题）/ 子会话 a/b
   branchId: z.string(),
   createdAt: z.number(),
   retiredAt: z.number().nullable().optional(),
 })
 export type SessionHeader = z.infer<typeof SessionHeader>
+
+/** 空标题 / 历史默认占位名（lead、session-N）都视为「尚未生成标题」 */
+export function isUntitledSessionName(name: string | null | undefined): boolean {
+  const n = String(name ?? '').trim()
+  return !n || n === 'lead' || /^session-\d+$/.test(n)
+}
 
 export const Project = z.object({
   id: z.string(),
@@ -222,5 +240,6 @@ export const QueueItem = z.object({
   text: z.string(),
   mode: z.enum(['queue', 'insert', 'abort-insert']),
   createdAt: z.number(),
+  attachments: z.array(UserAttachment).optional(),
 })
 export type QueueItem = z.infer<typeof QueueItem>
