@@ -3,7 +3,7 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { pendingApproval, pendingApprovals, approvalReviewFailures, store, toast } from '../../store'
 import { api } from '../../api'
 import { translateGateReason } from '../../utils'
-import { previewRows, argSummary, toolLabel, toolIcon, type DiffRow } from '../../toolsMeta'
+import { previewRows, argSummary, gitKeyFlags, toolLabel, toolIcon, type DiffRow } from '../../toolsMeta'
 import { ACTIVATABLE_SELECTOR, approvalKeyAction, isApplePlatform, type ApprovalKeyAction } from '../../approvalKeys'
 import { isDialogOpen } from '../../dialogStack'
 import Icon from '../Icon.vue'
@@ -159,6 +159,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
             <span class="gen-name">{{ toolLabel(it.tool) }}</span>
             <span class="gen-arg mono">{{ argSummary(it.tool, it.argv) }}</span>
           </div>
+          <div v-if="it.tool === 'git' && gitKeyFlags(it.argv).length" class="res git-flags mono">
+            <span v-for="(f, fi) in gitKeyFlags(it.argv)" :key="fi" class="git-flag">{{ f }}</span>
+          </div>
           <div v-if="(it.resourceKeys || []).length" class="res mono">{{ it.resourceKeys.slice(0, 4).join('、') }}{{ it.resourceKeys.length > 4 ? ` 等 ${it.resourceKeys.length} 项` : '' }}</div>
         </template>
       </div>
@@ -228,6 +231,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
 .gen-name { color: var(--color-text); font-weight: var(--weight-medium); flex: none; }
 .gen-arg { color: var(--color-text-muted); font-size: var(--code-font-size); overflow-wrap: anywhere; min-width: 0; }
 .res { font-size: var(--text-2xs); color: var(--color-text-faint); overflow-wrap: anywhere; }
+.git-flags { display: flex; flex-wrap: wrap; gap: 4px; }
+.git-flag { padding: 1px 6px; border-radius: var(--radius-sm); background: var(--color-fill-1); color: var(--color-text-muted); font-size: var(--text-2xs); }
 
 .af { display: flex; align-items: center; margin-top: 10px; padding: 0 var(--space-4) var(--space-4); flex: none; }
 .abtns { display: flex; justify-content: flex-end; gap: var(--space-2); width: 100%; flex-wrap: wrap; }

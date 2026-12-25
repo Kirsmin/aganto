@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   localDiffRows, diffRowsStats, parseUnifiedDiff, previewRows, toolChips, parseReadRows, toolStatus,
+  argSummary, gitArgsSummary, gitKeyFlags,
 } from './toolsMeta'
 
 describe('本地 diff 与统一 diff 解析', () => {
@@ -57,5 +58,28 @@ describe('工具行 chip 与状态', () => {
     expect(rows[0]).toEqual({ no: 1, text: 'hello' })
     expect(rows[1]).toEqual({ no: 12, text: 'world' })
     expect(rows[2]).toEqual({ no: null, text: '[PARTIAL] next offset=13' })
+  })
+})
+
+describe('git 参数摘要与审批关键开关', () => {
+  test('argSummary git 包含 remote/amend/staged/ref/paths 完整参数', () => {
+    expect(argSummary('git', { op: 'push', remote: 'upstream', ref: 'feature/x' })).toBe('push remote=upstream ref=feature/x')
+    expect(argSummary('git', { op: 'push' })).toBe('push')
+    const commit = argSummary('git', { op: 'commit', amend: true, staged: true, message: 'fix bug', paths: ['a.ts', 'b.ts'] })
+    expect(commit).toContain('--amend')
+    expect(commit).toContain('--staged')
+    expect(commit).toContain('msg=fix bug')
+    expect(commit).toContain('a.ts')
+    expect(commit).toContain('b.ts')
+    expect(gitArgsSummary({ op: 'log', ref: 'HEAD~2', limit: 5 })).toBe('log ref=HEAD~2 limit=5')
+    expect(gitArgsSummary({ op: 'switch', name: 'dev', create: true })).toBe('switch name=dev --create')
+  })
+
+  test('gitKeyFlags 暴露 push remote/ref 与 commit amend 等关键开关', () => {
+    expect(gitKeyFlags({ op: 'push' })).toEqual(['remote=origin', 'ref=当前分支'])
+    expect(gitKeyFlags({ op: 'push', remote: 'fork', ref: 'topic' })).toEqual(['remote=fork', 'ref=topic'])
+    expect(gitKeyFlags({ op: 'commit', amend: true, staged: true, paths: ['a.ts'] })).toEqual(['--amend（改写历史）', '--staged', '1 个路径'])
+    expect(gitKeyFlags({ op: 'diff', staged: true })).toEqual(['--staged'])
+    expect(gitKeyFlags({ op: 'status' })).toEqual([])
   })
 })
