@@ -1,6 +1,7 @@
 import { reactive, computed } from 'vue'
 import { sessionTitle } from './utils'
-import { buildTurns, type TimelineItem } from './turns'
+import type { TimelineItem } from './turns'
+import { buildTurnsCached, invalidateTurnsCache } from './turnsCache'
 import { derivePendingApprovals, deriveReviewerFailures, type ApprovalView } from './approvals'
 import { resolveAgentStatus } from './agentStatus'
 import type { ToolPair } from './toolsMeta'
@@ -89,6 +90,7 @@ export const draftAttachmentsCache = new Map<string, DraftAttachmentSeed[]>()
 let seenSeq = new Set<number>()
 
 export function resetEvents() {
+  invalidateTurnsCache()
   seenSeq = new Set()
   store.events = []
   store.lastSeq = 0
@@ -163,7 +165,7 @@ export function runToastAction() {
 // waiting-approval 时回合并没有结束（工具调用还挂着），保持 live
 const LIVE_RUN_STATUSES = new Set(['running', 'waiting-approval'])
 export const runActive = computed<boolean>(() => LIVE_RUN_STATUSES.has(store.run?.status || ''))
-export const turns = computed<TimelineItem[]>(() => buildTurns(store.events, runActive.value))
+export const turns = computed<TimelineItem[]>(() => buildTurnsCached(store.events, runActive.value))
 
 export function windowRows<T>(rows: T[], limit: number): T[] {
   return limit > 0 && rows.length > limit ? rows.slice(rows.length - limit) : rows

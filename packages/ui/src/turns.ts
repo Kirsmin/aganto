@@ -200,7 +200,7 @@ export function respToolCalls(raw: any): PendingToolCall[] {
   return out
 }
 
-export function buildTurns(evs: any[], running = false): TimelineItem[] {
+export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: number; initialTs?: number } = {}): TimelineItem[] {
   const items: TimelineItem[] = []
   let cur: AssistantTurn | null = null
   let lastReqTs = 0
@@ -208,8 +208,9 @@ export function buildTurns(evs: any[], running = false): TimelineItem[] {
   const toolKeyCount = new Map<string, number>()
   // 上下文条目顺序号：ctx.edit 的 anchorSeq 是全局事件序号，直接显示成「第 N 条」会误导
   const msgOrdinal = new Map<number, number>()
+  const ordBase = opts.ordinalBase ?? 0
 
-  let lastEvTs = 0
+  let lastEvTs = opts.initialTs ?? 0
   const pairsByCall = new Map<string, ToolPair[]>()
   const nextToolKey = (callId: string): string => {
     const n = (toolKeyCount.get(callId) || 0) + 1
@@ -244,7 +245,7 @@ export function buildTurns(evs: any[], running = false): TimelineItem[] {
     lastReqTs = 0
   }
   const noteMsgSeq = (ev: any) => {
-    if (typeof ev?.seq === 'number' && !msgOrdinal.has(ev.seq)) msgOrdinal.set(ev.seq, msgOrdinal.size + 1)
+    if (typeof ev?.seq === 'number' && !msgOrdinal.has(ev.seq)) msgOrdinal.set(ev.seq, ordBase + msgOrdinal.size + 1)
   }
 
   const ensureTurn = (ev: any): AssistantTurn => {
