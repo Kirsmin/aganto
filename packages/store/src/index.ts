@@ -75,6 +75,12 @@ export class Store {
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, tool TEXT NOT NULL,
       resource_prefix TEXT NOT NULL, expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS session_counts(session_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS usage(
+      session_id TEXT NOT NULL, model TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_hit_tokens INTEGER NOT NULL DEFAULT 0, cache_miss_tokens INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(session_id, model));
+    CREATE TABLE IF NOT EXISTS session_last_model(session_id TEXT PRIMARY KEY, model TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS jobs(
       job_id TEXT PRIMARY KEY, session_id TEXT, project_id TEXT,
       command TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -99,6 +105,57 @@ export class Store {
       for (const r of rows) { try { upd.run(JSON.parse(r.json).projectId, r.id) } catch { /* ignore */ } }
       this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id)')
     } catch { /* 已存在 */ }
+    // usage 表回填（首次升级）：从历史 llm.request/llm.response 事件按会话汇总
+    try {
+      const ucnt = (this.db.query('SELECT COUNT(*) AS n FROM usage').get() as any).n
+      const ecnt = (this.db.query("SELECT COUNT(*) AS n FROM events WHERE t IN ('llm.request','llm.response')").get() as any).n
+      if (Number(ucnt) === 0 && Number(ecnt) > 0) this.backfillUsage()
+    } catch { /* 回填失败不阻塞启动 */ }
+  }
+
+  private readPayloadJson(payload: string): any {
+    try {
+      const p = JSON.parse(payload)
+      if (p && typeof p === 'object' && p.$blob) return JSON.parse(this.blobGet(p.$blob))
+      return p
+    } catch { return null }
+  }
+
+  /** 从历史事件重建 usage 汇总（升级迁移用） */
+  private backfillUsage() {
+    const rows = this.db.query("SELECT session_id, t, payload FROM events WHERE t IN ('llm.request','llm.response') ORDER BY seq").all() as any[]
+    const lastModel = new Map<string, string>()
+    const tx = this.db.transaction(() => {
+      for (const r of rows) {
+        const p = this.readPayloadJson(r.payload)
+        if (!p) continue
+        if (r.t === 'llm.request') {
+          if (typeof p.model === 'string') lastModel.set(r.session_id, p.model)
+          continue
+        }
+        const u = p.usage
+        if (!u) continue
+        this.addUsageRow(r.session_id, lastModel.get(r.session_id) ?? '', u)
+      }
+      for (const [sid, model] of lastModel) {
+        this.db.query('INSERT INTO session_last_model(session_id,model) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET model=excluded.model').run(sid, model)
+      }
+    })
+    tx()
+  }
+
+  private addUsageRow(sessionId: string, model: string, u: any) {
+    const n = [u.inputTokens, u.outputTokens, u.cacheHitTokens, u.cacheMissTokens].map((x) => Number(x) || 0)
+    if (!n.some((x) => x !== 0)) return // 全零（分叉复制的归零用量）不建行，避免重复计费
+    this.db.query(
+      `INSERT INTO usage(session_id,model,input_tokens,output_tokens,cache_hit_tokens,cache_miss_tokens)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(session_id,model) DO UPDATE SET
+         input_tokens=input_tokens+excluded.input_tokens,
+         output_tokens=output_tokens+excluded.output_tokens,
+         cache_hit_tokens=cache_hit_tokens+excluded.cache_hit_tokens,
+         cache_miss_tokens=cache_miss_tokens+excluded.cache_miss_tokens`,
+    ).run(sessionId, model, Number(u.inputTokens) || 0, Number(u.outputTokens) || 0, Number(u.cacheHitTokens) || 0, Number(u.cacheMissTokens) || 0)
   }
 
   // ---------- blob CAS ----------
@@ -176,6 +233,18 @@ export class Store {
       for (const e of out) counts.set(e.sessionId, (counts.get(e.sessionId) ?? 0) + 1)
       for (const [sid, n] of counts) {
         this.db.query('INSERT INTO session_counts(session_id,n) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET n=n+excluded.n').run(sid, n)
+      }
+      // usage 增量维护（commit 时同步更新，/api/usage 不再全量 fold 所有会话）
+      for (const e of out) {
+        if (e.t === 'llm.request') {
+          const model = String((e.payload as any)?.model ?? '')
+          this.db.query('INSERT INTO session_last_model(session_id,model) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET model=excluded.model').run(e.sessionId, model)
+        } else if (e.t === 'llm.response') {
+          const u = (e.payload as any)?.usage
+          if (!u) continue
+          const lm = this.db.query('SELECT model FROM session_last_model WHERE session_id=?').get(e.sessionId) as any
+          this.addUsageRow(e.sessionId, lm?.model ?? '', u)
+        }
       }
     })
     tx()
@@ -287,6 +356,8 @@ export class Store {
         this.db.query('DELETE FROM sessions WHERE id=?').run(id)
         this.db.query('DELETE FROM session_counts WHERE session_id=?').run(id)
         this.db.query('DELETE FROM jobs WHERE session_id=?').run(id)
+        this.db.query('DELETE FROM usage WHERE session_id=?').run(id)
+        this.db.query('DELETE FROM session_last_model WHERE session_id=?').run(id)
         this.db.query("DELETE FROM kv WHERE key='fixedPerm:' || ? OR key LIKE 'settledConsumed:' || ? || ':%'").run(id, id)
       }
     })
@@ -409,6 +480,30 @@ export class Store {
   }
   queueEdit(id: string, text: string) { this.db.query('UPDATE queue SET text=? WHERE id=?').run(text, id) }
   queueRemove(id: string) { this.db.query('DELETE FROM queue WHERE id=?').run(id) }
+
+  // ---------- usage（commit 时增量维护的会话/模型汇总） ----------
+  usageSummary(projectId?: string): {
+    inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number
+    byModel: Record<string, { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }>
+  } {
+    const rows = (projectId
+      ? this.db.query(
+        `SELECT u.model, u.input_tokens, u.output_tokens, u.cache_hit_tokens, u.cache_miss_tokens
+         FROM usage u JOIN sessions s ON s.id=u.session_id WHERE s.project_id=?`,
+      ).all(projectId)
+      : this.db.query('SELECT model, input_tokens, output_tokens, cache_hit_tokens, cache_miss_tokens FROM usage').all()) as any[]
+    const total = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+    const byModel: Record<string, { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }> = {}
+    for (const r of rows) {
+      const m = byModel[r.model] ?? (byModel[r.model] = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 })
+      for (const [key, col] of [['inputTokens', 'input_tokens'], ['outputTokens', 'output_tokens'], ['cacheHitTokens', 'cache_hit_tokens'], ['cacheMissTokens', 'cache_miss_tokens']] as const) {
+        const v = Number(r[col]) || 0
+        total[key] += v
+        m[key] += v
+      }
+    }
+    return { ...total, byModel }
+  }
 
   // ---------- jobs（后台任务元信息持久化） ----------
   jobPut(j: JobRecord) {

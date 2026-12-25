@@ -632,28 +632,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({ messageId })
   })
 
-  // ---------- usage（三计数：Cache Hit / Cache Miss / Output；费用统计已移除） ----------
+  // ---------- usage（三计数：Cache Hit / Cache Miss / Output；commit 时增量维护 usage 表） ----------
   app.get('/api/usage', (c) => {
     const projectId = c.req.query('projectId')
-    const sessions = host.store.listSessions(projectId || undefined)
-    const total = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
-    const byModel: Record<string, { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }> = {}
-    for (const s of sessions) {
-      const proj = host.projection(s.id)
-      total.inputTokens += proj.usage.inputTokens
-      total.outputTokens += proj.usage.outputTokens
-      total.cacheHitTokens += proj.usage.cacheHitTokens
-      total.cacheMissTokens += proj.usage.cacheMissTokens
-      for (const step of proj.steps) {
-        if (!step.usage) continue
-        const m = byModel[step.model] ?? (byModel[step.model] = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 })
-        m.inputTokens += step.usage.inputTokens
-        m.outputTokens += step.usage.outputTokens
-        m.cacheHitTokens += step.usage.cacheHitTokens ?? 0
-        m.cacheMissTokens += step.usage.cacheMissTokens ?? 0
-      }
-    }
-    return c.json({ ...total, byModel })
+    return c.json(host.store.usageSummary(projectId || undefined))
   })
 
   // ---------- WS ----------
