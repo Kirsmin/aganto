@@ -13,7 +13,7 @@ export interface SlashCommand {
 export const SLASH_COMMANDS: SlashCommand[] = [
   { id: 'new', title: '新建会话', hint: '清空当前草稿，开始一段新对话', icon: 'chat-new', kbd: '⌘K', scope: 'always' },
   { id: 'stop', title: '立即停止', hint: '中止正在运行的任务', icon: 'stop', scope: 'running' },
-  { id: 'usage', title: '会话信息', hint: 'Token、费用、耗时分布与运行回放', icon: 'activity', scope: 'session' },
+  { id: 'usage', title: '会话信息', hint: 'Token、缓存命中、耗时分布与运行回放', icon: 'activity', scope: 'session' },
   { id: 'context', title: '上下文管理', hint: '查看并编辑下一次发送给模型的历史', icon: 'layers', scope: 'session' },
   { id: 'permission', title: '确认方式', hint: '逐步确认 / 敏感操作确认 / 完全自动', icon: 'shield-check', scope: 'always' },
   { id: 'model', title: '选择模型服务', hint: '仅覆盖本次发送使用的服务', icon: 'cpu', scope: 'always' },

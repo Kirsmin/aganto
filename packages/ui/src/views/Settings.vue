@@ -5,7 +5,7 @@ import { store, toast } from '../store'
 import { api } from '../api'
 import {
   fmtDate, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, PASSBACK_OPTIONS,
-  CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS,
+  CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
 } from '../utils'
 import Icon from '../components/Icon.vue'
 import Dialog from '../components/Dialog.vue'
@@ -15,7 +15,7 @@ const emit = defineEmits<{ 'expand-side': []; back: [] }>()
 
 // ---------- 分区 ----------
 const SECTIONS = [
-  { id: 'providers', label: '模型服务', icon: 'cpu', desc: '配置兼容 OpenAI Chat Completions 接口的模型提供方' },
+  { id: 'providers', label: '模型服务', icon: 'cpu', desc: '配置兼容 OpenAI Chat Completions / Responses API 的模型提供方' },
   { id: 'profiles', label: '工作模式', icon: 'settings', desc: '定义新建会话时使用的模型、提示词与工具集' },
   { id: 'messaging', label: '消息与队列', icon: 'message', desc: '会话运行中发送新消息时的默认处理方式' },
   { id: 'approval', label: '审批与安全', icon: 'shield-check', desc: '操作确认、授权记忆与系统资源限制' },
@@ -34,9 +34,9 @@ const busy = ref('')
 interface PRow {
   id: string; baseURL: string; apiKey: string; model: string
   thinking: string; reasoningPassback: string; supportsTools: boolean
-  cacheUsageFields: string; toolChoiceRestricted: boolean
+  cacheUsageFields: string; apiStyle: string
+  contextWindow: any; defaultMaxTokens: any
   ignored: string
-  price: { input: number; output: number; cacheHit: number }
   _preset: string
   _new: boolean
   _open: boolean
@@ -64,9 +64,9 @@ function normProvider(p: any): PRow {
     id: p.id ?? '', baseURL: p.baseURL ?? '', apiKey: p.apiKey ?? '', model: p.model ?? '',
     thinking: p.thinking ?? 'off', reasoningPassback: p.reasoningPassback ?? 'always',
     supportsTools: p.supportsTools ?? true, cacheUsageFields: p.cacheUsageFields ?? 'none',
-    toolChoiceRestricted: p.toolChoiceRestricted ?? false,
+    apiStyle: p.apiStyle ?? 'chat',
+    contextWindow: p.contextWindow ?? '', defaultMaxTokens: p.defaultMaxTokens ?? '',
     ignored: [...(p.ignoredParams || [])].join(', '),
-    price: { input: p.price?.input ?? 0, output: p.price?.output ?? 0, cacheHit: p.price?.cacheHit ?? 0 },
     _preset: '', _new: false, _open: false, _probe: null,
   }
 }
@@ -74,9 +74,10 @@ function serializeProvider(p: PRow) {
   return {
     id: p.id.trim(), baseURL: p.baseURL.trim(), apiKey: p.apiKey, model: p.model.trim(),
     thinking: p.thinking, reasoningPassback: p.reasoningPassback, supportsTools: p.supportsTools,
-    cacheUsageFields: p.cacheUsageFields, toolChoiceRestricted: p.toolChoiceRestricted,
+    cacheUsageFields: p.cacheUsageFields, apiStyle: p.apiStyle,
+    contextWindow: p.contextWindow === '' || p.contextWindow == null ? undefined : Number(p.contextWindow),
+    defaultMaxTokens: p.defaultMaxTokens === '' || p.defaultMaxTokens == null ? undefined : Number(p.defaultMaxTokens),
     ignoredParams: p.ignored.split(',').map(s => s.trim()).filter(Boolean),
-    price: { input: Number(p.price.input) || 0, output: Number(p.price.output) || 0, cacheHit: Number(p.price.cacheHit) || 0 },
   }
 }
 function forSaveProvider(p: PRow) {
@@ -127,6 +128,7 @@ async function load() {
     profiles.value = (pf.profiles || []).map((p: any) => ({ ...p, tools: [...(p.tools || [])], params: { ...(p.params || {}) }, _new: false }))
     settings.value = st.settings ? JSON.parse(JSON.stringify(st.settings)) : null
     if (settings.value && !settings.value.messaging) settings.value.messaging = { defaultMode: 'queue' }
+    if (settings.value && !settings.value.recovery) settings.value.recovery = { autoResume: false }
     devices.value = dv.devices || []
     plugins.value = pl.plugins || []
     if (!selProfile.value || !profiles.value.some(p => p.id === selProfile.value)) selProfile.value = profiles.value[0]?.id || ''
@@ -179,7 +181,9 @@ function applyPreset(row: PRow, name: string) {
   if (pre.model != null) row.model = pre.model
   if (pre.cacheUsageFields != null) row.cacheUsageFields = pre.cacheUsageFields
   if (pre.reasoningPassback != null) row.reasoningPassback = pre.reasoningPassback
-  if (pre.price != null) row.price = { ...pre.price }
+  if (pre.contextWindow != null) row.contextWindow = pre.contextWindow
+  if (pre.defaultMaxTokens != null) row.defaultMaxTokens = pre.defaultMaxTokens
+  if (pre.apiStyle != null) row.apiStyle = pre.apiStyle
   if (row._new && /^provider-/.test(row.id)) row.id = name
 }
 async function probe(row: PRow) {
@@ -369,7 +373,7 @@ async function saveCurrent() {
                 </div>
 
                 <details class="adv">
-                  <summary>高级设置（思考、回传、缓存、计价）</summary>
+                  <summary>高级设置（思考、回传、缓存、API 方言）</summary>
                   <div class="form-grid">
                     <div class="form-row"><label>思考强度</label>
                       <select v-model="p.thinking"><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
@@ -380,14 +384,15 @@ async function saveCurrent() {
                     <div class="form-row"><label>缓存用量统计</label>
                       <select v-model="p.cacheUsageFields"><option v-for="o in CACHE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
                     </div>
+                    <div class="form-row"><label>API 方言</label>
+                      <select v-model="p.apiStyle"><option v-for="o in API_STYLE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                    </div>
                     <div class="form-row"><label>忽略的参数</label><input type="text" v-model="p.ignored" placeholder="逗号分隔，如 temperature, top_p" /></div>
-                    <div class="form-row"><label>输入单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.input" /><span class="unit">¥ / 1M</span></div>
-                    <div class="form-row"><label>输出单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.output" /><span class="unit">¥ / 1M</span></div>
-                    <div class="form-row"><label>缓存命中单价</label><input type="number" step="0.1" min="0" v-model.number="p.price.cacheHit" /><span class="unit">¥ / 1M</span></div>
+                    <div class="form-row"><label>上下文窗口</label><input type="number" min="0" v-model="p.contextWindow" placeholder="如 128000" /><span class="unit">token</span></div>
+                    <div class="form-row"><label>默认输出上限</label><input type="number" min="0" v-model="p.defaultMaxTokens" placeholder="如 8192" /><span class="unit">token</span></div>
                     <div class="form-row"><label>能力开关</label>
                       <div class="chk-row">
                         <label class="chk"><input type="checkbox" v-model="p.supportsTools" /><span>支持工具调用</span></label>
-                        <label class="chk"><input type="checkbox" v-model="p.toolChoiceRestricted" /><span>工具选择受限</span></label>
                       </div>
                     </div>
                   </div>
@@ -485,6 +490,10 @@ async function saveCurrent() {
                     </span>
                   </label>
                 </div>
+              </div>
+              <div class="sg-row">
+                <span class="rlabel">重启后自动续跑<span class="hint">host 重启后自动继续队列与未投递消息（默认关闭，避免无人值守发起请求）</span></span>
+                <label class="chk"><input type="checkbox" v-model="settings.recovery.autoResume" /><span>{{ settings.recovery.autoResume ? '自动续跑' : '等待手动发送' }}</span></label>
               </div>
             </div>
           </section>

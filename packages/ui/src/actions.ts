@@ -209,7 +209,7 @@ export async function refreshProjectUsage() {
       inputTokens: u?.inputTokens || 0,
       outputTokens: u?.outputTokens || 0,
       cacheHitTokens: u?.cacheHitTokens || 0,
-      cost: u?.cost || 0,
+      cacheMissTokens: u?.cacheMissTokens || 0,
       byModel: u?.byModel || [],
     }
   } catch { /* ignore */ }

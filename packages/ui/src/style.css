@@ -951,7 +951,10 @@ label.chk, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: p
 }
 .ctx-meter:hover { background: var(--color-hover); color: var(--color-text); }
 .ctx-meter svg { color: var(--color-text-faint); }
-.ctx-meter-cost { color: var(--color-text-faint); }
+.ctx-meter-win { color: var(--color-text-faint); }
+.ctx-meter-win.warn { color: var(--color-warning, #d97706); font-weight: 600; }
+.retry-note { color: var(--color-warning, #d97706); font-size: var(--text-xs); }
+.retry-last { margin-left: var(--space-2); }
 
 .stop-wrap { position: relative; display: flex; align-items: center; }
 .stop {
@@ -1394,7 +1397,7 @@ label.chk, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: p
   .form-row > label, .form-row > .fr-head > label { width: 100%; }
   .sg-row .rlabel { min-width: 0; flex-basis: 100%; }
   .sg-row input[type="text"], .sg-row input[type="password"], .sg-row input[type="number"], .sg-row select { min-width: 0; flex: 1 1 auto; }
-  .ctx-meter-cost { display: none; }
+  .ctx-meter-win { display: none; }
   .save-bar { flex-wrap: wrap; }
 }
 

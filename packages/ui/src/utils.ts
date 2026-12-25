@@ -19,15 +19,6 @@ export function fmtDur(ms: number | undefined | null): string {
   return m + 'm' + String(Math.round((v % 60000) / 1000)).padStart(2, '0') + 's'
 }
 
-export function fmtCost(c: number | undefined | null): string {
-  if (c == null || isNaN(c as number)) return '0'
-  const v = c as number
-  if (v === 0) return '0'
-  if (v < 0.01) return v.toFixed(4)
-  if (v < 1) return v.toFixed(3)
-  return v.toFixed(2)
-}
-
 function p2(x: number): string { return String(x).padStart(2, '0') }
 
 export function fmtTime(ts: number): string {
@@ -97,6 +88,10 @@ export function argSummary(tool: string, argv: any): string {
     case 'subagent': return oneLine(a.description ?? a.prompt ?? '', 50)
     case 'send_message': return `→ ${a.agent_id ?? ''}：${oneLine(a.message ?? '', 36)}`
     case 'list_agents': return a.scope ?? 'children'
+    case 'MultiEdit': return `${a.file_path ?? ''} · ${a.edits?.length ?? 0} 处`
+    case 'job_output': return String(a.job_id ?? '') + (a.offset != null ? ` @${a.offset}` : '')
+    case 'job_kill': return String(a.job_id ?? '')
+    case 'web_fetch': return oneLine(a.url ?? '', 60)
     default: return oneLine(JSON.stringify(a), 60)
   }
 }
@@ -120,9 +115,10 @@ export const MESSAGE_MODE_OPTIONS = [
 ] as const
 
 export const TOOL_LABELS: Record<string, string> = {
-  Read: '读取文件', Edit: '修改文件', Write: '写入文件', Delete: '删除文件', Move: '移动文件',
+  Read: '读取文件', Edit: '修改文件', MultiEdit: '批量修改', Write: '写入文件', Delete: '删除文件', Move: '移动文件',
   Glob: '查找文件', Grep: '搜索内容', Bash: '执行命令', git: 'Git 操作', TodoWrite: '更新待办',
   expand: '读取完整结果', subagent: '调用子代理', send_message: '发送代理消息', list_agents: '查看代理列表',
+  job_output: '读取任务输出', job_kill: '终止后台任务', web_fetch: '抓取网页',
 }
 
 export const STOP_REASON_LABELS: Record<string, string> = {
@@ -149,12 +145,15 @@ export const RULE_KIND_OPTIONS = [
   { id: 'path-outside-workspace', label: '项目目录外的路径', needsPattern: false, hint: '访问或修改当前项目目录之外的任何文件' },
   { id: 'path-glob', label: '指定文件或目录', needsPattern: true, hint: '匹配路径通配符，例如 **/.ssh/**' },
   { id: 'exec-bit', label: '赋予可执行权限', needsPattern: false, hint: '修改文件权限，使其可以作为程序执行' },
-  { id: 'undo-none', label: '无法撤销的操作', needsPattern: false, hint: '执行后无法通过撤销恢复的操作' },
+  { id: 'destructive', label: '不可逆操作', needsPattern: false, hint: '删除文件、丢弃工作区改动等无法恢复的操作' },
   { id: 'network', label: '访问外部网络', needsPattern: false, hint: '通过 curl、ssh 等命令连接外部服务' },
 ] as const
 
 export const THINKING_OPTIONS = [
-  { id: 'off', label: '关闭' }, { id: 'low', label: '低' }, { id: 'high', label: '高' }, { id: 'max', label: '最高' },
+  { id: 'off', label: '关闭' }, { id: 'low', label: '低' }, { id: 'medium', label: '中' }, { id: 'high', label: '高' }, { id: 'max', label: '最高' },
+]
+export const API_STYLE_OPTIONS = [
+  { id: 'chat', label: 'Chat Completions' }, { id: 'responses', label: 'Responses API' },
 ]
 export const PASSBACK_OPTIONS = [
   { id: 'always', label: '始终回传' }, { id: 'when-tools', label: '仅工具调用时' }, { id: 'never', label: '不回传' },
@@ -178,17 +177,17 @@ export function stopReasonLabel(sr: string): string {
   return STOP_REASON_LABELS[sr] || sr || ''
 }
 
-export function undoLabel(undo: any): string {
-  if (!undo) return '—'
-  if (undo.kind === 'restore') return '可撤销'
-  if (undo.kind === 'compensate') return '撤销需确认'
-  if (undo.kind === 'none') return undo.reason === '只读' ? '只读操作' : '不可撤销'
-  return '—'
+export function itemKindLabel(item: any): string {
+  if (!item) return '—'
+  if (item.readonly) return '只读操作'
+  if (item.destructive) return '不可逆操作'
+  return '常规操作'
 }
 
 export function translateGateReason(reason: string): string {
   return String(reason || '')
     .replace('人工档位，全部计划需人审', '当前为逐步确认模式')
+    .replace('人工档位，全部写操作需人审', '当前为逐步确认模式')
     .replace('workspace 外路径', '项目目录外路径')
     .replace('敏感路径', '命中敏感路径')
     .replace('置可执行位', '将文件设为可执行')
@@ -282,23 +281,27 @@ export function sysKind(t: string): SysKind {
 export const TOOL_HINTS: Record<string, string> = {
   Read: '读取文件内容（可按行区间）',
   Edit: '精确匹配替换文件内容',
+  MultiEdit: '一次原子写入多处替换',
   Write: '写入或覆盖文件',
   Glob: '按通配符查找文件',
   Grep: '按正则搜索文件内容',
-  Bash: '执行 shell 命令',
-  git: 'git 操作（status/diff/commit 等）',
-  Delete: '删除文件',
+  Bash: '执行 shell 命令（项目内免审）',
+  git: 'git 操作（status/diff/commit/push 等）',
+  Delete: '删除文件（不可逆，需确认）',
   Move: '移动或重命名文件',
   TodoWrite: '维护任务清单',
   expand: '读取被截断的完整结果',
   subagent: '派生子代理执行子任务',
   send_message: '给子代理发送消息',
   list_agents: '查看子代理列表',
+  job_output: '读取后台任务输出',
+  job_kill: '终止后台任务',
+  web_fetch: '抓取公开网页文本',
 }
 
 export const TOOL_GROUPS: Array<{ label: string; tools: string[] }> = [
-  { label: '文件', tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Delete', 'Move'] },
-  { label: '执行', tools: ['Bash', 'git'] },
+  { label: '文件', tools: ['Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Delete', 'Move'] },
+  { label: '执行', tools: ['Bash', 'git', 'job_output', 'job_kill'] },
   { label: '协作', tools: ['TodoWrite', 'subagent', 'send_message', 'list_agents'] },
-  { label: '其他', tools: ['expand'] },
+  { label: '其他', tools: ['expand', 'web_fetch'] },
 ]

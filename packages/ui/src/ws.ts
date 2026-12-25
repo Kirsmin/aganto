@@ -78,8 +78,19 @@ function handle(msg: any) {
     case 'hello':
       // 连接确认；订阅已在 onopen 发送
       break
-    case 'events':
-      pushEvents(msg.events || [])
+    case 'events': {
+      const evs = msg.events || []
+      pushEvents(evs)
+      // 每步边界清空流式缓冲：llm.response 已进时间线 / 新 llm.request 开始新一步
+      const mine = evs.filter((e: any) => !store.sessionId || e.sessionId === store.sessionId)
+      if (mine.some((e: any) => e.t === 'llm.response' || e.t === 'llm.request')) clearDelta()
+      if (mine.some((e: any) => e.t === 'llm.request')) store.llmRetry = null
+      break
+    }
+    case 'llm-retry':
+      if (msg.sessionId && store.sessionId && msg.sessionId !== store.sessionId) break
+      clearDelta() // 重试从头重发 SSE，丢弃半成品
+      store.llmRetry = { attempt: msg.attempt, maxAttempts: msg.maxAttempts, delayMs: msg.delayMs, error: msg.error, at: Date.now() }
       break
     case 'delta':
       if (msg.sessionId && store.sessionId && msg.sessionId !== store.sessionId) break
@@ -93,7 +104,7 @@ function handle(msg: any) {
     case 'run':
       if (msg.sessionId && store.sessionId && msg.sessionId !== store.sessionId) break
       store.run = { runId: msg.runId, status: msg.status }
-      if (msg.status === 'idle' || msg.status === 'paused') clearDelta()
+      if (msg.status === 'idle' || msg.status === 'paused') { clearDelta(); store.llmRetry = null }
       break
     case 'queue':
       if (msg.projectId && store.projectId && msg.projectId !== store.projectId) break

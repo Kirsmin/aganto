@@ -7,9 +7,9 @@ import {
 import { api } from '../api'
 import { openSession, createSession, retireSession, refreshProjectUsage, refreshContextEstimate, setPermission, startNewSession } from '../actions'
 import {
-  fmtTok, fmtDur, fmtCost, fmtTime, fmtDate, pct, oneLine, argSummary, respText, respReasoning,
+  fmtTok, fmtDur, fmtTime, fmtDate, pct, oneLine, argSummary, respText, respReasoning,
   sysText, sysKind, showTip, hideTip, diffLines, isBlob,
-  toolLabel, stopReasonLabel, TOOL_OUTCOME_LABELS, undoLabel, QUEUE_MODE_LABELS,
+  toolLabel, stopReasonLabel, TOOL_OUTCOME_LABELS, itemKindLabel, QUEUE_MODE_LABELS,
   PERMISSION_OPTIONS, permissionLabel, translateGateReason,
 } from '../utils'
 import { slashQuery, matchCommands, type SlashCommand } from '../commands'
@@ -75,13 +75,14 @@ function toolBlobRef(t: ToolPair): string {
 }
 function canDiff(t: ToolPair): boolean {
   const tool = t.started?.payload?.tool
-  return (tool === 'Edit' || tool === 'Write' || tool === 'Delete' || tool === 'Move') && !!t.finished
+  return (tool === 'Edit' || tool === 'MultiEdit' || tool === 'Write' || tool === 'Delete' || tool === 'Move') && !!t.finished
 }
 
 const TOOL_ICONS: Record<string, string> = {
   Read: 'file-text', Edit: 'pencil', Write: 'file-plus', Delete: 'trash', Move: 'arrow-right-left',
   Glob: 'folder', Grep: 'search', Bash: 'terminal', git: 'git-branch', TodoWrite: 'check-list',
   expand: 'expand', subagent: 'sparkles', send_message: 'message', list_agents: 'users',
+  MultiEdit: 'pencil', job_output: 'terminal', job_kill: 'power', web_fetch: 'globe',
 }
 function toolIcon(name: string): string { return TOOL_ICONS[name] || 'box' }
 
@@ -116,7 +117,7 @@ function toggleTool(t: ToolPair) {
 const showInfo = ref(false)
 const useg = computed(() => {
   const u = sessionUsage.value
-  const miss = Math.max(0, u.inputTokens - u.cacheHitTokens)
+  const miss = u.cacheMissTokens || Math.max(0, u.inputTokens - u.cacheHitTokens)
   const total = miss + u.cacheHitTokens + u.outputTokens || 1
   return [
     { cls: 'seg-miss', name: '输入（未命中缓存）', tk: miss, w: miss / total * 100 },
@@ -281,8 +282,10 @@ async function send() {
     })
     draft.value = ''
     autosize()
-    if (r?.queued) toast('已加入待发送队列')
+    if (r?.queued) toast(mode.value === 'insert' ? '将在当前步骤结束后插入' : '已加入待发送队列')
     else if (r?.runId) toast(mode.value === 'abort-insert' ? '已停止当前任务并发送' : '已开始处理')
+    // 首次交互时请求通知权限（用于后台标签页的审批/完成提示）
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission()
   } catch (e: any) { toast('发送失败：' + e.message, true) }
   finally { sending.value = false }
 }
@@ -310,28 +313,15 @@ function autosize() {
 }
 watch(draft, () => nextTick(autosize))
 
-async function doInterrupt(level: 'soft' | 'hard' | 'rewind') {
+async function doInterrupt(level: 'soft' | 'hard') {
   stopMenu.value = false
   try {
     await api.interrupt({ sessionId: store.sessionId, level })
-    toast(level === 'soft' ? '将在当前步骤完成后停止' : (level === 'hard' ? '已立即停止' : '已停止并尝试撤销修改'))
+    toast(level === 'soft' ? '将在当前步骤完成后停止' : '已立即停止')
   } catch (e: any) { toast('停止失败：' + e.message, true) }
 }
-function interrupt(level: 'soft' | 'hard' | 'rewind') {
-  if (level === 'rewind') {
-    stopMenu.value = false
-    ask({ title: '停止并撤销本轮修改？', desc: '立即中止当前任务，并尝试撤销本轮已经执行的文件修改。', confirmText: '停止并撤销', danger: true }, () => doInterrupt('rewind'))
-    return
-  }
+function interrupt(level: 'soft' | 'hard') {
   doInterrupt(level)
-}
-async function undo() {
-  kebab.value = false
-  try {
-    const r = await api.undo({ sessionId: store.sessionId, lastN: 1 })
-    const n = (r?.results || []).length
-    toast(`已撤销最近 ${n} 项修改`)
-  } catch (e: any) { toast('撤销失败：' + e.message, true) }
 }
 
 // ---------- 队列 ----------
@@ -409,6 +399,56 @@ const runningAgents = computed(() => childAgents.value.filter(n => n.status === 
 
 async function pickPermission(m: 'manual' | 'auto' | 'full') { permMenu.value = false; await setPermission(m) }
 
+// ---------- 上下文窗口占用 ----------
+const ctxWindow = computed(() => {
+  const prof = store.profiles.find(p => p.id === (store.session?.profileId || store.profileId))
+  const pid = overrideProvider.value || prof?.providerId
+  return store.providers.find(x => x.id === pid)?.contextWindow || 0
+})
+const ctxWindowPct = computed(() => ctxWindow.value ? store.ctxTokens / ctxWindow.value * 100 : 0)
+
+// ---------- LLM 重试倒计时 ----------
+const nowTick = ref(Date.now())
+const tickTimer = setInterval(() => { nowTick.value = Date.now() }, 1000)
+const retryLeftSec = computed(() => {
+  const r = store.llmRetry
+  if (!r) return 0
+  return Math.max(0, Math.ceil((r.delayMs - (nowTick.value - r.at)) / 1000))
+})
+
+// ---------- 桌面通知（页面不可见时提示审批/完成） ----------
+function notify(title: string, body: string) {
+  if (!document.hidden || typeof Notification === 'undefined' || Notification.permission !== 'granted') return
+  try { new Notification(title, { body: oneLine(body, 120), tag: 'aganto-' + store.sessionId }) } catch { /* ignore */ }
+}
+watch(() => pendingApproval.value?.approvalId, (id) => {
+  if (id) notify('Aganto 需要你的确认', (pendingApproval.value?.reasons || []).map(translateGateReason).join('；') || '有操作等待授权')
+})
+
+// ---------- 失败重发 ----------
+const lastRunFailed = computed(() => {
+  for (let i = store.events.length - 1; i >= 0; i--) {
+    const e = store.events[i]
+    if (e.t === 'run.finished') return e.payload?.stopReason === 'error'
+  }
+  return false
+})
+const lastUserText = computed(() => {
+  for (let i = store.events.length - 1; i >= 0; i--) {
+    const e = store.events[i]
+    if (e.t === 'user.msg' && e.payload?.source === 'user') return e.payload.text
+  }
+  return ''
+})
+async function retryLast() {
+  const t = lastUserText.value
+  if (!t || !store.sessionId) return
+  try {
+    await api.run({ sessionId: store.sessionId, text: t, mode: 'queue', providerIdOverride: overrideProvider.value || undefined })
+    toast('已重新发送上一条消息')
+  } catch (e: any) { toast('重发失败：' + e.message, true) }
+}
+
 // ---------- 流式状态文案 ----------
 const streamLabel = computed(() => {
   if (store.delta.text) return '正在生成'
@@ -431,7 +471,14 @@ watch([() => store.events.length, () => store.delta.text, () => store.delta.reas
   if (el) el.scrollTop = el.scrollHeight
 })
 watch(() => store.run?.status, (n, o) => {
-  if (o === 'running' && n !== 'running') { clearDelta(); refreshProjectUsage(); refreshContextEstimate() }
+  if (o === 'running' && n !== 'running') {
+    clearDelta(); store.llmRetry = null; refreshProjectUsage(); refreshContextEstimate()
+    if (n === 'idle') {
+      const last = [...store.events].reverse().find((e: any) => e.t === 'run.finished')
+      if (last?.payload?.stopReason === 'error') notify('Aganto 任务出错', last.payload.error || '运行失败')
+      else if (last?.payload?.finalText) notify('Aganto 任务完成', last.payload.finalText)
+    }
+  }
 })
 watch(() => store.sessionId, () => {
   showReplay.value = false; replay.value = null; showInfo.value = false; dockPanel.value = ''; editingQueueId.value = ''
@@ -464,6 +511,7 @@ onMounted(() => {
   narrowMq.addEventListener('change', onNarrowChange)
 })
 onUnmounted(() => {
+  clearInterval(tickTimer)
   document.removeEventListener('click', onDocClick)
   window.removeEventListener('keydown', onGlobalKey)
   narrowMq.removeEventListener('change', onNarrowChange)
@@ -513,7 +561,6 @@ function sysVisible(ev: any): boolean {
             </button>
             <div v-if="kebab" class="menu down right" @click.stop>
               <button class="menu-item" @click="toggleReplay(); kebab = false"><Icon class="mi-icon" name="history" size="sm" />{{ showReplay ? '关闭运行回放' : '运行回放' }}</button>
-              <button class="menu-item" :disabled="running" @click="undo"><Icon class="mi-icon" name="undo" size="sm" />撤销上次修改</button>
               <button class="menu-item" @click="copyLink"><Icon class="mi-icon" name="link" size="sm" />复制新设备登录链接</button>
               <div class="menu-sep"></div>
               <button class="menu-item danger" @click="askArchive"><Icon class="mi-icon" name="archive" size="sm" />归档会话</button>
@@ -646,7 +693,8 @@ function sysVisible(ev: any): boolean {
               </template>
               <div v-if="!store.delta.text && !store.delta.reasoning" class="stream-status">
                 <Spinner size="sm" />
-                <span class="shimmer">{{ streamLabel }}…</span>
+                <span v-if="store.llmRetry" class="retry-note">请求失败（{{ oneLine(store.llmRetry.error, 80) }}）· {{ retryLeftSec }}s 后第 {{ store.llmRetry.attempt }}/{{ store.llmRetry.maxAttempts }} 次重试</span>
+                <span v-else class="shimmer">{{ streamLabel }}…</span>
               </div>
             </div>
 
@@ -737,7 +785,7 @@ function sysVisible(ev: any): boolean {
                 <div class="appr-item-head">
                   <Icon :name="toolIcon(it.tool)" size="sm" />
                   <b>{{ toolLabel(it.tool) }}</b>
-                  <span class="tag">{{ undoLabel(it.undo) }}</span>
+                  <span class="tag">{{ itemKindLabel(it) }}</span>
                 </div>
                 <span class="mono">{{ argSummary(it.tool, it.argv) }}</span>
                 <span v-if="(it.resourceKeys || []).length" class="res mono">{{ it.resourceKeys.join(', ') }}</span>
@@ -859,7 +907,7 @@ function sysVisible(ev: any): boolean {
                 <button v-if="store.sessionId" class="ctx-meter" :title="'上下文估算 ' + fmtTok(store.ctxTokens) + ' Token · 点击查看会话信息'" @click="showInfo = !showInfo">
                   <Icon name="layers" size="sm" />
                   <span class="mono">≈{{ fmtTok(store.ctxTokens) }}</span>
-                  <span class="ctx-meter-cost mono">¥{{ fmtCost(sessionUsage.cost) }}</span>
+                  <span v-if="ctxWindowPct" class="ctx-meter-win mono" :class="{ warn: ctxWindowPct > 80 }">{{ ctxWindowPct.toFixed(0) }}%</span>
                 </button>
                 <template v-if="running || paused">
                   <div class="stop-wrap">
@@ -878,10 +926,6 @@ function sysVisible(ev: any): boolean {
                         <span class="mi-icon"><Icon name="power" size="sm" /></span>
                         <span class="mi-main"><span class="mi-name">立即停止</span><span class="mi-desc">立即中止请求并结束进程</span></span>
                       </button>
-                      <button class="menu-item danger" @click="interrupt('rewind')">
-                        <span class="mi-icon"><Icon name="undo" size="sm" /></span>
-                        <span class="mi-main"><span class="mi-name">停止并撤销</span><span class="mi-desc">停止运行并撤销本轮已执行的文件修改</span></span>
-                      </button>
                     </div>
                   </div>
                 </template>
@@ -894,7 +938,9 @@ function sysVisible(ev: any): boolean {
 
           <!-- 状态条：当前状态 + 快捷键提示 -->
           <div class="dock-bar">
-            <span class="db-left"><i class="dot" :class="runDot"></i>{{ statusText }}<template v-if="overrideProvider"> · 模型覆盖：{{ overrideProvider }}</template></span>
+            <span class="db-left"><i class="dot" :class="runDot"></i>{{ statusText }}<template v-if="overrideProvider"> · 模型覆盖：{{ overrideProvider }}</template>
+              <button v-if="lastRunFailed && !running && lastUserText" class="lnk retry-last" @click="retryLast">重试上一条</button>
+            </span>
             <span class="sp"></span>
             <span class="db-right">
               <template v-if="running"><span class="kbd">Esc</span>立即停止</template>
@@ -924,8 +970,9 @@ function sysVisible(ev: any): boolean {
         <div class="info-grid">
           <div class="info-cell"><span class="k">输入</span><span class="v">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
           <div class="info-cell"><span class="k">输出</span><span class="v">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
+          <div class="info-cell"><span class="k">缓存命中</span><span class="v">{{ fmtTok(sessionUsage.cacheHitTokens) }}</span></div>
+          <div class="info-cell"><span class="k">缓存未命中</span><span class="v">{{ fmtTok(sessionUsage.cacheMissTokens) }}</span></div>
           <div class="info-cell"><span class="k">缓存命中率</span><span class="v">{{ pct(sessionUsage.cacheHitTokens, sessionUsage.inputTokens, 1) }}</span></div>
-          <div class="info-cell"><span class="k">费用</span><span class="v">¥{{ fmtCost(sessionUsage.cost) }}</span></div>
         </div>
         <template v-if="sessionUsage.inputTokens || sessionUsage.outputTokens">
           <div class="usage-bar">

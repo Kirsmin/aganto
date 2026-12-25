@@ -14,7 +14,7 @@ export interface UserRow { kind: 'user'; key: string; ev: any }
 export interface SysRow { kind: 'sys'; key: string; ev: any }
 export type TimelineRow = StepRow | UserRow | SysRow
 
-export interface UsageSum { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number; cost: number }
+export interface UsageSum { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }
 
 interface DeltaState { text: string; reasoning: string; toolArgs: Record<string, string>; active: boolean }
 
@@ -46,11 +46,13 @@ export const store = reactive({
   serverApproval: null as any,
 
   // usage
-  projectUsage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cost: 0, byModel: [] as any[] },
+  projectUsage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, byModel: [] as any[] },
   ctxTokens: 0,
 
   // streaming deltas
   delta: { text: '', reasoning: '', toolArgs: {}, active: false } as DeltaState,
+  // LLM 重试可视化（瞬态）
+  llmRetry: null as null | { attempt: number; maxAttempts: number; delayMs: number; error: string; at: number },
 
   // ws
   wsState: 'idle' as 'idle' | 'connecting' | 'open' | 'closed' | 'revoked',
@@ -76,6 +78,8 @@ export function resetEvents() {
 export function pushEvents(list: any[]) {
   if (!Array.isArray(list) || !list.length) return
   let added = false
+  let ordered = true
+  let maxSeq = store.events.length ? (store.events[store.events.length - 1].seq ?? 0) : 0
   for (const ev of list) {
     const seq = ev?.seq
     if (typeof seq === 'number') {
@@ -85,10 +89,13 @@ export function pushEvents(list: any[]) {
     }
     // 只保留当前 session 的事件（WS 可能推送已 grant 的其它 session）
     if (ev.sessionId && store.sessionId && ev.sessionId !== store.sessionId) continue
+    if ((seq ?? 0) < maxSeq) ordered = false
+    maxSeq = Math.max(maxSeq, seq ?? 0)
     store.events.push(ev)
     added = true
   }
-  if (added) store.events.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+  // 常态为有序追加；仅乱序到达时才全量排序
+  if (added && !ordered) store.events.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
 }
 
 export function clearDelta() {
@@ -216,15 +223,14 @@ export const pendingApproval = computed<any>(() => {
 
 // ---------- 派生：会话用量（当前 session 事件求和）----------
 export const sessionUsage = computed<UsageSum>(() => {
-  const u: UsageSum = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, cost: 0 }
+  const u: UsageSum = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
   for (const ev of store.events) {
     if (ev.t === 'llm.response' && ev.payload?.usage) {
       const s = ev.payload.usage
       u.inputTokens += s.inputTokens || 0
       u.outputTokens += s.outputTokens || 0
       u.cacheHitTokens += s.cacheHitTokens || 0
-      u.cacheMissTokens += s.cacheMissTokens || 0
-      u.cost += s.cost || 0
+      u.cacheMissTokens += s.cacheMissTokens || Math.max(0, (s.inputTokens || 0) - (s.cacheHitTokens || 0))
     }
   }
   return u
