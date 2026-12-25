@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
-import { store, toast, draftCache } from '../../store'
+import { store, toast, draftCache, draftAttachmentsCache } from '../../store'
 import { api } from '../../api'
 import { createSession, setPermission, startNewSession, retireSession, restoreSession } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
@@ -204,6 +204,14 @@ watch(() => store.sessionId, (newId, oldId) => {
   const inherited = newId && !oldId ? overrideBySession.get('') : undefined
   overrideProvider.value = newId ? (overrideBySession.get(newId) ?? inherited ?? '') : ''
   clearAttachments()
+  const seeded = newId ? draftAttachmentsCache.get(newId) : undefined
+  if (seeded?.length) {
+    attachments.value = seeded.map(a => ({
+      id: attId(), name: a.name, mediaType: a.mediaType, size: a.size, kind: a.kind,
+      blobRef: a.blobRef, uploading: false, preview: a.kind === 'image' ? blobImageSrc(a) : undefined,
+    }))
+    draftAttachmentsCache.delete(newId)
+  }
   slashDismissed.value = true
   closeMenus()
   openArchExp.value = false
