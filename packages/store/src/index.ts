@@ -84,6 +84,12 @@ export class Store {
   blobGet(ref: string): string {
     return fs.readFileSync(this.blobPath(ref), 'utf8')
   }
+  blobGetBytes(ref: string): Uint8Array<ArrayBuffer> {
+    const b = fs.readFileSync(this.blobPath(ref))
+    const out = new Uint8Array(b.byteLength)
+    out.set(b)
+    return out
+  }
   blobExists(ref: string): boolean { return fs.existsSync(this.blobPath(ref)) }
   private blobPath(ref: string): string {
     if (!/^[0-9a-f]{64}$/.test(ref)) throw new Error('bad blob ref')

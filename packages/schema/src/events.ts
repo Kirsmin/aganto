@@ -42,12 +42,27 @@ export type StopReason = z.infer<typeof StopReason>
 export const ToolOutcome = z.enum(['ok', 'error', 'aborted', 'indeterminate'])
 export type ToolOutcome = z.infer<typeof ToolOutcome>
 
-// 内联结果或 blob 引用
+// 图片结果：字节走 blob CAS，事件里只存引用与元信息
+export const ToolImageResult = z.object({
+  kind: z.literal('image'),
+  blobRef: z.string(),
+  mediaType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  size: z.number(),
+  path: z.string().optional(),
+})
+export type ToolImageResult = z.infer<typeof ToolImageResult>
+
+// 内联结果 / blob 引用（截断文本）/ 图片
 export const ToolResult = z.union([
   z.string(),
   z.object({ blobRef: z.string(), size: z.number(), preview: z.string(), truncated: z.literal(true) }),
+  ToolImageResult,
 ])
 export type ToolResult = z.infer<typeof ToolResult>
+
+export function isImageResult(r: unknown): r is ToolImageResult {
+  return !!r && typeof r === 'object' && (r as any).kind === 'image' && typeof (r as any).blobRef === 'string'
+}
 
 // ---------- 事件 payload ----------
 const P = {

@@ -751,6 +751,9 @@ label.chk, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: p
 }
 .tool-panel pre.err { color: var(--color-danger); }
 .tool-panel-empty { padding: var(--space-3); color: var(--color-text-faint); font-size: var(--text-xs); }
+.tool-image { padding: var(--space-3); }
+.tool-image img { max-width: 100%; max-height: 420px; border-radius: var(--radius-md); display: block; }
+.tool-image-meta { margin-top: var(--space-2); color: var(--color-text-faint); font-size: var(--text-xs); }
 .tool-params summary { padding: 4px var(--space-3); color: var(--color-text-faint); font-size: var(--text-xs); user-select: none; }
 .tool-params summary:hover { color: var(--color-text); }
 .tool-params pre {

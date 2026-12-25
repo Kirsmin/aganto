@@ -165,3 +165,22 @@ describe('认证与 API', () => {
     expect(host.config.settings.messaging.defaultMode).toBe('insert')
   })
 })
+
+describe('图片 blob 服务', () => {
+  test('/api/blob-image/:ref 返回字节与 content-type；mime 白名单；未知 ref 404', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const ref = host.store.blobPut(bytes)
+    const ok = await fetch(`${base}/api/blob-image/${ref}?mime=image/png`, { headers: { cookie } })
+    expect(ok.status).toBe(200)
+    expect(ok.headers.get('content-type')).toBe('image/png')
+    expect(Buffer.from(await ok.arrayBuffer())).toEqual(Buffer.from(bytes))
+    const bad = await fetch(`${base}/api/blob-image/${ref}?mime=text/html`, { headers: { cookie } })
+    expect(bad.status).toBe(400)
+    const missing = await fetch(`${base}/api/blob-image/${'0'.repeat(64)}`, { headers: { cookie } })
+    expect(missing.status).toBe(404)
+    const unauth = await fetch(`${base}/api/blob-image/${ref}`)
+    expect(unauth.status).toBe(401)
+  })
+})

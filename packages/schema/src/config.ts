@@ -10,6 +10,8 @@ export const ProviderProfile = z.object({
   thinking: z.enum(['off', 'low', 'medium', 'high', 'max']).default('off'),
   reasoningPassback: z.enum(['always', 'when-tools', 'never']).default('always'),
   supportsTools: z.boolean().default(true),
+  // 视觉能力：true 时工具返回的图片以多模态 content parts 发送；false 降级为文本占位
+  vision: z.boolean().default(false),
   cacheUsageFields: z.enum(['deepseek', 'openai', 'none']).default('none'),
   ignoredParams: z.array(z.string()).default([]),
   // API 方言：chat = OpenAI Chat Completions；responses = OpenAI Responses API
@@ -29,12 +31,12 @@ export const PROVIDER_PRESETS: Record<string, Partial<ProviderProfile>> = {
   },
   openai: {
     baseURL: 'https://api.openai.com/v1', model: 'gpt-4o',
-    cacheUsageFields: 'openai', reasoningPassback: 'when-tools',
+    cacheUsageFields: 'openai', reasoningPassback: 'when-tools', vision: true,
     defaultMaxTokens: 16_384, contextWindow: 128_000,
   },
   kimi: {
     baseURL: 'https://api.moonshot.cn/v1', model: 'kimi-latest',
-    cacheUsageFields: 'none', reasoningPassback: 'never',
+    cacheUsageFields: 'none', reasoningPassback: 'never', vision: true,
     defaultMaxTokens: 4096, contextWindow: 128_000,
   },
   qwen: {

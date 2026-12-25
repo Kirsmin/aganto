@@ -1,6 +1,18 @@
 import { createHash } from 'node:crypto'
-import type { Event, ToolResult } from '@aganto/schema'
-import { lintMessages, stripInternal, type OpenAIMessage, type LintCapability } from './linter.js'
+import { isImageResult, type Event, type ToolResult, type ToolImageResult } from '@aganto/schema'
+import { lintMessages, stripInternal, type OpenAIMessage, type LintCapability, type ContentPart } from './linter.js'
+
+// 图片占位 URL：事件/日志中只存 blob 引用，发送前由 host 解析为 data URL
+export function blobImageUrl(ref: string, mediaType: string): string {
+  return `aganto-blob:${ref}:${mediaType}`
+}
+export function parseBlobImageUrl(url: string): { ref: string; mediaType: string } | null {
+  if (!url.startsWith('aganto-blob:')) return null
+  const rest = url.slice('aganto-blob:'.length)
+  const i = rest.indexOf(':')
+  if (i < 0) return null
+  return { ref: rest.slice(0, i), mediaType: rest.slice(i + 1) }
+}
 
 export interface RenderOptions {
   systemPrompt: string
@@ -16,6 +28,9 @@ export function toolResultText(result: ToolResult | undefined, outcome: string, 
   if (outcome === 'indeterminate') return '[indeterminate] 结果未知（进程崩溃或超时），请对账后重试。'
   if (result === undefined) return ''
   if (typeof result === 'string') return result
+  if (isImageResult(result)) {
+    return `[image] ${result.path ?? ''} (${result.mediaType}, ${result.size} bytes, ref=${result.blobRef})`
+  }
   return `${result.preview}\n…[truncated: ${result.size} chars total, ref=${result.blobRef}，用 expand 工具展开]`
 }
 
@@ -38,11 +53,12 @@ export function baseMessages(events: Event[]): Anchored[] {
         _seq: e.seq,
       })
     } else if (e.t === 'tool.finished') {
-      out.push({
-        role: 'tool', tool_call_id: e.payload.callId,
-        content: toolResultText(e.payload.result, e.payload.outcome, e.payload.error),
-        _seq: e.seq,
-      })
+      const text = toolResultText(e.payload.result, e.payload.outcome, e.payload.error)
+      const img: ToolImageResult | null = e.payload.outcome === 'ok' && isImageResult(e.payload.result) ? e.payload.result : null
+      const content: string | ContentPart[] = img
+        ? [{ type: 'text', text }, { type: 'image_url', image_url: { url: blobImageUrl(img.blobRef, img.mediaType) } }]
+        : text
+      out.push({ role: 'tool', tool_call_id: e.payload.callId, content, _seq: e.seq })
     }
   }
   return out
@@ -82,9 +98,17 @@ export function estimateTokens(msgs: OpenAIMessage[]): number {
     if (!s) return
     for (let i = 0; i < s.length; i++) n += s.charCodeAt(i) < 128 ? 0.25 : 1
   }
+  const content = (c: OpenAIMessage['content']) => {
+    if (Array.isArray(c)) {
+      for (const p of c) {
+        if (p.type === 'text') text(p.text)
+        else n += 1000 // 图片粗估
+      }
+    } else text(c)
+  }
   for (const m of msgs) {
     n += 4 // 消息开销
-    text(m.content)
+    content(m.content)
     text(m.reasoning_content)
     if (m.tool_calls) for (const tc of m.tool_calls) { text(tc.function.name); text(tc.function.arguments) }
   }

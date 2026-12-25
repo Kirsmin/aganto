@@ -251,6 +251,17 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     return c.json({ content: lines.slice(offset - 1, offset - 1 + limit).join('\n'), size: content.length, offset })
   })
 
+  // 图片 blob：UI <img> 直接引用（cookie 认证）；mime 白名单防注入
+  app.get('/api/blob-image/:ref', (c) => {
+    const ref = c.req.param('ref')
+    if (!host.store.blobExists(ref)) return c.json({ error: '无此 blob' }, 404)
+    const mime = c.req.query('mime') ?? 'image/png'
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(mime)) return c.json({ error: '非法 mime' }, 400)
+    return new Response(host.store.blobGetBytes(ref), {
+      headers: { 'content-type': mime, 'cache-control': 'private, max-age=31536000, immutable' },
+    })
+  })
+
   app.get('/api/jobs/:id', (c) => {
     const job = host.jobs.get(c.req.param('id'))
     if (!job) return c.json({ error: '无此 job' }, 404)
@@ -270,6 +281,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
         thinking: (provider?.thinking ?? 'off') !== 'off',
         reasoningPassback: provider?.reasoningPassback ?? 'always',
         supportsTools: provider?.supportsTools ?? true,
+        vision: provider?.vision ?? false,
       },
       toolVersions: Object.fromEntries((rt.pinnedTools ?? []).map((t) => [t.name, t.version])),
       modelParams: { model: provider?.model ?? '', ...profile.params },

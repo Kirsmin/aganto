@@ -33,7 +33,7 @@ const busy = ref('')
 // ---------- 数据 ----------
 interface PRow {
   id: string; baseURL: string; apiKey: string; model: string
-  thinking: string; reasoningPassback: string; supportsTools: boolean
+  thinking: string; reasoningPassback: string; supportsTools: boolean; vision: boolean
   cacheUsageFields: string; apiStyle: string
   contextWindow: any; defaultMaxTokens: any
   ignored: string
@@ -63,7 +63,7 @@ function normProvider(p: any): PRow {
   return {
     id: p.id ?? '', baseURL: p.baseURL ?? '', apiKey: p.apiKey ?? '', model: p.model ?? '',
     thinking: p.thinking ?? 'off', reasoningPassback: p.reasoningPassback ?? 'always',
-    supportsTools: p.supportsTools ?? true, cacheUsageFields: p.cacheUsageFields ?? 'none',
+    supportsTools: p.supportsTools ?? true, vision: p.vision ?? false, cacheUsageFields: p.cacheUsageFields ?? 'none',
     apiStyle: p.apiStyle ?? 'chat',
     contextWindow: p.contextWindow ?? '', defaultMaxTokens: p.defaultMaxTokens ?? '',
     ignored: [...(p.ignoredParams || [])].join(', '),
@@ -73,7 +73,7 @@ function normProvider(p: any): PRow {
 function serializeProvider(p: PRow) {
   return {
     id: p.id.trim(), baseURL: p.baseURL.trim(), apiKey: p.apiKey, model: p.model.trim(),
-    thinking: p.thinking, reasoningPassback: p.reasoningPassback, supportsTools: p.supportsTools,
+    thinking: p.thinking, reasoningPassback: p.reasoningPassback, supportsTools: p.supportsTools, vision: p.vision,
     cacheUsageFields: p.cacheUsageFields, apiStyle: p.apiStyle,
     contextWindow: p.contextWindow === '' || p.contextWindow == null ? undefined : Number(p.contextWindow),
     defaultMaxTokens: p.defaultMaxTokens === '' || p.defaultMaxTokens == null ? undefined : Number(p.defaultMaxTokens),
@@ -393,6 +393,7 @@ async function saveCurrent() {
                     <div class="form-row"><label>能力开关</label>
                       <div class="chk-row">
                         <label class="chk"><input type="checkbox" v-model="p.supportsTools" /><span>支持工具调用</span></label>
+                        <label class="chk"><input type="checkbox" v-model="p.vision" /><span>支持图片输入（视觉）</span></label>
                       </div>
                     </div>
                   </div>

@@ -68,4 +68,39 @@ describe('Read', () => {
     expect(r.isError).toBe(true)
     expect(text(r)).toContain('File not found')
   })
+
+  test('png/jpg/webp/gif → 图片结果（blob 引用 + mediaType），字节完整入 blob', async () => {
+    const dir = await makeTmpDir()
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0x01])
+    const cases: Array<[string, string]> = [
+      ['a.png', 'image/png'], ['b.JPG', 'image/jpeg'], ['c.jpeg', 'image/jpeg'], ['d.webp', 'image/webp'], ['e.gif', 'image/gif'],
+    ]
+    for (const [name, mediaType] of cases) {
+      await fs.writeFile(path.join(dir, name), bytes)
+      const { ctx, stub } = makeCtx(dir)
+      const r = await readTool.execute({ file_path: name }, ctx)
+      expect(r.isError).toBeFalsy()
+      const c = r.content as any
+      expect(c.kind).toBe('image')
+      expect(c.mediaType).toBe(mediaType)
+      expect(c.size).toBe(bytes.length)
+      expect(c.path).toBe(path.join(dir, name))
+      // stub blob 以 base64 存字节
+      expect(Buffer.from(stub.blobs.get(c.blobRef)!, 'base64')).toEqual(Buffer.from(bytes))
+      expect(stub.readSet.has(path.join(dir, name))).toBe(true)
+    }
+  })
+
+  test('超过 8MB 图片 → isError；非图片扩展名仍按文本读', async () => {
+    const dir = await makeTmpDir()
+    await fs.writeFile(path.join(dir, 'huge.png'), Buffer.alloc(8 * 1024 * 1024 + 1))
+    const { ctx } = makeCtx(dir)
+    const r = await readTool.execute({ file_path: 'huge.png' }, ctx)
+    expect(r.isError).toBe(true)
+    expect(text(r)).toContain('Image too large')
+    await fs.writeFile(path.join(dir, 'note.svg'), '<svg/>')
+    const r2 = await readTool.execute({ file_path: 'note.svg' }, ctx)
+    expect(typeof r2.content).toBe('string')
+    expect(text(r2)).toContain('<svg/>')
+  })
 })
