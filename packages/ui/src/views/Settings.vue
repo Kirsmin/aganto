@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue'
-import { PROVIDER_PRESETS, BUILTIN_TOOL_NAMES, DEFAULT_SYSTEM_PROMPT } from '@aganto/schema'
+import { BUILTIN_TOOL_NAMES, DEFAULT_SYSTEM_PROMPT } from '@aganto/schema'
 import { copyTextSafe } from '../clipboard'
 import { store, toast } from '../store'
 import { api } from '../api'
@@ -8,6 +8,8 @@ import {
   fmtDate, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, PASSBACK_OPTIONS,
   CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
 } from '../utils'
+import { parseKeyValueLines, formatKeyValueLines } from '../providerForm'
+import { normPlugin, serializePlugins, type PluginFormRow } from '../pluginForm'
 import { colorScheme, applyScheme, fontScale, applyFontScale, type ColorScheme, type FontScale } from '../theme'
 import Icon from '../components/Icon.vue'
 import Dialog from '../components/ui/Dialog.vue'
@@ -39,7 +41,8 @@ interface PRow {
   cacheUsageFields: string; apiStyle: string
   contextWindow: any; defaultMaxTokens: any
   ignored: string
-  _preset: string; _new: boolean; _open: boolean; _probe: { ok: boolean; report: string } | null
+  headers: string; query: string
+  _new: boolean; _open: boolean; _probe: { ok: boolean; report: string } | null
   /** 服务端回传的掩码（****xxxx），仅用于占位显示，不作为输入值绑回 */
   _keyMask: string
   /** 用户是否真的改过密钥；没改过就保持原样提交（服务端按掩码回填） */
@@ -56,10 +59,11 @@ const profiles = ref<ProfRow[]>([])
 const settings = ref<any>(null)
 const devices = ref<any[]>([])
 const plugins = ref<any[]>([])
+const pluginRows = ref<PluginFormRow[]>([])
 const selProfile = ref('')
 const linkUrl = ref('')
 
-const snap = reactive({ providers: '', profiles: '', settings: '' })
+const snap = reactive({ providers: '', profiles: '', settings: '', plugins: '' })
 const confirmClose = ref(false)
 const confirmRevokeAll = ref(false)
 
@@ -73,12 +77,16 @@ function normProvider(p: any): PRow {
     apiStyle: p.apiStyle ?? 'chat',
     contextWindow: p.contextWindow ?? '', defaultMaxTokens: p.defaultMaxTokens ?? '',
     ignored: [...(p.ignoredParams || [])].join(', '),
-    _preset: '', _new: false, _open: false, _probe: null,
+    headers: formatKeyValueLines(p.headers && typeof p.headers === 'object' ? p.headers : {}),
+    query: formatKeyValueLines(p.query && typeof p.query === 'object' ? p.query : {}),
+    _new: false, _open: false, _probe: null,
     _keyMask: /^\*\*\*\*/.test(key) ? key : (key ? `****${key.slice(-4)}` : ''),
     _keyDirty: !/^\*\*\*\*/.test(key),
   }
 }
 function serializeProvider(p: PRow) {
+  const headers = parseKeyValueLines(p.headers).value
+  const query = parseKeyValueLines(p.query).value
   return {
     id: p.id.trim(), baseURL: p.baseURL.trim(),
     // 未改动密钥时原样回传掩码（服务端据此保留旧 key）；改动了才提交明文
@@ -89,6 +97,8 @@ function serializeProvider(p: PRow) {
     contextWindow: intOr(p.contextWindow, { min: 0 }) ?? undefined,
     defaultMaxTokens: intOr(p.defaultMaxTokens, { min: 1 }) ?? undefined,
     ignoredParams: p.ignored.split(',').map(s => s.trim()).filter(Boolean),
+    ...(Object.keys(headers).length ? { headers } : {}),
+    ...(Object.keys(query).length ? { query } : {}),
   }
 }
 function forSaveProvider(p: PRow) { return serializeProvider(p) }
@@ -115,7 +125,12 @@ function validateAll(): string[] {
     if (intOr(p.defaultMaxTokens, { min: 1 }) === null && p.defaultMaxTokens !== '' && p.defaultMaxTokens != null) {
       errs.push(`${tag}：默认输出上限必须是正整数`)
     }
+    const h = parseKeyValueLines(p.headers)
+    if (h.errors.length) errs.push(`${tag}：自定义请求头 ${h.errors[0]}`)
+    const q = parseKeyValueLines(p.query)
+    if (q.errors.length) errs.push(`${tag}：自定义 query ${q.errors[0]}`)
   })
+  for (const e of serializePlugins(pluginRows.value).errors) errs.push(e)
   const ids = new Set<string>()
   profiles.value.forEach((p, i) => {
     const tag = `工作模式 #${i + 1}（${p.id || '未命名'}）`
@@ -164,6 +179,7 @@ function serializeProfiles() {
 }
 function serializeProviders() { return JSON.stringify(providers.value.map(serializeProvider)) }
 function serializeSettings() { return JSON.stringify(settings.value) }
+function serializePluginsText() { return JSON.stringify(serializePlugins(pluginRows.value).plugins) }
 
 function ensureSettingsShape(s: any): any {
   if (!s) return s
@@ -180,19 +196,21 @@ function ensureSettingsShape(s: any): any {
   return s
 }
 
-function takeSnapSlice(part: 'providers' | 'profiles' | 'settings') {
+function takeSnapSlice(part: 'providers' | 'profiles' | 'settings' | 'plugins') {
   if (part === 'providers') snap.providers = serializeProviders()
   else if (part === 'profiles') snap.profiles = serializeProfiles()
+  else if (part === 'plugins') snap.plugins = serializePluginsText()
   else snap.settings = serializeSettings()
 }
 function takeSnap() {
-  takeSnapSlice('providers'); takeSnapSlice('profiles'); takeSnapSlice('settings')
+  takeSnapSlice('providers'); takeSnapSlice('profiles'); takeSnapSlice('settings'); takeSnapSlice('plugins')
 }
 
 const providersDirty = computed(() => loaded.value && serializeProviders() !== snap.providers)
 const profilesDirty = computed(() => loaded.value && serializeProfiles() !== snap.profiles)
 const settingsDirty = computed(() => loaded.value && serializeSettings() !== snap.settings)
-const dirty = computed(() => providersDirty.value || profilesDirty.value || settingsDirty.value)
+const pluginsDirty = computed(() => loaded.value && serializePluginsText() !== snap.plugins)
+const dirty = computed(() => providersDirty.value || profilesDirty.value || settingsDirty.value || pluginsDirty.value)
 const saving = computed(() => busy.value === 'save')
 
 async function load() {
@@ -210,6 +228,7 @@ async function load() {
     settings.value = st.settings ? ensureSettingsShape(JSON.parse(JSON.stringify(st.settings))) : null
     devices.value = dv.devices || []
     plugins.value = pl.plugins || []
+    pluginRows.value = (pl.plugins || []).map(normPlugin)
     if (!selProfile.value || !profiles.value.some(p => p.id === selProfile.value)) selProfile.value = profiles.value[0]?.id || ''
     loaded.value = true
     takeSnap()
@@ -246,6 +265,15 @@ async function saveSettingsInner() {
   settings.value = ensureSettingsShape(r.settings ? JSON.parse(JSON.stringify(r.settings)) : settings.value)
   takeSnapSlice('settings')
 }
+async function savePluginsInner() {
+  const { plugins: list, errors } = serializePlugins(pluginRows.value)
+  if (errors.length) throw new Error(errors[0])
+  const r = await api.putPlugins(list)
+  const fresh = await api.plugins().catch(() => ({ plugins: r.plugins || [] }))
+  plugins.value = fresh.plugins || r.plugins || []
+  pluginRows.value = (plugins.value || []).map(normPlugin)
+  takeSnapSlice('plugins')
+}
 
 async function saveAll() {
   if (!dirty.value || saving.value) return
@@ -260,13 +288,12 @@ async function saveAll() {
     if (providersDirty.value) await saveProvidersInner().catch(e => { ok = false; toast('模型服务保存失败：' + e.message, true) })
     if (profilesDirty.value) await saveProfilesInner().catch(e => { ok = false; toast('工作模式保存失败：' + e.message, true) })
     if (settingsDirty.value) await saveSettingsInner().catch(e => { ok = false; toast('设置保存失败：' + e.message, true) })
+    if (pluginsDirty.value) await savePluginsInner().catch(e => { ok = false; toast('插件保存失败：' + e.message, true) })
     if (ok) toast('设置已保存')
   } finally { busy.value = '' }
 }
 
 // ---------- 模型服务 ----------
-const PRESET_LABELS: Record<string, string> = { deepseek: 'DeepSeek', openai: 'OpenAI', kimi: 'Kimi', qwen: '通义千问' }
-const presetNames = Object.keys(PROVIDER_PRESETS)
 function addProvider() {
   providers.value.push({ ...normProvider({ id: 'provider-' + (providers.value.length + 1) }), _new: true, _open: true })
 }
@@ -279,21 +306,6 @@ function delProvider(i: number) {
 function onKeyInput(p: PRow, e: Event) {
   p.apiKey = (e.target as HTMLInputElement).value
   p._keyDirty = true
-}
-function applyPreset(row: PRow, name: string) {
-  const pre = (PROVIDER_PRESETS as any)[name]
-  row._preset = name
-  if (!pre) return
-  if (pre.baseURL != null) row.baseURL = pre.baseURL
-  if (pre.model != null) row.model = pre.model
-  if (pre.cacheUsageFields != null) row.cacheUsageFields = pre.cacheUsageFields
-  if (pre.reasoningPassback != null) row.reasoningPassback = pre.reasoningPassback
-  if (pre.contextWindow != null) row.contextWindow = pre.contextWindow
-  if (pre.defaultMaxTokens != null) row.defaultMaxTokens = pre.defaultMaxTokens
-  if (pre.apiStyle != null) row.apiStyle = pre.apiStyle
-  if (pre.vision != null) row.vision = pre.vision
-  if (pre.supportsTools != null) row.supportsTools = pre.supportsTools
-  if (row._new && /^provider-/.test(row.id)) row.id = name
 }
 async function probe(row: PRow) {
   row._probe = { ok: true, report: '正在测试连接…' }
@@ -353,17 +365,26 @@ async function copyLink() {
 }
 
 // ---------- 插件 ----------
+function addPluginRow() {
+  const n = pluginRows.value.length + 1
+  pluginRows.value.push({ id: 'plugin-' + n, command: 'bun', argsText: '', envText: '', cwd: '', autoStart: false })
+}
+function delPluginRow(i: number) { pluginRows.value.splice(i, 1) }
+function pluginInfo(row: PluginFormRow): any { return plugins.value.find(p => p.id === row.id.trim()) || {} }
 async function reloadPlugin(id: string) {
   try {
     await api.reloadPlugin(id)
     toast('插件「' + id + '」已重新加载')
-    const pl = await api.plugins().catch(() => null)
-    if (pl?.plugins) plugins.value = pl.plugins
+    await refreshPlugins()
   } catch (e: any) { toast('重新加载失败：' + e.message, true) }
 }
 async function refreshPlugins() {
   const pl = await api.plugins().catch(() => null)
-  if (pl?.plugins) plugins.value = pl.plugins
+  if (pl?.plugins) {
+    plugins.value = pl.plugins
+    // 状态刷新不覆盖尚未保存的本地编辑
+    if (!pluginsDirty.value) pluginRows.value = pl.plugins.map(normPlugin)
+  }
 }
 function pluginStatus(p: any): string { return p.status ?? p.state ?? 'unknown' }
 function pluginDot(p: any): string {
@@ -488,11 +509,6 @@ const FONT_OPTS = [
                   </div>
 
                   <div v-if="p._open" class="prov-edit">
-                    <div class="preset-row">
-                      <span class="preset-label">快速填入</span>
-                      <button v-for="k in presetNames" :key="k" type="button" class="preset-chip" :class="{ on: p._preset === k }" @click="applyPreset(p, k)">{{ PRESET_LABELS[k] || k }}</button>
-                    </div>
-
                     <div class="field-grid">
                       <div class="field">
                         <label>服务标识</label>
@@ -521,6 +537,8 @@ const FONT_OPTS = [
                         <div class="field"><label>忽略的参数</label><input type="text" v-model="p.ignored" placeholder="逗号分隔，如 temperature, top_p" /></div>
                         <div class="field"><label>上下文窗口（Token）</label><input type="number" min="0" v-model="p.contextWindow" placeholder="如 128000" /></div>
                         <div class="field"><label>默认输出上限（Token）</label><input type="number" min="0" v-model="p.defaultMaxTokens" placeholder="如 8192" /></div>
+                        <div class="field span2"><label>自定义请求头<span class="hint">每行一个 Key: value，随请求发送</span></label><textarea v-model="p.headers" rows="2" class="kv-ta mono" placeholder="X-Custom-Header: value"></textarea></div>
+                        <div class="field span2"><label>自定义 URL 参数<span class="hint">每行一个 Key: value，附加到接口 URL query（如 api-version）</span></label><textarea v-model="p.query" rows="2" class="kv-ta mono" placeholder="api-version: 2024-06-01"></textarea></div>
                         <div class="field"><label>能力开关</label>
                           <div class="chk-row">
                             <label class="chk"><input type="checkbox" v-model="p.supportsTools" /><span>工具调用</span></label>
@@ -705,22 +723,40 @@ const FONT_OPTS = [
             <!-- ============ 插件 ============ -->
             <section v-else-if="active === 'plugins'" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">插件</div><p class="panel-desc">独立运行的扩展工具进程</p></div>
-                <button class="btn sm sec" type="button" @click="refreshPlugins"><Icon name="refresh" size="sm" />刷新</button>
+                <div><div class="panel-title">插件</div><p class="panel-desc">独立运行的扩展工具进程（JSON-RPC over stdio）</p></div>
+                <div class="row-ctl">
+                  <button class="btn sm sec" type="button" @click="refreshPlugins"><Icon name="refresh" size="sm" />刷新状态</button>
+                  <button class="btn sm sec" type="button" @click="addPluginRow"><Icon name="plus" size="sm" />添加插件</button>
+                </div>
               </div>
               <div class="settings-group">
-                <div v-for="p in plugins" :key="p.id" class="sg-row">
-                  <span class="pl-label">
-                    <StatusDot :status="pluginDot(p)" size="sm" />
-                    <span class="mono pl-id">{{ p.id }}</span>
-                    <span class="pl-status">{{ pluginStatusLabel(pluginStatus(p)) }}</span>
-                    <span class="pl-restarts">重启 {{ pluginRestarts(p) }} 次</span>
-                  </span>
-                  <button class="btn xs sec" type="button" @click="reloadPlugin(p.id)">重新加载</button>
+                <div v-for="(row, i) in pluginRows" :key="i" class="plugin-card">
+                  <div class="sg-row pl-head">
+                    <span class="pl-label">
+                      <StatusDot :status="pluginDot(pluginInfo(row))" size="sm" />
+                      <span class="mono pl-id">{{ row.id || '未命名插件' }}</span>
+                      <span class="pl-status">{{ pluginStatusLabel(pluginStatus(pluginInfo(row))) }}</span>
+                      <span class="pl-restarts">重启 {{ pluginRestarts(pluginInfo(row)) }} 次</span>
+                    </span>
+                    <span class="row-ctl">
+                      <button class="btn xs sec" type="button" :disabled="!row.id" @click="reloadPlugin(row.id)">重新加载</button>
+                      <button class="icon-btn xs danger" type="button" title="删除插件" @click="delPluginRow(i)"><Icon name="trash" size="sm" /></button>
+                    </span>
+                  </div>
+                  <div class="plugin-edit field-grid">
+                    <div class="field"><label>插件标识</label><input type="text" v-model="row.id" placeholder="例如 my-plugin" /></div>
+                    <div class="field"><label>启动命令</label><input type="text" v-model="row.command" placeholder="bun" /></div>
+                    <div class="field span2"><label>参数<span class="hint">空白分隔；含空格的参数用引号</span></label><input type="text" v-model="row.argsText" class="mono" placeholder="path/to/plugin.ts --flag" /></div>
+                    <div class="field span2"><label>环境变量<span class="hint">每行一个 KEY=VALUE</span></label><textarea v-model="row.envText" rows="2" class="kv-ta mono" placeholder="API_KEY=..."></textarea></div>
+                    <div class="field"><label>工作目录</label><input type="text" v-model="row.cwd" class="mono" placeholder="可选，默认当前目录" /></div>
+                    <div class="field"><label>启动选项</label>
+                      <div class="chk-row"><label class="chk"><input type="checkbox" v-model="row.autoStart" /><span>启动时自动预热</span></label></div>
+                    </div>
+                  </div>
                 </div>
-                <div v-if="!plugins.length" class="empty-state">未安装工具插件</div>
+                <div v-if="!pluginRows.length" class="empty-state">未配置工具插件，点击「添加插件」开始。</div>
               </div>
-              <p class="meta-line bind-line">插件需在服务端配置中注册 <span class="mono">{ id, command, args }</span>，这里显示已注册插件的运行状态。</p>
+              <p class="meta-line bind-line">保存后工具将在下次会话调用时可用（工具名格式 <span class="mono">插件标识_工具名</span>），已在工作模式中启用对应工具或 <span class="mono">*</span>。</p>
             </section>
           </div>
         </div>
@@ -829,6 +865,11 @@ const FONT_OPTS = [
 .preset-chip:hover { background: var(--color-hover); color: var(--color-text); }
 .preset-chip.on { background: var(--color-accent-soft); color: var(--color-accent); border-color: var(--color-accent-bd); }
 .adv-grid { margin-top: var(--space-2); }
+.kv-ta { width: 100%; resize: vertical; font-size: var(--text-xs); line-height: 1.5; }
+.plugin-card { border-top: var(--p-hairline) solid var(--color-line); }
+.plugin-card:first-child { border-top: none; }
+.pl-head { border-top: none; }
+.plugin-edit { padding: 0 var(--space-4) var(--space-4); }
 
 /* 工作模式 */
 .profile-layout { display: flex; gap: var(--space-4); align-items: flex-start; }

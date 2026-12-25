@@ -42,11 +42,15 @@ export class PluginSupervisor {
     private opts: { idleKillSec: number; maxHeapMB: number },
   ) {}
 
-  list(): { id: string; status: string; restarts: number; tools: string[] }[] {
-    const out: { id: string; status: string; restarts: number; tools: string[] }[] = []
+  list(): { id: string; command: string; args: string[]; env: Record<string, string>; cwd?: string; autoStart: boolean; status: string; restarts: number; tools: string[] }[] {
+    const out: { id: string; command: string; args: string[]; env: Record<string, string>; cwd?: string; autoStart: boolean; status: string; restarts: number; tools: string[] }[] = []
     for (const m of this.getManifests()) {
       const c = this.children.get(m.id)
-      out.push({ id: m.id, status: c?.status ?? 'stopped', restarts: c?.restarts ?? 0, tools: c?.tools.map((t) => t.name) ?? [] })
+      // 同时返回 manifest 字段（设置页编辑用）与运行状态（supervisor 实时）
+      out.push({
+        id: m.id, command: m.command, args: m.args, env: m.env, ...(m.cwd ? { cwd: m.cwd } : {}), autoStart: m.autoStart,
+        status: c?.status ?? 'stopped', restarts: c?.restarts ?? 0, tools: c?.tools.map((t) => t.name) ?? [],
+      })
     }
     return out
   }
