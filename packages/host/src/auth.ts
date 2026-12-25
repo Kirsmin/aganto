@@ -24,7 +24,9 @@ export class Auth {
     const expected = this.peekToken()
     if (!expected || token !== expected) return null
     const secret = randomBytes(32).toString('base64url')
-    const label = `设备 ${this.store.deviceList().length + 1}`
+    // 标签按现有最大编号+1，避免撤销中间设备后重名
+    const nums = this.store.deviceList().map((d) => Number((d.label.match(/^设备 (\d+)$/) ?? [])[1] ?? 0))
+    const label = `设备 ${Math.max(0, ...nums) + 1}`
     const device = this.store.deviceCreate(sha256(secret), label, fingerprint)
     this.store.kvSet('bootstrapToken', null) // 作废
     return { cookie: `${device.id}.${secret}`, device }

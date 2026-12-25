@@ -27,7 +27,9 @@ const STREAM_IDLE_MS = 90_000 // 看门狗：90s 无任何字节视为挂死
 
 /** OpenAI 推理模型（o 系列 / gpt-5）：接受 reasoning_effort，用 max_completion_tokens，拒绝 temperature */
 export function isOpenAIReasoningModel(model: string): boolean {
-  return /^(o[1-9]|gpt-5)/i.test(model)
+  // 兼容中转站/网关常见前缀：openai/gpt-5、azure/o3 等
+  const name = model.split('/').pop() ?? model
+  return /^(o[1-9]|gpt-5)/i.test(name)
 }
 
 /** thinking 档位 → reasoning_effort（max 映射 high） */
@@ -53,7 +55,11 @@ export function buildRequestBody(
   params: { temperature?: number; maxTokens?: number }, stream: boolean,
 ): any {
   if (profile.apiStyle === 'responses') return buildResponsesBody(profile, messages, tools, params, stream)
-  const body: any = { model: profile.model, messages: sanitizeChatMessages(messages), stream }
+  const cleaned = sanitizeChatMessages(messages)
+  // 官方 OpenAI Chat Completions 不接受 reasoning_content 输入字段；仅 DeepSeek/Moonshot 等方言保留
+  const keepReasoningField = profile.cacheUsageFields === 'deepseek' || /deepseek|moonshot|kimi|glm|qwen/i.test(profile.model)
+  if (!keepReasoningField) for (const m of cleaned) delete m.reasoning_content
+  const body: any = { model: profile.model, messages: cleaned, stream }
   if (stream) body.stream_options = { include_usage: true }
   const thinking = profile.thinking !== 'off'
   const reasoningModel = isOpenAIReasoningModel(profile.model)
@@ -63,7 +69,7 @@ export function buildRequestBody(
     if (reasoningModel) body.max_completion_tokens = maxTokens
     else body.max_tokens = maxTokens
   }
-  if (thinking && reasoningModel) body.reasoning_effort = effortOf(profile.thinking)
+  if (reasoningModel) body.reasoning_effort = thinking ? effortOf(profile.thinking) : effortOf('off')
   if (tools?.length && profile.supportsTools) {
     body.tools = tools
     body.tool_choice = 'auto'
@@ -76,7 +82,7 @@ export function buildRequestBody(
   return body
 }
 
-/** chat 消息序列 → Responses API input items */
+/** chat 消息序列 → Responses API input items（保留原始 responses_items 的交错顺序） */
 export function chatToResponsesInput(messages: any[]): any[] {
   const input: any[] = []
   for (const m of messages) {
@@ -84,14 +90,27 @@ export function chatToResponsesInput(messages: any[]): any[] {
       input.push({ type: 'function_call_output', call_id: m.tool_call_id, output: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '') })
       continue
     }
+    if (m.role === 'assistant' && Array.isArray(m.responses_items) && m.responses_items.length) {
+      // Responses 要求 reasoning 与后续 item 保持原始顺序，不能重排/丢弃
+      const seenCalls = new Set<string>()
+      for (const it of m.responses_items) {
+        if (!it) continue
+        if (it.type === 'function_call' && it.call_id) seenCalls.add(it.call_id)
+        input.push(it)
+      }
+      if (m.content && !m.responses_items.some((it: any) => it?.type === 'message')) {
+        input.push({ role: 'assistant', content: m.content })
+      }
+      for (const tc of m.tool_calls ?? []) {
+        if (seenCalls.has(tc.id)) continue
+        input.push({ type: 'function_call', call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments })
+      }
+      continue
+    }
     if (m.role === 'assistant' && m.tool_calls?.length) {
-      // 回传原始 reasoning items（加密块），满足推理模型的 replay 约束
-      const items: any[] = Array.isArray(m.responses_items) ? m.responses_items : []
-      for (const it of items) if (it.type === 'reasoning') input.push(it)
       if (m.content) input.push({ type: 'message', role: 'assistant', content: m.content })
       for (const tc of m.tool_calls) {
-        const original = items.find((it) => it.type === 'function_call' && it.call_id === tc.id)
-        input.push(original ?? { type: 'function_call', call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments })
+        input.push({ type: 'function_call', call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments })
       }
       continue
     }
@@ -148,7 +167,9 @@ export function buildResponsesBody(
   if (thinking) {
     body.reasoning = { effort: effortOf(profile.thinking) }
     body.include = ['reasoning.encrypted_content']
-  } else if (!isOpenAIReasoningModel(profile.model) && params.temperature !== undefined) {
+  } else if (isOpenAIReasoningModel(profile.model)) {
+    body.reasoning = { effort: effortOf('off') }
+  } else if (params.temperature !== undefined) {
     body.temperature = params.temperature
   }
   const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
@@ -190,20 +211,60 @@ export function parseResponsesUsage(u: any): Usage {
   return { inputTokens: input, outputTokens: output, cacheHitTokens: hit, cacheMissTokens: Math.max(0, input - hit) }
 }
 
-/** SSE 行 reader：data: 行回调；带空闲看门狗与外部 abort 联动 */
-async function readSSE(res: Response, signal: AbortSignal, onData: (data: string) => void): Promise<void> {
+/** 可中止 sleep（abort 时立刻拒绝并清理定时器） */
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); resolve() }, ms)
+    const onAbort = () => { cleanup(); reject(new DOMException('aborted', 'AbortError')) }
+    const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** 解析 Retry-After：秒数或 HTTP 日期 → 毫秒；无法解析返回 undefined */
+export function parseRetryAfterMs(value: string | null, now = Date.now()): number | undefined {
+  if (!value) return undefined
+  const trimmed = value.trim()
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed)
+    return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : undefined
+  }
+  const at = Date.parse(trimmed)
+  if (!Number.isNaN(at)) return Math.max(0, at - now)
+  return undefined
+}
+
+/**
+ * SSE reader：按规范合并多行 data（空行分帧），忽略注释；空闲看门狗 abort 真实请求控制器并 cancel reader；
+ * 外部 abort 同样会 cancel reader。返回是否看到 [DONE]。
+ */
+async function readSSE(res: Response, signal: AbortSignal, onData: (data: string) => void, abortRequest: () => void): Promise<{ sawDone: boolean }> {
   const reader = res.body!.getReader()
   const dec = new TextDecoder()
   let buf = ''
   let idleTimer: ReturnType<typeof setTimeout> | null = null
-  const watchdog = new AbortController()
-  const onOuterAbort = () => watchdog.abort()
-  if (signal.aborted) watchdog.abort()
-  else signal.addEventListener('abort', onOuterAbort, { once: true })
+  let sawDone = false
+  let idleTimedOut = false
+  let dataLines: string[] = []
+  const flushEvent = () => {
+    if (!dataLines.length) return
+    const data = dataLines.join('\n')
+    dataLines = []
+    if (data === '[DONE]') { sawDone = true; return }
+    if (data) onData(data)
+  }
   const arm = () => {
     if (idleTimer) clearTimeout(idleTimer)
-    idleTimer = setTimeout(() => watchdog.abort(new DOMException('stream idle timeout', 'TimeoutError')), STREAM_IDLE_MS)
+    idleTimer = setTimeout(() => {
+      idleTimedOut = true
+      abortRequest()
+      try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
+    }, STREAM_IDLE_MS)
   }
+  const onOuterAbort = () => { try { reader.cancel().catch(() => {}) } catch { /* ignore */ } }
+  if (signal.aborted) onOuterAbort()
+  else signal.addEventListener('abort', onOuterAbort, { once: true })
   arm()
   try {
     while (true) {
@@ -213,21 +274,21 @@ async function readSSE(res: Response, signal: AbortSignal, onData: (data: string
       buf += dec.decode(value, { stream: true })
       let nl: number
       while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl).trim()
+        const rawLine = buf.slice(0, nl).replace(/\r$/, '')
         buf = buf.slice(nl + 1)
-        if (line.startsWith('data:')) {
-          const data = line.slice(5).trim()
-          if (data && data !== '[DONE]') onData(data)
-        }
+        if (rawLine === '') { flushEvent(); continue }
+        if (rawLine.startsWith(':')) continue
+        if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).replace(/^ /, ''))
       }
     }
-    if (buf.trim().startsWith('data:')) {
-      const data = buf.trim().slice(5).trim()
-      if (data && data !== '[DONE]') onData(data)
+    if (buf.length) {
+      const rawLine = buf.replace(/\r$/, '')
+      if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).replace(/^ /, ''))
     }
+    flushEvent()
+    return { sawDone }
   } catch (err: any) {
-    if (signal.aborted) throw err
-    if (watchdog.signal.aborted && !signal.aborted) {
+    if (idleTimedOut) {
       const e: any = new Error(`SSE 空闲超过 ${STREAM_IDLE_MS / 1000}s，连接视为挂死`)
       e.status = undefined // 可重试
       throw e
@@ -240,11 +301,31 @@ async function readSSE(res: Response, signal: AbortSignal, onData: (data: string
   }
 }
 
+/** 链接外层 signal 与内部请求控制器 */
+function linkedController(outer: AbortSignal): { controller: AbortController; cleanup: () => void } {
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  if (outer.aborted) controller.abort()
+  else outer.addEventListener('abort', onAbort, { once: true })
+  return { controller, cleanup: () => outer.removeEventListener('abort', onAbort) }
+}
+
+function errorFromStream(j: any, prefix: string): any {
+  const src = j?.error ?? j?.response?.error ?? {}
+  const code = String(src?.code ?? src?.type ?? '')
+  const err: any = new Error(`${prefix}: ${src?.message ?? JSON.stringify(src).slice(0, 300)}`)
+  err.code = code || undefined
+  const permanent = /invalid_api_key|authentication|permission|insufficient_quota|content_filter|context_length_exceeded|model_not_found|invalid_request/i.test(code)
+  err.permanent = permanent
+  err.status = permanent ? 400 : 502
+  return err
+}
+
 async function postSSE(profile: ProviderProfile, path: string, body: any, signal: AbortSignal): Promise<Response> {
-  const url = profile.baseURL.replace(/\/$/, '') + path
+  const url = providerEndpoint(profile, path)
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${profile.apiKey}` },
+    headers: providerHeaders(profile, { 'content-type': 'application/json' }),
     body: JSON.stringify(body),
     signal,
   })
@@ -252,11 +333,32 @@ async function postSSE(profile: ProviderProfile, path: string, body: any, signal
     const text = await res.text().catch(() => '')
     const err: any = new Error(`provider ${res.status}: ${text.slice(0, 500)}`)
     err.status = res.status
-    const ra = Number(res.headers.get('retry-after'))
-    if (Number.isFinite(ra) && ra > 0) err.retryAfter = ra
+    const raMs = parseRetryAfterMs(res.headers.get('retry-after'))
+    if (raMs !== undefined) err.retryAfterMs = raMs
+    try {
+      const j = JSON.parse(text)
+      err.code = j?.error?.code ?? j?.error?.type ?? j?.code
+      if (/invalid_api_key|authentication|permission|content_filter|context_length_exceeded|model_not_found|invalid_request/i.test(String(err.code ?? ''))) err.permanent = true
+    } catch { /* 非 JSON 错误体 */ }
     throw err
   }
   return res
+}
+
+/** 构造 provider endpoint：支持 baseURL 直接给完整 endpoint（防重复拼路径）+ 自定义 query/headers */
+export function providerEndpoint(profile: Pick<ProviderProfile, 'baseURL' | 'query'>, path: string): string {
+  let base = profile.baseURL.replace(/\/+$/, '')
+  const cleanPath = path.startsWith('/') ? path : `/${path}`
+  if (!base.endsWith(cleanPath)) base += cleanPath
+  try {
+    const u = new URL(base)
+    for (const [k, v] of Object.entries(profile.query ?? {})) u.searchParams.set(k, String(v))
+    return u.toString()
+  } catch { return base }
+}
+
+export function providerHeaders(profile: Pick<ProviderProfile, 'apiKey' | 'headers'>, extra: Record<string, string> = {}): Record<string, string> {
+  return { ...extra, ...(profile.headers ?? {}), authorization: `Bearer ${profile.apiKey}` }
 }
 
 /** Chat Completions SSE：partial tool_call 按 index 合并 */
@@ -265,64 +367,93 @@ async function streamOnceChat(
 ): Promise<StreamResult> {
   const t0 = Date.now()
   let firstTokenMs: number | undefined
-  const res = await postSSE(profile, '/chat/completions', body, signal)
-  const msg: AssembledMessage = { role: 'assistant', content: '' }
-  const tcFrag = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>()
-  let usage: Usage = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
-  let finish = ''
-  const handle = (data: string) => {
-    let j: any
-    try { j = JSON.parse(data) } catch { return }
-    if (j.error) {
-      // 200 流中的错误帧：显式失败（可重试，交给上层退避）
-      const err: any = new Error(`provider stream error: ${j.error.message ?? JSON.stringify(j.error).slice(0, 300)}`)
-      err.status = 502
-      throw err
+  const { controller, cleanup } = linkedController(signal)
+  try {
+    const res = await postSSE(profile, '/chat/completions', body, controller.signal)
+    const msg: AssembledMessage = { role: 'assistant', content: '' }
+    const tcFrag = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>()
+    let usage: Usage = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+    let finish = ''
+    let parsedFrames = 0
+
+    // 中转站可能忽略 stream 直接返回 application/json
+    const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+    if (ct.includes('application/json')) {
+      const j: any = await res.json()
+      usage = parseUsage(profile, j.usage)
+      const m = j.choices?.[0]?.message
+      if (m) {
+        msg.content = m.content ?? ''
+        if (m.reasoning_content !== undefined) msg.reasoning_content = m.reasoning_content
+        if (Array.isArray(m.tool_calls)) msg.tool_calls = m.tool_calls
+      }
+      finish = j.choices?.[0]?.finish_reason ?? ''
+      if (msg.content) hooks.onDelta?.('text', msg.content)
+      const stopReason = msg.tool_calls?.length ? 'tool_calls'
+        : finish === 'length' ? 'length'
+        : finish === 'content_filter' ? 'error' : 'stop'
+      return { message: msg, usage, stopReason, firstTokenMs, durationMs: Date.now() - t0 }
     }
-    if (j.usage) usage = parseUsage(profile, j.usage)
-    const ch = j.choices?.[0]
-    if (!ch) return
-    if (ch.finish_reason) finish = ch.finish_reason
-    const d = ch.delta ?? {}
-    if (d.reasoning_content) {
-      firstTokenMs ??= Date.now() - t0
-      msg.reasoning_content = (msg.reasoning_content ?? '') + d.reasoning_content
-      hooks.onDelta?.('reasoning', d.reasoning_content)
-    }
-    if (d.content) {
-      firstTokenMs ??= Date.now() - t0
-      msg.content += d.content
-      hooks.onDelta?.('text', d.content)
-    }
-    if (Array.isArray(d.tool_calls)) {
-      for (const frag of d.tool_calls) {
-        const idx = frag.index ?? 0
-        let tc = tcFrag.get(idx)
-        if (!tc) {
-          tc = { id: frag.id ?? `call_${idx}`, type: 'function', function: { name: '', arguments: '' } }
-          tcFrag.set(idx, tc)
-        }
-        if (frag.id) tc.id = frag.id
-        if (frag.function?.name) tc.function.name += frag.function.name
-        if (frag.function?.arguments) {
-          tc.function.arguments += frag.function.arguments
-          hooks.onDelta?.('tool-args', frag.function.arguments, tc.id)
+
+    const handle = (data: string) => {
+      let j: any
+      try { j = JSON.parse(data) } catch { return } // 坏帧跳过，但若整条流没有有效帧会在下面报错
+      parsedFrames++
+      if (j.error) throw errorFromStream(j, 'provider stream error')
+      if (j.usage) usage = parseUsage(profile, j.usage)
+      const ch = j.choices?.[0]
+      if (!ch) return
+      if (ch.finish_reason) finish = ch.finish_reason
+      const d = ch.delta ?? {}
+      if (d.reasoning_content) {
+        firstTokenMs ??= Date.now() - t0
+        msg.reasoning_content = (msg.reasoning_content ?? '') + d.reasoning_content
+        hooks.onDelta?.('reasoning', d.reasoning_content)
+      }
+      if (d.content) {
+        firstTokenMs ??= Date.now() - t0
+        msg.content += d.content
+        hooks.onDelta?.('text', d.content)
+      }
+      if (Array.isArray(d.tool_calls)) {
+        for (const frag of d.tool_calls) {
+          const idx = frag.index ?? 0
+          let tc = tcFrag.get(idx)
+          if (!tc) {
+            tc = { id: frag.id ?? `call_${idx}`, type: 'function', function: { name: '', arguments: '' } }
+            tcFrag.set(idx, tc)
+          }
+          if (frag.id) tc.id = frag.id
+          if (frag.function?.name) tc.function.name += frag.function.name
+          if (frag.function?.arguments) {
+            tc.function.arguments += frag.function.arguments
+            hooks.onDelta?.('tool-args', frag.function.arguments, tc.id)
+          }
         }
       }
+      // 非流式兼容（包在 SSE data 里）
+      if (ch.message) {
+        msg.content = ch.message.content ?? ''
+        if (ch.message.reasoning_content !== undefined) msg.reasoning_content = ch.message.reasoning_content
+        if (ch.message.tool_calls) for (const [i, tc] of ch.message.tool_calls.entries()) tcFrag.set(i, tc)
+      }
     }
-    // 非流式兼容（中转站可能忽略 stream）
-    if (ch.message) {
-      msg.content = ch.message.content ?? ''
-      if (ch.message.reasoning_content !== undefined) msg.reasoning_content = ch.message.reasoning_content
-      if (ch.message.tool_calls) for (const [i, tc] of ch.message.tool_calls.entries()) tcFrag.set(i, tc)
+    const { sawDone } = await readSSE(res, controller.signal, handle, () => controller.abort())
+    if (parsedFrames === 0 && !sawDone) throw new Error('provider 返回了空流（没有有效数据帧）')
+    if (tcFrag.size) msg.tool_calls = [...tcFrag.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc)
+    if (!finish && !sawDone && !msg.tool_calls?.length) {
+      // 连接被提前干净关闭：不能把半截文本当成正常完成
+      const e: any = new Error('provider 流提前结束（缺少 finish_reason/[DONE]），输出可能不完整')
+      e.status = undefined
+      throw e
     }
+    const stopReason = msg.tool_calls?.length ? 'tool_calls'
+      : finish === 'length' ? 'length'
+      : finish === 'content_filter' ? 'error' : 'stop'
+    return { message: msg, usage, stopReason, firstTokenMs, durationMs: Date.now() - t0 }
+  } finally {
+    cleanup()
   }
-  await readSSE(res, signal, handle)
-  if (tcFrag.size) msg.tool_calls = [...tcFrag.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc)
-  const stopReason = msg.tool_calls?.length ? 'tool_calls'
-    : finish === 'length' ? 'length'
-    : finish === 'content_filter' ? 'error' : 'stop'
-  return { message: msg, usage, stopReason, firstTokenMs, durationMs: Date.now() - t0 }
 }
 
 /** Responses API SSE */
@@ -331,7 +462,9 @@ async function streamOnceResponses(
 ): Promise<StreamResult> {
   const t0 = Date.now()
   let firstTokenMs: number | undefined
-  const res = await postSSE(profile, '/responses', body, signal)
+  const { controller, cleanup } = linkedController(signal)
+  try {
+  const res = await postSSE(profile, '/responses', body, controller.signal)
   const msg: AssembledMessage = { role: 'assistant', content: '' }
   const items: any[] = []
   const fnArgs = new Map<string, { call_id: string; name: string; arguments: string }>()
@@ -381,21 +514,23 @@ async function streamOnceResponses(
         break
       case 'response.failed':
       case 'error': {
-        const err: any = new Error(`responses stream error: ${j.response?.error?.message ?? j.message ?? 'unknown'}`)
-        err.status = 502
-        throw err
+        throw errorFromStream(j, 'responses stream error')
       }
       default: break
     }
   }
-  await readSSE(res, signal, handle)
+  await readSSE(res, controller.signal, handle, () => controller.abort())
   const calls = [...fnArgs.values()].filter((f) => f.call_id && f.name)
   if (calls.length) {
     msg.tool_calls = calls.map((f) => ({ id: f.call_id, type: 'function' as const, function: { name: f.name, arguments: f.arguments } }))
   }
   if (items.length) msg.responses_items = items
-  const stopReason = msg.tool_calls?.length ? 'tool_calls' : incomplete ? 'length' : 'stop'
+  // incomplete 优先于 tool_calls：截断的半截工具参数不应被当成正常调用
+  const stopReason = incomplete ? 'length' : msg.tool_calls?.length ? 'tool_calls' : 'stop'
   return { message: msg, usage, stopReason, firstTokenMs, durationMs: Date.now() - t0 }
+  } finally {
+    cleanup()
+  }
 }
 
 async function streamOnce(profile: ProviderProfile, body: any, signal: AbortSignal, hooks: StreamHooks): Promise<StreamResult> {
@@ -415,16 +550,18 @@ export async function streamChat(
       lastErr = err
       if (signal.aborted || err?.name === 'AbortError') throw err
       const status = err?.status
-      const retryable = status === undefined || status === 429 || status >= 500
+      const retryable = !err?.permanent && (status === undefined || status === 408 || status === 409 || status === 425 || status === 429 || status >= 500)
       if (!retryable || attempt === retryDelays.length) throw err
       // 尊重 Retry-After（秒或 HTTP 日期）
       let delay = retryDelays[attempt]
-      const ra = err?.retryAfter
-      if (typeof ra === 'number' && ra > 0) delay = Math.max(delay, Math.min(ra * 1000, 120_000))
+      const raMs = typeof err?.retryAfterMs === 'number'
+        ? err.retryAfterMs
+        : typeof err?.retryAfter === 'number' && err.retryAfter > 0 ? err.retryAfter * 1000 : undefined
+      if (raMs !== undefined && raMs > 0) delay = Math.max(delay, Math.min(raMs, 120_000))
       // jitter ±20%，避免惊群
       delay = Math.round(delay * (0.8 + Math.random() * 0.4))
       hooks.onRetry?.({ attempt: attempt + 1, maxAttempts: retryDelays.length, delayMs: delay, error: String(err?.message ?? err).slice(0, 300) })
-      await new Promise((r) => setTimeout(r, delay))
+      await sleepAbortable(delay, signal)
     }
   }
   throw lastErr
@@ -437,14 +574,15 @@ export async function probeProvider(profile: ProviderProfile): Promise<{ ok: boo
     const body = buildRequestBody(profile, [{ role: 'user', content: '回复"ok"两个字母即可' }], undefined, { maxTokens: 16 }, false)
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 30000)
+    try {
     const path = profile.apiStyle === 'responses' ? '/responses' : '/chat/completions'
-    const res = await fetch(profile.baseURL.replace(/\/$/, '') + path, {
+    const res = await fetch(providerEndpoint(profile, path), {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${profile.apiKey}` },
+      headers: providerHeaders(profile, { 'content-type': 'application/json' }),
       body: JSON.stringify(body), signal: ctrl.signal,
     })
-    clearTimeout(timer)
-    const j: any = await res.json()
+    let j: any
+    try { j = await res.json() } catch (e: any) { return { ok: false, report: `响应读取失败: ${e?.message ?? e}` } }
     if (!res.ok) return { ok: false, report: `HTTP ${res.status}: ${JSON.stringify(j).slice(0, 300)}` }
     const lines: string[] = [`✓ 连通 ${Date.now() - t0}ms`, `模型: ${j.model ?? profile.model}`, `API: ${profile.apiStyle}`]
     if (profile.apiStyle === 'responses') {
@@ -459,6 +597,7 @@ export async function probeProvider(profile: ProviderProfile): Promise<{ ok: boo
     }
     if (isOpenAIReasoningModel(profile.model)) lines.push(`推理模型：reasoning_effort=${effortOf(profile.thinking === 'off' ? 'low' : profile.thinking)}（thinking≠off 时发送）`)
     return { ok: true, report: lines.join('\n') }
+    } finally { clearTimeout(timer) }
   } catch (err: any) {
     return { ok: false, report: `✗ ${err?.message ?? err}` }
   }

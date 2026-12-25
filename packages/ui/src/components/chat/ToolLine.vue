@@ -1,3 +1,4 @@
+import { copyTextSafe } from '../../clipboard'
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { store, toast } from '../../store'
@@ -147,12 +148,12 @@ async function loadFullBlob() {
   finally { blobLoading.value = false }
 }
 
-function copyText(text: string) {
+async function copyText(text: string) {
   if (!text) return
-  navigator.clipboard?.writeText(text).then(() => {
+  if (await copyTextSafe(text)) {
     copied.value = true
     setTimeout(() => { copied.value = false }, 1500)
-  }).catch(() => toast('复制失败', true))
+  } else toast('复制失败', true)
 }
 
 const copyContent = computed(() => {

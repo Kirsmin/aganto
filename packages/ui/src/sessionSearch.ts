@@ -18,6 +18,8 @@ export interface ArchiveFilterOptions {
   query: string
   projectId?: string // 'all' 或空 = 全部项目
   sort: ArchiveSort
+  /** true = 归档列表也包含子会话（默认只看根会话，保持列表干净） */
+  includeChildren?: boolean
 }
 
 export function filterArchivedSessions<T extends { id: string; name: string; projectId: string; createdAt: number; retiredAt?: number | null; parentSession?: string | null }>(
@@ -25,7 +27,7 @@ export function filterArchivedSessions<T extends { id: string; name: string; pro
   opts: ArchiveFilterOptions,
   projectLookup?: (projectId: string) => { name?: string; path?: string } | undefined,
 ): T[] {
-  const rootsOnly = sessions.filter(s => !!s.retiredAt && !s.parentSession)
+  const rootsOnly = sessions.filter(s => !!s.retiredAt && (opts.includeChildren ? true : !s.parentSession))
   const scoped = opts.projectId && opts.projectId !== 'all' ? rootsOnly.filter(s => s.projectId === opts.projectId) : rootsOnly
   const q = String(opts.query || '').trim()
   const filtered = q ? scoped.filter(s => matchSessionQuery(q, [sessionTitle(s.name), projectLookup?.(s.projectId)?.name, projectLookup?.(s.projectId)?.path])) : scoped

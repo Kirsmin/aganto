@@ -14,6 +14,7 @@ export type {
 export { inlineOrBlob, INLINE_LIMIT, PREVIEW_LIMIT } from './util.js'
 export { grepBackend, setRgPath, rgBinary } from './grep.js'
 export { bashResourceKeys } from './bash.js'
+export { sandboxBackend, sandboxAvailable, sandboxedBashArgv, resetSandboxCache } from './sandbox.js'
 
 import type { ToolDef } from './types.js'
 import { readTool } from './read.js'

@@ -58,7 +58,13 @@ export const ToolParams = {
       activeForm: z.string(),
     })),
   }),
-  expand: z.object({ ref: z.string(), offset: z.number().optional(), limit: z.number().optional() }),
+  expand: z.object({
+    ref: z.string(),
+    offset: z.number().optional(),
+    limit: z.number().optional(),
+    char_offset: z.number().int().min(0).optional(),
+    char_limit: z.number().int().min(1).optional(),
+  }),
   subagent: z.object({
     description: z.string(),
     prompt: z.string(),

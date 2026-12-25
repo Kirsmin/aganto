@@ -92,8 +92,8 @@ describe('插件监督者', () => {
     cleanups.push(() => mock.stop())
     const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5, 5, 5] })
     cleanups.push(() => host.close())
-    host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false }])
-    host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['Read'], providerId: 'mock', params: {} }])
+    host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' }])
+    host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['Read', 'demo_hang'], providerId: 'mock', injectAgentsMd: true, params: {} }])
     host.config.savePlugins([{ id: 'demo', command: 'bun', args: [file], env: {}, autoStart: true }])
     const s = host.config.settings
     s.tool.deadlineSec = 1

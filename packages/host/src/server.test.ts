@@ -52,16 +52,15 @@ describe('认证与 API', () => {
     expect(ok.headers.get('referrer-policy')).toBe('no-referrer')
   })
 
-  test('grant 鉴权：未 grant 的 session 403；grant 后可读', async () => {
+  test('配对设备 = 全权：已存在会话可直接访问（不再有自授 grant 形式主义）', async () => {
     const { base, token, host } = setup()
     const cookie = await bootstrap(base, token)
     host.store.putSession({
       id: 's2', projectId: 'p1', cwd: '/tmp', parentSession: 's1', origin: 'spawn', delegationDepth: 1,
       isSeeded: false, profileId: 'default', name: 'lead/agent-1', branchId: 'main', createdAt: Date.now(),
     })
-    expect((await fetch(`${base}/api/session/s2`, { headers: { cookie } })).status).toBe(403)
-    await fetch(`${base}/api/session/s2/grant`, { method: 'POST', headers: { cookie } })
     expect((await fetch(`${base}/api/session/s2`, { headers: { cookie } })).status).toBe(200)
+    expect((await fetch(`${base}/api/session/not-exist`, { headers: { cookie } })).status).toBe(403)
   })
 
   test('设备撤销立即断 WS', async () => {
@@ -271,9 +270,7 @@ describe('附件上传 API 与会话命名', () => {
     const { session } = await r.json()
     expect(session.name).toBe('')
     expect(session.name).not.toBe('lead')
-    // 未 grant 不可改名
-    expect((await fetch(`${base}/api/session/s1`, { method: 'PATCH', headers, body: JSON.stringify({ name: 'x' }) })).status).toBe(403)
-    await fetch(`${base}/api/session/s1/grant`, { method: 'POST', headers: { cookie } })
+    // 配对设备可直接改名（旧版 grant 流程已移除）
     const pr = await fetch(`${base}/api/session/s1`, { method: 'PATCH', headers, body: JSON.stringify({ name: '  新标题  ' }) })
     expect(pr.status).toBe(200)
     expect(host.store.getSession('s1')?.name).toBe('新标题')
@@ -302,12 +299,8 @@ describe('附件上传 API 与会话命名', () => {
     expect(rr.status).toBe(200)
     expect(host.store.getSession('s1')?.retiredAt).toBeNull()
 
-    // 再归档后删除（无授权的新设备不可删）
+    // 再归档后删除
     await fetch(`${base}/api/session/s1/retire`, { method: 'POST', headers })
-    const token2 = new Auth(host.store).newBootstrapToken()
-    const cookie2 = await bootstrap(base, token2)
-    expect((await fetch(`${base}/api/session/s1`, { method: 'DELETE', headers: { cookie: cookie2 } })).status).toBe(403)
-
     const dr = await fetch(`${base}/api/session/s1`, { method: 'DELETE', headers })
     expect(dr.status).toBe(200)
     expect(host.store.getSession('s1')).toBeNull()
@@ -357,7 +350,7 @@ describe('附件上传 API 与会话命名', () => {
     host.commit([
       { t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: '请读取文件', source: 'user' } },
       { t: 'llm.response', projectId: 'p1', sessionId: 's1', payload: { raw: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{"file_path":"a.txt"}' } }] }, usage: { inputTokens: 10, outputTokens: 5 }, stopReason: 'tool_calls' } },
-      { t: 'tool.started', projectId: 'p1', sessionId: 's1', payload: { callId: 'c1', tool: 'Read', toolVersion: '1', argv: { file_path: 'a.txt' }, resourceKeys: [], intent: { kind: 'none', resourceKeys: [], summary: '' } } },
+      { t: 'tool.started', projectId: 'p1', sessionId: 's1', payload: { callId: 'c1', tool: 'Read', toolVersion: '1', argv: { file_path: 'a.txt' }, resourceKeys: [], readonly: true, destructive: false, intent: { kind: 'none', resourceKeys: [], summary: '' } } },
       { t: 'tool.finished', projectId: 'p1', sessionId: 's1', payload: { callId: 'c1', outcome: 'ok', result: longText } },
     ])
     const ctx = await (await fetch(`${base}/api/context/s1`, { headers })).json()

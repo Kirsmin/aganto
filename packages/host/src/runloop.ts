@@ -15,26 +15,27 @@ export class RunLoop {
     const host = this.host
     const rt = host.runtime(sessionId)
     const events: NewEvent[] = []
-    // 持久化队列中的 insert 项
     const inserts = host.store.queueList(rt.header.projectId).filter((q) => q.sessionId === sessionId && q.mode === 'insert')
     for (const q of inserts) {
       events.push({
         t: 'user.msg', projectId: rt.header.projectId, sessionId, runId,
         payload: { text: q.text, source: 'user', ...(q.attachments?.length ? { attachments: q.attachments } : {}) },
       })
-      host.store.queueRemove(q.id)
     }
-    if (inserts.length) host.broadcastQueue(rt.header.projectId)
     // 内存注入（agent-message / subagent-settled，崩溃由 inbox/结算恢复）
-    while (rt.injections.length) {
-      const inj = rt.injections.shift()!
+    const pendingInj = rt.injections.slice()
+    for (const inj of pendingInj) {
       events.push({
         t: 'user.msg', projectId: rt.header.projectId, sessionId, runId,
         causationId: inj.causationId,
         payload: { text: inj.text, source: inj.source, from: inj.from },
       })
     }
-    if (events.length) host.commit(events)
+    if (!events.length) return
+    // 队列出队与 user.msg 落盘同一 SQLite 事务：失败时消息与队列项都不丢
+    host.commit(events, [], { queueDelete: inserts.map((q) => q.id) })
+    rt.injections.splice(0, pendingInj.length)
+    if (inserts.length) host.broadcastQueue(rt.header.projectId)
   }
 
   // ---------- 环境上下文（run 开始时计算一次，保 cache 前缀稳定） ----------
@@ -48,13 +49,24 @@ export class RunLoop {
       const branch = Bun.spawnSync(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rt.header.cwd }).stdout.toString().trim()
       if (branch) lines.push(`git 分支: ${branch}`)
     } catch { /* 非 git 仓库 */ }
-    // 项目约定：AGENTS.md（工作目录 + 项目根，去重；由工作模式 injectAgentsMd 控制）
+    // 项目约定：从项目根到工作目录逐级收集 AGENTS.md（+ 用户全局约定）；截断必须显式标记
     if (injectAgentsMd) {
-      const roots = [...new Set([rt.header.cwd, this.host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd])]
-      for (const dir of roots) {
-        const p = path.join(dir, 'AGENTS.md')
+      const projectRoot = this.host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd
+      const dirs: string[] = []
+      const rootAbs = path.resolve(projectRoot)
+      let cur = path.resolve(rt.header.cwd)
+      while (true) {
+        if (cur === rootAbs || cur.startsWith(rootAbs + path.sep)) dirs.unshift(cur)
+        if (cur === rootAbs || path.dirname(cur) === cur) break
+        cur = path.dirname(cur)
+      }
+      if (!dirs.length) dirs.push(rootAbs)
+      const home = process.env.HOME
+      const candidates = [...(home ? [path.join(home, '.aganto', 'AGENTS.md')] : []), ...dirs.map((d) => path.join(d, 'AGENTS.md'))]
+      for (const p of [...new Set(candidates)]) {
         try {
-          const text = fs.readFileSync(p, 'utf8').slice(0, 16_000)
+          let text = fs.readFileSync(p, 'utf8')
+          if (text.length > 16_000) text = text.slice(0, 16_000) + '\n…[AGENTS.md 已截断：仅注入前 16000 字符，其余请用 Read 查看]'
           if (text.trim()) lines.push(`\n项目约定（${p}，必须遵守）：\n${text}`)
         } catch { /* 无 AGENTS.md */ }
       }
@@ -64,11 +76,7 @@ export class RunLoop {
 
   systemPromptFor(sessionId: string, profile: WorkProfile): string {
     const rt = this.host.runtime(sessionId)
-    let prompt = profile.systemPrompt + rt.lastEnv
-    if (rt.fixedPermission) {
-      prompt += `\n\n你的权限档位固定为 ${rt.fixedPermission}，创建时设定，不可从内部更改。`
-    }
-    return prompt
+    return profile.systemPrompt + rt.lastEnv
   }
 
   /** 附件校验 + 文档文本补齐（图片/文档 blob 必须存在） */
@@ -81,7 +89,7 @@ export class RunLoop {
   }
 
   // ---------- 主循环 ----------
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[] } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[]; queueDeleteIds?: string[] } = {}): string {
     const host = this.host
     const rt = host.runtime(sessionId)
     if (rt.header.retiredAt || host.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
@@ -92,7 +100,7 @@ export class RunLoop {
     const provider = host.config.provider(opts.providerIdOverride ?? profile.providerId)
     let resolveDone = () => {}
     const done = new Promise<void>((r) => { resolveDone = r })
-    const active: ActiveRun = { runId, abort: new AbortController(), soft: false, status: 'running', providerId: provider?.id, done, resolveDone }
+    const active: ActiveRun = { runId, abort: new AbortController(), soft: false, stopIntent: 'none', status: 'running', providerId: provider?.id, done, resolveDone }
     rt.activeRun = active
     rt.pinnedTools = host.buildToolList(sessionId)
     rt.lastEnv = this.buildEnvContext(rt, profile.injectAgentsMd !== false)
@@ -105,7 +113,7 @@ export class RunLoop {
         payload: { text, source, from: opts.from, ...(attachments?.length ? { attachments } : {}) },
       },
       { t: 'run.started', ...base, payload: { profileId: profile.id, model: provider?.model ?? '(未配置)', providerId: provider?.id ?? '' } },
-    ])
+    ], [], { queueDelete: opts.queueDeleteIds })
     // 第一次发送成功：为尚无标题的根会话自动生成标题（兜底即时生效，模型结果异步覆盖）
     if (source === 'user') host.titleGen.maybeGenerate(sessionId, text, attachments, opts.providerIdOverride)
     host.broadcast({ type: 'run', sessionId, runId, status: 'running' })
@@ -120,15 +128,17 @@ export class RunLoop {
         while (true) {
           this.drainInjections(sessionId, runId)
           if (active.soft) { stopReason = 'interrupted'; break }
-          const events = host.store.sessionEvents(sessionId)
+          const events = this.contextEvents(sessionId)
           const thinking = provider.thinking !== 'off'
+          const tools = host.chatTools(sessionId)
+          const budgetTokens = this.contextBudget(provider, profile, tools)
           const rendered = renderContext(events, {
             systemPrompt: this.systemPromptFor(sessionId, profile),
             capability: { thinking, reasoningPassback: provider.reasoningPassback, supportsTools: provider.supportsTools, vision: provider.vision },
             toolVersions: Object.fromEntries((rt.pinnedTools ?? []).map((t) => [t.name, t.version])),
             modelParams: { model: provider.model, ...profile.params, thinking: provider.thinking },
+            budgetTokens,
           })
-          const tools = host.chatTools(sessionId)
           const body = buildRequestBody(provider, rendered.messages, tools.length ? tools : undefined, profile.params, true)
           // 发送体：图片占位 → data URL（日志仍存占位，保持逐消息去重）
           const sendBody = inlineBlobImages(body, (ref) => host.store.blobGetBytes(ref))
@@ -147,7 +157,8 @@ export class RunLoop {
             onDelta: (kind, textDelta, callId) => host.broadcast({ type: 'delta', sessionId, runId, kind, text: textDelta, callId }),
             onRetry: (info) => host.broadcast({ type: 'llm-retry', sessionId, runId, ...info }),
           }, host.retryDelays)
-          host.config.calibrate(provider.id, rendered.estimateTokens, result.usage.inputTokens)
+          host.config.calibrate(provider.id, rendered.estimateTokens, result.usage.inputTokens, provider.model)
+          this.normalizeCallIds(sessionId, result.message)
           host.commit([{ t: 'llm.response', ...base, payload: { raw: result.message, usage: result.usage, stopReason: result.stopReason } }])
           if (active.soft) { stopReason = 'interrupted'; break }
           if (result.stopReason === 'error') {
@@ -180,18 +191,68 @@ export class RunLoop {
       } finally {
         rt.activeRun = null
         rt.pinnedTools = null
+        if (active.stopIntent === 'shutdown') errorText = errorText ?? 'host shutdown'
         if (!host.closed) {
           host.commit([{ t: 'run.finished', ...base, payload: { stopReason, finalText, error: errorText } }])
           host.broadcast({ type: 'run', sessionId, runId: null, status: 'idle' })
           try { host.onRunSettled(sessionId, runId, stopReason, finalText || errorText || '') } catch {}
-          // 队列推进
-          setTimeout(() => { try { host.drainQueue(sessionId) } catch {} }, 0)
+          // 队列推进：硬停（queueHold）或宿主停机时不自动推进
+          if (!rt.queueHold && active.stopIntent !== 'shutdown') {
+            setTimeout(() => { try { host.drainQueue(sessionId) } catch (e) { console.error('drainQueue failed', e) } }, 0)
+          }
         }
         resolveDone()
       }
     }
     loop()
     return runId
+  }
+
+  /** 增量上下文事件缓存：首步全量后只取新增事件，避免每步 O(N) 全表解析 */
+  private contextEvents(sessionId: string) {
+    const host = this.host
+    const rt = host.runtime(sessionId)
+    if (!rt.contextCache) {
+      rt.contextCache = host.store.sessionEvents(sessionId)
+      return rt.contextCache
+    }
+    for (let guard = 0; guard < 100; guard++) {
+      const last = rt.contextCache.length ? rt.contextCache[rt.contextCache.length - 1].seq : 0
+      const more = host.store.eventsSince(last, [sessionId])
+      if (!more.length) break
+      rt.contextCache = rt.contextCache.concat(more)
+      if (more.length < 5000) break
+    }
+    return rt.contextCache
+  }
+
+  /** 上下文预算：contextWindow × 0.8 − 输出预留 − 工具 schema 粗估（未配置 contextWindow 则禁用自动裁剪） */
+  private contextBudget(provider: any, profile: any, tools: any[]): number | undefined {
+    const cw = provider?.contextWindow
+    if (!cw || cw <= 0) return undefined
+    const outReserve = profile?.params?.maxTokens ?? provider.defaultMaxTokens ?? 4096
+    const toolTokens = Math.ceil(JSON.stringify(tools ?? []).length / 4)
+    return Math.max(4000, Math.floor(cw * 0.8) - outReserve - toolTokens)
+  }
+
+  /** 入口规范化 tool_call id：provider 复用 call_0 等重复 id 时重映射，保证内部唯一 */
+  private normalizeCallIds(sessionId: string, message: any) {
+    const tcs = message?.tool_calls
+    if (!Array.isArray(tcs) || !tcs.length) return
+    const used = new Set<string>(this.host.projection(sessionId).toolCalls.keys())
+    const map = new Map<string, string>()
+    message.tool_calls = tcs.map((tc: any) => {
+      const original = typeof tc?.id === 'string' ? tc.id : ''
+      let id = original
+      if (!id || used.has(id)) id = newId('c')
+      used.add(id)
+      if (original && original !== id) map.set(original, id)
+      return { ...tc, id }
+    })
+    if (map.size && Array.isArray(message.responses_items)) {
+      message.responses_items = message.responses_items.map((it: any) =>
+        it && it.type === 'function_call' && map.has(it.call_id) ? { ...it, call_id: map.get(it.call_id) } : it)
+    }
   }
 
   synthesizeUnfinished(sessionId: string, runId: string, outcome: 'aborted' | 'indeterminate', detail?: string) {

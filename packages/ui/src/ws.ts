@@ -73,17 +73,44 @@ export function disconnect() {
   store.wsState = 'closed'
 }
 
-export function handleWsMessage(msg: any) {
-  switch (msg?.type) {
+/**
+ * 持久化的 run.started / run.finished 也要更新运行状态：
+ * 只有实时 `run` 广播的话，断线重连（错过广播）后 store.run 会永远停在 running。
+ * sessionRuns 记录所有会话（不只是当前会话），侧栏状态才不会粘住。
+ */
+export function applyRunEvents(evs: any[]) {
+  let changed = false
+  for (const ev of evs || []) {
+    if (ev?.t !== 'run.started' && ev?.t !== 'run.finished') continue
+    const sid = ev.sessionId
+    const isCur = !!sid && sid === store.sessionId
+    const next = ev.t === 'run.started'
+      ? { runId: ev.runId ?? null, status: 'running' as const }
+      : { runId: ev.runId ?? null, status: 'idle' as const }
+    if (sid) store.sessionRuns[sid] = next
+    if (isCur) {
+      store.run = next
+      if (ev.t === 'run.finished') { clearDelta(); store.llmRetry = null }
+    }
+    changed = true
+  }
+  return changed
+}
+
+export function handleWsMessage(msg: any) {  switch (msg?.type) {
     case 'hello':
       break
     case 'events': {
       const evs = msg.events || []
+      applyRunEvents(evs)
       pushEvents(evs)
       const mine = store.sessionId ? evs.filter((e: any) => e.sessionId === store.sessionId) : []
       if (mine.some((e: any) => e.t === 'llm.response' || e.t === 'llm.request')) clearDelta()
       if (mine.some((e: any) => e.t === 'llm.request')) store.llmRetry = null
-      if (evs.some((e: any) => e.t === 'run.finished' || e.t === 'user.msg' || e.t === 'session.fork' || e.t === 'llm.response')) {
+      if (evs.some((e: any) => String(e?.t || '').startsWith('subagent/'))) {
+        window.dispatchEvent(new Event('aganto:agents-changed'))
+      }
+      if (evs.some((e: any) => e.t === 'run.finished' || e.t === 'run.started' || e.t === 'user.msg' || e.t === 'session.fork' || e.t === 'llm.response')) {
         window.dispatchEvent(new Event('aganto:sessions-changed'))
       }
       break
@@ -141,6 +168,14 @@ export function handleWsMessage(msg: any) {
         if (msg.retiredAt !== undefined) store.session.retiredAt = msg.retiredAt
       }
       window.dispatchEvent(new Event('aganto:sessions-changed'))
+      break
+    }
+    case 'permission': {
+      if (msg.projectId) {
+        const p = store.projects.find((x: any) => x.id === msg.projectId)
+        if (p) p.permission = msg.mode
+        if (store.projectId === msg.projectId) store.permission = msg.mode
+      }
       break
     }
     case 'revoked':

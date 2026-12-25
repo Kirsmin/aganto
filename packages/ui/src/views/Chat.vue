@@ -2,11 +2,12 @@
 import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import {
   store, visibleTimeline, hiddenRowCount, revealMoreRows,
-  todos, pendingApproval, toast, clearDelta,
+  todos, pendingApproval, approvalQueueTotal, toast, clearDelta,
 } from '../store'
 import { api } from '../api'
-import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession } from '../actions'
+import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession, refreshAgents, refreshRunState } from '../actions'
 import { fmtBytes, blobImageSrc, sessionTitle } from '../utils'
+import { resolveAgentStatus } from '../agentStatus'
 import { exportSessionById } from '../sessionExport'
 import { todoSummaryOf } from '../todoSummary'
 import { copyTextSafe } from '../clipboard'
@@ -29,8 +30,25 @@ const emit = defineEmits<{ 'toggle-side': [] }>()
 
 const proj = computed(() => store.projects.find(p => p.id === store.projectId))
 const projName = computed(() => proj.value?.name || '')
+// WorkingIndicator 只在真正生成时显示；waiting-approval 由审批卡表达，但停止按钮仍要可用
 const running = computed(() => store.run?.status === 'running')
+const busy = computed(() => { const s = store.run?.status; return s === 'running' || s === 'waiting-approval' })
 const sessionQueue = computed(() => store.queue.filter(q => q.sessionId === store.sessionId))
+
+// ---------- 子会话面包屑（返回父会话）----------
+const crumb = computed<Array<{ id: string; name: string }>>(() => {
+  const out: Array<{ id: string; name: string }> = []
+  let cur = store.session as any
+  const guard = new Set<string>()
+  while (cur?.parentSession && !guard.has(cur.parentSession)) {
+    guard.add(cur.parentSession)
+    const parent = store.allSessions.find(s => s.id === cur.parentSession) || (cur.parentSession === store.sessionId ? store.session : null)
+    out.unshift({ id: cur.parentSession, name: sessionTitle(parent?.name) })
+    cur = parent
+  }
+  return out
+})
+const inChildSession = computed(() => crumb.value.length > 0)
 
 // ---------- 顶栏菜单 / 重命名 / 归档 ----------
 const kebab = ref(false)
@@ -177,12 +195,14 @@ const childAgents = computed(() => {
     const id = a.id || a.childId
     if (!id || seen.has(id)) continue
     seen.add(id)
-    const live = store.sessionRuns[id]?.status
-    list.push({ id, name: a.name || id, label: a.label || '', status: a.status === 'running' || live === 'running' ? 'running' : (a.status || 'idle'), retired: a.status === 'retired' })
+    const retired = a.status === 'retired' || !!a.retired
+    // catalog 里的 status 是 spawn 时的快照，不会自己变回 idle：以 sessionRuns 为准
+    const status = resolveAgentStatus(store.sessionRuns[id]?.status, a.status, { retired })
+    list.push({ id, name: a.name || id, label: a.label || '', status, retired })
   }
   return list
 })
-const runningAgents = computed(() => childAgents.value.filter(n => n.status === 'running' && !n.retired).length)
+const runningAgents = computed(() => childAgents.value.filter(n => !n.retired && (n.status === 'running' || n.status === 'waiting-approval')).length)
 
 function openAgentSession(id: string) {
   dockPanel.value = ''
@@ -234,6 +254,16 @@ watch([() => store.events.length, () => store.delta.text, () => store.delta.reas
 })
 watch(() => sessionQueue.value.length, () => { if (!userScrolled.value) scrollToBottom() })
 
+async function resumeQueueNow() {
+  if (!store.sessionId) return
+  try {
+    await api.resumeQueue(store.sessionId)
+    store.queueHold = false
+    toast('已继续队列')
+    setTimeout(() => { void refreshRunState?.() }, 100)
+  } catch (e: any) { toast('继续队列失败：' + e.message, true) }
+}
+
 const hasLiveTurn = computed(() => {
   const list = visibleTimeline.value
   const last = list[list.length - 1]
@@ -273,17 +303,22 @@ function disarmStop() { store.stopArmed = false; clearTimeout(armTimer) }
 async function hardStop() {
   disarmStop()
   if (!store.sessionId) return
-  try { await api.interrupt({ sessionId: store.sessionId, level: 'hard' }) }
+  try {
+    await api.interrupt({ sessionId: store.sessionId, level: 'hard' })
+    store.queueHold = true // 硬停后队列暂停，需显式继续
+  }
   catch (e: any) { toast('停止失败：' + e.message, true) }
 }
 
 function onGlobalKey(e: KeyboardEvent) {
-  if (e.isComposing) return
+  if (e.isComposing || e.repeat) return
   if (store.modal) return
   if (document.querySelector('.ui-dialog__overlay')) return
   if (e.key !== 'Escape') return
-  if (kebab.value || dockPanel.value) { kebab.value = false; dockPanel.value = ''; return }
-  if (renamingHeader.value) { cancelHeaderRename(); return }
+  // 已经有人处理过这次 Esc（菜单关闭 / 对话框关闭）就不要再顺手 arm Stop
+  if (e.defaultPrevented) return
+  if (kebab.value || dockPanel.value) { kebab.value = false; dockPanel.value = ''; e.preventDefault(); return }
+  if (renamingHeader.value) { cancelHeaderRename(); e.preventDefault(); return }
   if (pendingApproval.value) return
   if (running.value) {
     e.preventDefault()
@@ -333,6 +368,14 @@ onUnmounted(() => {
           <Icon name="panel-left" size="sm" />
         </button>
         <div class="ch-id">
+          <template v-if="inChildSession">
+            <button class="ch-crumb" type="button" title="返回父会话" @click="openSession(crumb[crumb.length - 1].id)">
+              <Icon name="arrow-left" size="xs" class="crumb-ic" />
+              <span class="crumb-name">{{ crumb[crumb.length - 1].name }}</span>
+            </button>
+            <span class="ch-sep">/</span>
+            <span class="tag sub-tag">子会话</span>
+          </template>
           <span v-if="projName" class="ch-ws">{{ projName }}</span>
           <span v-if="projName" class="ch-sep">/</span>
           <input
@@ -438,9 +481,18 @@ onUnmounted(() => {
             <div v-if="running && !hasLiveTurn" class="a-msg-standalone">
               <ThinkingBlock v-if="store.delta.reasoning" :text="store.delta.reasoning" :streaming="true" />
               <div v-if="store.delta.text" class="msg-standalone"><Markdown :text="store.delta.text" /></div>
-              <WorkingIndicator />
             </div>
 
+            <!-- 全窗口唯一一个「正在工作」指示器（回合内不再重复渲染） -->
+            <WorkingIndicator />
+
+            <div v-if="store.queueHold && !running" class="q-stack">
+              <div class="q-head q-hold">
+                <Icon name="pause" size="sm" />
+                <span>队列已暂停（停止后不会自动推进）</span>
+                <button class="lnk" type="button" @click="resumeQueueNow">继续队列</button>
+              </div>
+            </div>
             <div v-if="sessionQueue.length" class="q-stack">
               <div class="q-head">
                 <Icon name="mail" size="sm" />
@@ -573,6 +625,17 @@ onUnmounted(() => {
   position: relative; z-index: var(--z-sticky); user-select: none;
 }
 .ch-id { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; margin-left: 4px; }
+.ch-crumb {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 180px; flex: none;
+  height: 22px; padding: 0 8px; border: none; border-radius: var(--radius-full);
+  background: var(--color-selected); color: var(--color-text-muted);
+  font-family: var(--font-ui); font-size: var(--text-xs); cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+.ch-crumb:hover { background: var(--color-selected-hover); color: var(--color-text); }
+.crumb-ic { transform: rotate(90deg); flex: none; }
+.crumb-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub-tag { flex: none; background: var(--color-fill-2); color: var(--color-text-muted); }
 .ch-ws { color: var(--color-text-muted); font-size: var(--text-base); font-weight: var(--weight-medium); flex: none; max-width: 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-sep { color: var(--color-text-faint); flex: none; font-size: var(--text-sm); }
 .ch-ses { color: var(--color-text); font-weight: var(--weight-medium); font-size: var(--text-base); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: default; }
@@ -647,6 +710,8 @@ onUnmounted(() => {
 
 /* 队列（kimi q-stack） */
 .q-stack { display: flex; flex-direction: column; gap: var(--space-2); }
+.q-hold { color: var(--color-warning); }
+.q-hold .lnk { margin-left: auto; color: var(--color-accent); background: none; border: none; cursor: pointer; font-size: var(--text-xs); }
 .q-head { display: flex; align-items: center; justify-content: flex-end; gap: 6px; color: var(--color-text-faint); font-size: var(--text-xs); user-select: none; }
 .q-head svg { color: var(--color-text-faint); }
 .q-turn { display: flex; align-items: center; justify-content: flex-end; gap: 6px; width: 100%; }

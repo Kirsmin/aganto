@@ -29,7 +29,7 @@ describe('fold', () => {
       ev('run.started', { profileId: 'default', model: 'm', providerId: 'pr' }),
       ev('llm.request', { ctxHash: 'h', model: 'm', raw: {} }),
       assistantWithTool('c1'),
-      ev('tool.started', { callId: 'c1', tool: 'Read', toolVersion: '1', argv: { file_path: '/a' }, resourceKeys: ['/a'], undo: { kind: 'restore', fidelity: 'exact' }, intent: { kind: 'none', resourceKeys: [], summary: '' } }),
+      ev('tool.started', { callId: 'c1', tool: 'Read', toolVersion: '1', argv: { file_path: '/a' }, resourceKeys: ['/a'], intent: { kind: 'none', resourceKeys: [], summary: '' } }),
       ev('tool.finished', { callId: 'c1', outcome: 'ok', result: 'content' }),
       ev('run.finished', { stopReason: 'stop', finalText: 'done' }),
     ]
@@ -45,7 +45,7 @@ describe('fold', () => {
 
   test('待审恢复：requested 无 decided → pending；decided → 消失', () => {
     seq = 0
-    const items = [{ callId: 'c9', tool: 'Bash', argv: {}, resourceKeys: ['unknown'], undo: { kind: 'none', reason: 'x' } }]
+    const items = [{ callId: 'c9', tool: 'Bash', argv: {}, resourceKeys: ['unknown'] }]
     const e1 = [
       ev('plan.proposed', { planId: 'pl', items }),
       ev('approval.requested', { approvalId: 'ap', planId: 'pl', reasons: ['敏感'] }),
@@ -157,9 +157,9 @@ describe('renderContext + linter', () => {
     const u2 = ev('user.msg', { text: 'two', source: 'user' })
     const u3 = ev('user.msg', { text: 'three', source: 'user' })
     const base = baseMessages([u1, u2, u3])
-    const trunc = applyCtxEdits(base, [ev('ctx.edit', { op: 'truncate', anchorSeq: u3.seq })])
+    const trunc = applyCtxEdits(base, [ev('ctx.edit', { op: 'truncate', anchorSeq: u3.seq }) as any])
     expect(trunc.map((m) => m.content)).toEqual(['one', 'two'])
-    const re = applyCtxEdits(base, [ev('ctx.edit', { op: 'reorder', anchorSeq: 0, order: [u3.seq, u1.seq, u2.seq] })])
+    const re = applyCtxEdits(base, [ev('ctx.edit', { op: 'reorder', anchorSeq: 0, order: [u3.seq, u1.seq, u2.seq] }) as any])
     expect(re.map((m) => m.content)).toEqual(['three', 'one', 'two'])
   })
 

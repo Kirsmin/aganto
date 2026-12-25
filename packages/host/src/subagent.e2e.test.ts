@@ -22,10 +22,10 @@ function setup(delayMs = 0) {
   const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5, 5, 5] })
   cleanups.push(() => host.close())
   host.config.saveProviders([
-    { id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm1', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false },
-    { id: 'mock2', baseURL: mock2.url, apiKey: 'k', model: 'm2', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false },
+    { id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm1', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' },
+    { id: 'mock2', baseURL: mock2.url, apiKey: 'k', model: 'm2', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' },
   ])
-  host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['subagent', 'send_message', 'list_agents'], providerId: 'mock', params: {} }])
+  host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['subagent', 'send_message', 'list_agents'], providerId: 'mock', injectAgentsMd: true, params: {} }])
   host.store.putProject({ id: 'p1', path: ws, name: 'w', permission: 'auto', createdAt: Date.now() })
   host.store.putSession({ id: 's1', projectId: 'p1', cwd: ws, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
   return { host, ws }
@@ -92,16 +92,16 @@ describe('SubAgent 补充验收', () => {
     expect((started.payload as any).providerId).toBe('mock2')
   }, 15000)
 
-  test('子 Session 权限创建时固定，不可从内部放宽', async () => {
+  test('子 Session 跟随项目权限档位，人类可调整整棵树', async () => {
     const { host } = setup()
     host.store.commit([{ t: 'permission.change', projectId: 'p1', sessionId: 's1', payload: { from: 'auto', to: 'manual', by: 'user' } }])
     const { childId } = await host.subagentCreate('s1', { description: 't', prompt: 'x', mode: 'spawn', background: true })
     await waitFor(() => allDone(host, childId) && allDone(host, 's1'))
-    // 项目切 full，子仍 manual
+    expect(host.sessionPermission(childId)).toBe('manual')
+    // 人类把项目切 full：子会话立即跟随（不再有不可调整的固定权限）
     host.store.commit([{ t: 'permission.change', projectId: 'p1', sessionId: 's1', payload: { from: 'manual', to: 'full', by: 'user' } }])
     expect(host.permission('p1')).toBe('full')
-    expect(host.sessionPermission(childId)).toBe('manual')
-    // 系统提示词注入固定声明
-    expect(host.systemPromptFor(childId, host.profileFor(childId))).toContain('权限档位固定为 manual')
+    expect(host.sessionPermission(childId)).toBe('full')
+    expect(host.systemPromptFor(childId, host.profileFor(childId))).not.toContain('权限档位固定')
   }, 15000)
 })

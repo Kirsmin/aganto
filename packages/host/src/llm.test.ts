@@ -1,12 +1,12 @@
 import { describe, test, expect } from 'bun:test'
-import { buildRequestBody, parseUsage, streamChat } from './llm.js'
+import { buildRequestBody, chatToResponsesInput, isOpenAIReasoningModel, parseRetryAfterMs, parseUsage, sleepAbortable, streamChat } from './llm.js'
 import { mockProvider } from './mock-provider.js'
 import type { ProviderProfile } from '@aganto/schema'
 
 const base: ProviderProfile = {
   id: 'x', baseURL: 'http://localhost', apiKey: 'k', model: 'm',
   thinking: 'off', reasoningPassback: 'always', supportsTools: true,
-  cacheUsageFields: 'none', ignoredParams: [], toolChoiceRestricted: false,
+  cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat',
 }
 
 describe('capability 硬规则', () => {
@@ -200,8 +200,42 @@ describe('图片多模态发送', () => {
     ] }
     const bytes = new Uint8Array([1, 2, 3])
     const out = inlineBlobImages(body, (r) => { expect(r).toBe(ref); return bytes })
-    expect(out.messages[0].content[1].image_url.url).toBe('data:image/png;base64,' + Buffer.from(bytes).toString('base64'))
+    expect((out.messages[0].content as any)[1].image_url.url).toBe('data:image/png;base64,' + Buffer.from(bytes).toString('base64'))
     expect(out.messages[1].content).toBe('https://example.com/a.png')
-    expect(body.messages[0].content[1].image_url.url).toBe(`aganto-blob:${ref}:image/png`)
+    expect((body.messages[0].content as any)[1].image_url.url).toBe(`aganto-blob:${ref}:image/png`)
+  })
+})
+
+describe('协议与流式回归', () => {
+  test('isOpenAIReasoningModel 支持 provider 前缀', () => {
+    expect(isOpenAIReasoningModel('gpt-5')).toBe(true)
+    expect(isOpenAIReasoningModel('openai/gpt-5')).toBe(true)
+    expect(isOpenAIReasoningModel('azure/o3')).toBe(true)
+    expect(isOpenAIReasoningModel('gpt-4o')).toBe(false)
+  })
+  test('parseRetryAfterMs：秒数与 HTTP 日期', () => {
+    expect(parseRetryAfterMs('5')).toBe(5000)
+    const now = Date.parse('2024-01-01T00:00:00Z')
+    expect(parseRetryAfterMs('Mon, 01 Jan 2024 00:00:10 GMT', now)).toBe(10000)
+    expect(parseRetryAfterMs('garbage')).toBeUndefined()
+  })
+  test('Responses 回放保留 responses_items 原始交错顺序', () => {
+    const input = chatToResponsesInput([{
+      role: 'assistant', content: 'hi',
+      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+      responses_items: [
+        { type: 'reasoning', id: 'r1' },
+        { type: 'function_call', call_id: 'c1', name: 'f', arguments: '{}' },
+        { type: 'reasoning', id: 'r2' },
+      ],
+    }])
+    expect(input.slice(0, 3).map((x: any) => x.type ?? x.role)).toEqual(['reasoning', 'function_call', 'reasoning'])
+    expect(input[input.length - 1].role).toBe('assistant')
+  })
+  test('sleepAbortable 在 abort 时立即拒绝', async () => {
+    const ac = new AbortController()
+    const p = sleepAbortable(5000, ac.signal)
+    ac.abort()
+    await expect(p).rejects.toThrow()
   })
 })

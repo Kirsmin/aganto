@@ -20,13 +20,17 @@ describe('Write', () => {
     expect(text(r)).toContain('Wrote 12 bytes')
   })
 
-  test('覆盖已有文件', async () => {
+  test('覆盖已有文件：必须先 Read', async () => {
     const dir = await makeTmpDir()
     const p = path.join(dir, 'f.txt')
     await fs.writeFile(p, 'old')
     const { ctx } = makeCtx(dir)
     const r = await writeTool.execute({ file_path: 'f.txt', content: 'new' }, ctx)
-    expect(r.isError).toBeFalsy()
+    expect(r.isError).toBe(true)
+    expect(text(r)).toContain('Read tool')
+    ctx.services.markRead(p)
+    const r2 = await writeTool.execute({ file_path: 'f.txt', content: 'new' }, ctx)
+    expect(r2.isError).toBeFalsy()
     expect(await fs.readFile(p, 'utf8')).toBe('new')
   })
 

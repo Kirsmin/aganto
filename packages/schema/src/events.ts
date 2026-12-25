@@ -91,6 +91,7 @@ const P = {
     op: z.enum(['remove', 'insert', 'truncate', 'reorder']),
     anchorSeq: z.number(),
     position: z.enum(['before', 'after']).optional(),
+    inclusive: z.boolean().optional(), // truncate：是否保留锚点消息本身
     message: z.any().optional(),
     order: z.array(z.number()).optional(),
   }),
@@ -105,6 +106,7 @@ const P = {
     modifiedPlan: z.array(PlanItem).optional(),
     by: z.enum(['user', 'reviewer', 'memory', 'timeout']),
   }),
+  'approval.reviewer_failed': z.object({ approvalId: z.string(), error: z.string() }),
   'permission.change': z.object({ from: PermissionMode, to: PermissionMode, by: z.literal('user') }),
   'tool.started': z.object({
     callId: z.string(), tool: z.string(), toolVersion: z.string(),
@@ -241,5 +243,6 @@ export const QueueItem = z.object({
   mode: z.enum(['queue', 'insert', 'abort-insert']),
   createdAt: z.number(),
   attachments: z.array(UserAttachment).optional(),
+  providerIdOverride: z.string().optional(),
 })
 export type QueueItem = z.infer<typeof QueueItem>

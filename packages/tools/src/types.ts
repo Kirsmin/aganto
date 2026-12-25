@@ -52,8 +52,8 @@ export interface SubagentService {
 export interface JobInfo { jobId: string; command: string; done: boolean; exitCode: number | null }
 
 export interface JobService {
-  start(command: string, cwd: string, timeoutSec: number): Promise<{ jobId: string; preview: string }>
-  output(jobId: string, offset?: number): { output: string; total: number; done: boolean; exitCode: number | null; command: string; nextOffset: number }
+  start(command: string, cwd: string, timeoutSec: number, sandbox?: boolean): Promise<{ jobId: string; preview: string }>
+  output(jobId: string, offset?: number): { output: string; total: number; done: boolean; exitCode: number | null; command: string; nextOffset: number; droppedChars?: number }
   kill(jobId: string): { ok: boolean; alreadyDone: boolean }
   list(): JobInfo[]
 }
@@ -65,12 +65,14 @@ export interface ToolContext {
   workspaceRoot: string // project 根（绝对）
   signal: AbortSignal
   deadlineMs: number // 默认 120_000
+  /** 在 OS 沙箱中执行（auto 档免审 Bash）；缺省 false */
+  sandbox?: boolean
   services: {
     fs: FsJournalService
     blobPut(data: string | Uint8Array): Promise<string>
     blobGet(ref: string): Promise<string>
-    markRead(filePath: string): void // Read 成功后调用
-    hasRead(filePath: string): boolean // Edit 前检查（session 内）
+    markRead(filePath: string, hash?: string): void // Read 成功后调用（可记录内容 hash）
+    hasRead(filePath: string, hash?: string): boolean // Edit 前检查（session 内；带 hash 时校验文件未被外部改动）
     subagents: SubagentService
     jobs: JobService
   }

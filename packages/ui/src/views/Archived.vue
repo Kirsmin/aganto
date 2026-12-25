@@ -26,7 +26,7 @@ const projectOptions = computed(() => {
 })
 
 const filtered = computed(() =>
-  filterArchivedSessions(store.allSessions, { query: archiveQuery.value, projectId: archiveWsFilter.value, sort: archiveSort.value }, pid => store.projects.find(p => p.id === pid)),
+  filterArchivedSessions(store.allSessions, { query: archiveQuery.value, projectId: archiveWsFilter.value, sort: archiveSort.value, includeChildren: true }, pid => store.projects.find(p => p.id === pid)),
 )
 
 const grouped = computed(() => groupByProject(filtered.value, store.projects))

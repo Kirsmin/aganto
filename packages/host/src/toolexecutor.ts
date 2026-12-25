@@ -3,9 +3,9 @@
 import * as path from 'node:path'
 import * as fs from 'node:fs'
 import { newId, type NewEvent, type JournalEntry, type PlanItem } from '@aganto/schema'
-import type { ToolContext, FileOpMeta, ToolResultValue } from '@aganto/tools'
+import { sandboxAvailable, sandboxedBashArgv, type ToolContext, type FileOpMeta, type ToolResultValue } from '@aganto/tools'
 import { scanIntent, resultEntries } from './fsjournal.js'
-import { evaluatePlan, memoryCovers, memoryKeysOf, modifiedPlanWithinBounds } from './gate.js'
+import { evaluatePlan, memoryCovers, memoryKeysOf, resolveRealPath } from './gate.js'
 import { diffText, type Host, type ActiveRun, type Job } from './host.js'
 
 export const JOB_BUF_CAP = 200_000
@@ -25,13 +25,14 @@ export function batchItems<T>(items: T[], cap: number, safe: (a: T, b: T) => boo
 export class ToolExecutor {
   constructor(private host: Host) {}
 
-  makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[]): ToolContext {
+  makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[], opts: { sandbox?: boolean } = {}): ToolContext {
     const host = this.host
     const rt = host.runtime(sessionId)
+    const workspaceRoot = host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd
     return {
       sessionId, projectId: rt.header.projectId, cwd: rt.header.cwd,
-      workspaceRoot: host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd,
-      signal, deadlineMs,
+      workspaceRoot,
+      signal, deadlineMs, sandbox: opts.sandbox === true,
       services: {
         fs: {
           async writeFile(p, content) { const m = await host.fsService.writeFile(p, content); metaSink.push(m); return m },
@@ -40,8 +41,19 @@ export class ToolExecutor {
         },
         blobPut: async (data) => host.store.blobPut(data),
         blobGet: async (ref) => host.store.blobGet(ref),
-        markRead: (p) => rt.reads.add(path.resolve(rt.header.cwd, p)),
-        hasRead: (p) => rt.reads.has(path.resolve(rt.header.cwd, p)),
+        markRead: (p, hash) => {
+          const abs = path.resolve(rt.header.cwd, p)
+          rt.reads.add(abs)
+          if (hash) rt.readHashes.set(abs, hash)
+          else rt.readHashes.delete(abs)
+        },
+        hasRead: (p, hash) => {
+          const abs = path.resolve(rt.header.cwd, p)
+          if (!rt.reads.has(abs)) return false
+          if (!hash) return true
+          const stored = rt.readHashes.get(abs)
+          return !stored || stored === hash
+        },
         subagents: {
           create: (req) => host.subagentCreate(sessionId, req),
           awaitSettled: (childId, sig) => host.awaitSettled(childId, sig),
@@ -49,7 +61,7 @@ export class ToolExecutor {
           list: (scope) => host.agentList(sessionId, scope),
         },
         jobs: {
-          start: async (command, cwd, timeoutSec) => {
+          start: async (command, cwd, timeoutSec, useSandbox) => {
             // 容量保护：优先淘汰最旧的已完成 job
             if (host.jobs.size >= JOB_MAX) {
               const oldestDone = [...host.jobs.entries()].find(([, j]) => j.done)
@@ -57,8 +69,11 @@ export class ToolExecutor {
               else throw new Error(`后台任务数已达上限 ${JOB_MAX}，请先 job_kill 旧任务`)
             }
             const jobId = newId('job')
-            const proc = Bun.spawn(['bash', '-c', command], { cwd, stdout: 'pipe', stderr: 'pipe', detached: true } as any)
-            const job: Job = { command, cwd, buf: '', base: 0, done: false, exitCode: null, proc, timer: null }
+            const spawnArgv = useSandbox && sandboxAvailable()
+              ? sandboxedBashArgv(command, cwd, workspaceRoot)
+              : ['bash', '-c', command]
+            const proc = Bun.spawn(spawnArgv, { cwd, stdout: 'pipe', stderr: 'pipe', detached: true } as any)
+            const job: Job = { command, cwd, sessionId, buf: '', base: 0, done: false, exitCode: null, proc, timer: null }
             host.jobs.set(jobId, job)
             const append = (s: string) => {
               job.buf += s
@@ -77,16 +92,20 @@ export class ToolExecutor {
               try { job.exitCode = await proc.exited } catch { job.exitCode = null }
               if (job.timer) { clearTimeout(job.timer); job.timer = null }
             })
-            job.timer = setTimeout(() => { try { process.kill(-proc.pid, 'SIGKILL') } catch { try { proc.kill() } catch {} } }, Math.min(timeoutSec, 600) * 1000)
+            // timeoutSec=0 → 无超时（后台任务默认不设上限）
+            if (timeoutSec > 0) {
+              job.timer = setTimeout(() => { try { process.kill(-proc.pid, 'SIGKILL') } catch { try { proc.kill() } catch {} } }, timeoutSec * 1000)
+            }
             await new Promise((r) => setTimeout(r, 200))
             return { jobId, preview: job.buf.slice(0, 2000) }
           },
           output: (jobId, offset = 0) => {
             const job = host.jobs.get(jobId)
             if (!job) throw new Error(`无此 job ${jobId}（可能已被淘汰或 host 重启）`)
+            const droppedChars = offset < job.base ? job.base - offset : 0
             const start = Math.max(0, offset - job.base)
             const slice = job.buf.slice(start)
-            return { output: slice, total: job.base + job.buf.length, done: job.done, exitCode: job.exitCode, command: job.command, nextOffset: job.base + job.buf.length }
+            return { output: slice, total: job.base + job.buf.length, done: job.done, exitCode: job.exitCode, command: job.command, nextOffset: job.base + job.buf.length, droppedChars }
           },
           kill: (jobId) => {
             const job = host.jobs.get(jobId)
@@ -104,7 +123,25 @@ export class ToolExecutor {
     }
   }
 
-  // ---------- 计划执行 + 权限门（逐项判定，最大化并行） ----------
+  // ---------- 计划执行 + 权限门（逐项判定，按模型调用顺序推进） ----------
+  private async computeItem(ht: any, callId: string, argv: any, sessionId: string, active: ActiveRun, deadlineMs: number): Promise<PlanItem> {
+    const host = this.host
+    const ctx = this.makeToolContext(sessionId, active.abort.signal, deadlineMs, [])
+    const readonly = ht.def ? (ht.def.readonly || ht.def.readonlyFor?.(argv, ctx) === true) : ht.readonly
+    const destructive = ht.def ? ht.def.destructiveFor?.(argv, ctx) === true : ht.plugin!.destructive
+    const resourceKeys = ht.def
+      ? ht.def.resourceKeys(argv, ctx)
+      : await host.supervisor.resourceKeysFor(ht.plugin!.id, ht.plugin!.tool, argv, ht.plugin!.resourceKeys)
+    let intent: any = ht.def ? ht.def.intentFor(argv, ctx) : { kind: 'plugin', resourceKeys, summary: `${ht.name}(${JSON.stringify(argv).slice(0, 120)})` }
+    // web_fetch 始终视为 network intent（不依赖工具自报），资源键带上完整 URL
+    if (ht.name === 'web_fetch') {
+      const url = String(argv?.url ?? '')
+      intent = { kind: 'network', resourceKeys: url ? [url] : [], summary: intent.summary }
+    }
+    const preview = this.previewFor(ht.name, argv, ctx)
+    return { callId, tool: ht.name, argv, resourceKeys, readonly, destructive, intent, preview }
+  }
+
   async executeToolCalls(sessionId: string, runId: string, toolCalls: any[], active: ActiveRun) {
     const host = this.host
     const rt = host.runtime(sessionId)
@@ -129,16 +166,8 @@ export class ToolExecutor {
         }
         argv = parsed.data
       }
-      const ctx = this.makeToolContext(sessionId, active.abort.signal, deadlineMs, [])
       try {
-        const readonly = ht.def ? (ht.def.readonly || ht.def.readonlyFor?.(argv, ctx) === true) : ht.readonly
-        const destructive = ht.def ? ht.def.destructiveFor?.(argv, ctx) === true : ht.plugin!.destructive
-        const resourceKeys = ht.def
-          ? ht.def.resourceKeys(argv, ctx)
-          : await host.supervisor.resourceKeysFor(ht.plugin!.id, ht.plugin!.tool, argv, ht.plugin!.resourceKeys)
-        const intent = ht.def ? ht.def.intentFor(argv, ctx) : { kind: 'plugin', resourceKeys, summary: `${ht.name}(${JSON.stringify(argv).slice(0, 120)})` }
-        const preview = this.previewFor(ht.name, argv, ctx)
-        items.push({ callId: tc.id, tool: ht.name, argv, resourceKeys, readonly, destructive, intent, preview })
+        items.push(await this.computeItem(ht, tc.id, argv, sessionId, active, deadlineMs))
       } catch (err: any) {
         rejected.push({ callId: tc.id, error: String(err?.message ?? err) })
       }
@@ -155,61 +184,140 @@ export class ToolExecutor {
     const planId = newId('plan')
     host.commit([{ t: 'plan.proposed', ...base, payload: { planId, items } }])
 
-    // 权限门：仅阻塞命中项，其余立即执行
     const mode = host.sessionPermission(sessionId)
-    const projectPath = host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd
-    const { blocked, reasons } = evaluatePlan({ items, mode, rules: host.config.settings.sensitiveRules, projectPath })
+    const projectId = rt.header.projectId
+    const projectPath = host.store.getProject(projectId)?.path ?? rt.header.cwd
+    const rules = host.config.settings.sensitiveRules
+    const sandboxAvail = sandboxAvailable()
+    const { blocked } = evaluatePlan({ items, mode, rules, projectPath, sandboxAvailable: sandboxAvail })
     const blockedIds = new Set(blocked.map((b) => b.callId))
-    const free = items.filter((i) => !blockedIds.has(i.callId))
 
-    if (free.length) await this.execItems(sessionId, runId, free, active, null)
-    if (!blocked.length) return
-    if (active.abort.signal.aborted || active.soft) {
-      this.synthesizeAborted(sessionId, runId, blocked, '中断：未执行')
-      return
-    }
-
-    // 审批（仅被阻塞子集）
-    const approvalId = newId('ap')
-    let execItems = blocked
-    let decidedEvent: NewEvent | null = null
-    if (memoryCovers(host.store, rt.header.projectId, blocked)) {
-      for (const b of blocked) host.store.memoryConsume(rt.header.projectId, b.tool, memoryKeysOf(b))
-      host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: blocked.map((b) => b.callId) } }])
-      decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', by: 'memory' } }
-    } else {
-      host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: blocked.map((b) => b.callId) } }])
-      active.status = 'waiting-approval'
-      host.broadcast({ type: 'run', sessionId, runId, status: 'waiting-approval' })
-      const decision = await host.waitApproval(sessionId, approvalId, blocked, reasons, active)
-      active.status = 'running'
-      host.broadcast({ type: 'run', sessionId, runId, status: 'running' })
-      if (decision.decision === 'reject') {
-        host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: decision.by } }])
-        this.synthesizeAborted(sessionId, runId, blocked, '用户拒绝了该操作。请调整方案或询问用户。')
+    // 严格按模型给的调用顺序推进：连续免审段整体执行；遇阻塞段先审批（作为 barrier），
+    // 批准后按原顺序继续；拒绝/中断则把当前位置之后的全部调用补成明确终态。
+    let i = 0
+    while (i < items.length) {
+      if (active.soft || active.abort.signal.aborted) {
+        this.synthesizeAborted(sessionId, runId, items.slice(i), active.soft ? '软中断：未执行' : '中断：未执行')
         return
       }
-      if (decision.modifiedPlan) {
-        if (decision.by === 'reviewer' && !modifiedPlanWithinBounds(blocked, decision.modifiedPlan)) {
-          // 审核模型扩权 → 转人审（重新阻塞）
-          const approvalId2 = newId('ap')
-          host.commit([{ t: 'approval.requested', ...base, payload: { approvalId: approvalId2, planId, reasons: [...reasons, '审核模型扩大了资源键集合，转人审'], callIds: blocked.map((b) => b.callId) } }])
-          const d2 = await host.waitApproval(sessionId, approvalId2, blocked, reasons, active)
-          if (d2.decision === 'reject') {
-            host.commit([{ t: 'approval.decided', ...base, payload: { approvalId: approvalId2, decision: 'reject', by: d2.by } }])
-            this.synthesizeAborted(sessionId, runId, blocked, '用户拒绝')
+      if (!blockedIds.has(items[i].callId)) {
+        let j = i
+        while (j < items.length && !blockedIds.has(items[j].callId)) j++
+        await this.execItems(sessionId, runId, items.slice(i, j), active, null, { sandbox: mode === 'auto' })
+        i = j
+        continue
+      }
+      // 连续阻塞段
+      let j = i
+      while (j < items.length && blockedIds.has(items[j].callId)) j++
+      const originalSeg = items.slice(i, j)
+      let pending = originalSeg
+      let approvalId = newId('ap')
+      let decidedEvent: NewEvent | null = null
+
+      if (memoryCovers(host.store, projectId, originalSeg)) {
+        for (const b of originalSeg) host.store.memoryConsume(projectId, b.tool, memoryKeysOf(b))
+        const g = evaluatePlan({ items: originalSeg, mode, rules, projectPath, sandboxAvailable: sandboxAvail })
+        host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons: g.reasons, callIds: originalSeg.map((b) => b.callId) } }])
+        decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', by: 'memory' } }
+      } else {
+        let pendingReasons = evaluatePlan({ items: pending, mode, rules, projectPath, sandboxAvailable: sandboxAvail }).reasons
+        let approved = false
+        for (let round = 0; round < 4; round++) {
+          host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons: pendingReasons, callIds: pending.map((b) => b.callId) } }])
+          active.status = 'waiting-approval'
+          host.broadcast({ type: 'run', sessionId, runId, status: 'waiting-approval' })
+          const decision = await host.waitApproval(sessionId, approvalId, pending, pendingReasons, active)
+          active.status = 'running'
+          host.broadcast({ type: 'run', sessionId, runId, status: 'running' })
+
+          if (active.soft || active.abort.signal.aborted) {
+            host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: 'user' } }])
+            this.synthesizeAborted(sessionId, runId, items.slice(i), active.soft ? '软中断：未执行' : '中断：未执行')
             return
           }
-          decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId: approvalId2, decision: 'approve', by: d2.by } }
-        } else {
-          execItems = decision.modifiedPlan
+          if (decision.decision === 'reject') {
+            host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: decision.by } }])
+            this.synthesizeAborted(sessionId, runId, items.slice(i), '用户拒绝了该操作。请调整方案或询问用户。')
+            return
+          }
+
+          // 审核模型的 modifiedPlan：一律由 Host 用工具定义重算，不接受模型自报的 resourceKeys/intent
+          if (decision.modifiedPlan && decision.by !== 'user') {
+            const re = await this.recomputeModifiedPlan(sessionId, pending, decision.modifiedPlan, active, deadlineMs)
+            if (!re.ok) {
+              host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: decision.by } }])
+              approvalId = newId('ap')
+              pendingReasons = [...pendingReasons, `审核模型修改计划无效（${re.error}），转人审`]
+              continue
+            }
+            const g2 = evaluatePlan({ items: re.items, mode, rules, projectPath, sandboxAvailable: sandboxAvail })
+            if (g2.blocked.length) {
+              // 修改后的计划仍触发规则 → 让人类审修改后的计划
+              host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: decision.by } }])
+              pending = re.items
+              approvalId = newId('ap')
+              pendingReasons = g2.reasons.map((r) => `审核修改后仍需确认：${r}`)
+              continue
+            }
+            host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', modifiedPlan: re.items, by: decision.by } }])
+            decidedEvent = null
+            pending = re.items
+            approved = true
+            break
+          }
+
+          decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', modifiedPlan: decision.modifiedPlan, by: decision.by } }
+          approved = true
+          break
+        }
+        if (!approved) {
+          // 4 轮仍未决：放弃并明确告知（不悬挂）
+          this.synthesizeAborted(sessionId, runId, items.slice(i), '审批未完成，未执行')
+          return
         }
       }
-      if (!decidedEvent) {
-        decidedEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', modifiedPlan: decision.modifiedPlan, by: decision.by } }
+
+      // 审核模型删掉的调用必须补终态，否则上下文里对应 tool_call 永远没有结果
+      const keptIds = new Set(pending.map((b) => b.callId))
+      const dropped = originalSeg.filter((b) => !keptIds.has(b.callId))
+      if (dropped.length) this.synthesizeAborted(sessionId, runId, dropped, '审核模型移除该调用，未执行')
+      if (pending.length) {
+        await this.execItems(sessionId, runId, pending, active, decidedEvent, { sandbox: false })
+      } else if (decidedEvent) {
+        host.commit([decidedEvent])
       }
+      i = j
     }
-    await this.execItems(sessionId, runId, execItems, active, decidedEvent)
+  }
+
+  private async recomputeModifiedPlan(sessionId: string, original: PlanItem[], modified: PlanItem[], active: ActiveRun, deadlineMs: number): Promise<{ ok: true; items: PlanItem[] } | { ok: false; error: string }> {
+    const host = this.host
+    const tools = host.hostTools(sessionId)
+    const byCall = new Map(original.map((o) => [o.callId, o]))
+    const seen = new Set<string>()
+    const computed: PlanItem[] = []
+    for (const m of modified) {
+      const orig = byCall.get(m.callId)
+      if (!orig) return { ok: false, error: `未知 callId ${m.callId}` }
+      if (seen.has(m.callId)) return { ok: false, error: `重复 callId ${m.callId}` }
+      seen.add(m.callId)
+      if (m.tool !== orig.tool) return { ok: false, error: `不允许更换工具 ${orig.tool} → ${m.tool}` }
+      const ht = tools.find((t) => t.name === orig.tool)
+      if (!ht) return { ok: false, error: `工具不存在 ${orig.tool}` }
+      let argv = m.argv
+      if (ht.def) {
+        const parsed = (ht.def.params as any).safeParse(argv)
+        if (!parsed.success) return { ok: false, error: `参数校验失败：${JSON.stringify(parsed.error.issues)}` }
+        argv = parsed.data
+      }
+      try {
+        computed.push(await this.computeItem(ht, m.callId, argv, sessionId, active, deadlineMs))
+      } catch (e: any) { return { ok: false, error: String(e?.message ?? e) } }
+    }
+    // 保持原调用顺序
+    const ordered = original.map((o) => computed.find((c) => c.callId === o.callId)).filter((x): x is PlanItem => !!x)
+    return { ok: true, items: ordered }
   }
 
   synthesizeAborted(sessionId: string, runId: string, items: PlanItem[], error: string) {
@@ -224,17 +332,20 @@ export class ToolExecutor {
     }
   }
 
-  /** 并行安全：只读可并行；写操作资源键不相交可并行；Bash/插件写/unknown 独占 */
+  /** 并行安全：只读可并行；普通写资源键（真实路径）不相交可并行；Bash/插件写/unknown 独占；git 写操作独占仓库 */
   parallelSafe(a: PlanItem, b: PlanItem): boolean {
     if (a.readonly && b.readonly) return true
     const exclusive = (i: PlanItem) => i.tool === 'Bash' || !this.host.builtin.has(i.tool) || i.resourceKeys.some((k) => k === 'unknown' || k.startsWith('cmd:'))
     if (exclusive(a) || exclusive(b)) return false
-    const ka = new Set(a.resourceKeys)
-    return b.resourceKeys.every((k) => !ka.has(k))
+    const gitWrite = (i: PlanItem) => i.tool === 'git' && !i.readonly
+    if (gitWrite(a) || gitWrite(b)) return false
+    const locks = (i: PlanItem) => i.resourceKeys.filter((k) => path.isAbsolute(k)).map((k) => resolveRealPath(k))
+    const ka = new Set(locks(a))
+    return locks(b).every((k) => !ka.has(k))
   }
 
   /** 分批执行：批内并行、批间顺序；首个 tool.started 与 approval.decided、journal intent 同事务 */
-  async execItems(sessionId: string, runId: string, items: PlanItem[], active: ActiveRun, decidedEvent: NewEvent | null) {
+  async execItems(sessionId: string, runId: string, items: PlanItem[], active: ActiveRun, decidedEvent: NewEvent | null, opts: { sandbox?: boolean } = {}) {
     const host = this.host
     const rt = host.runtime(sessionId)
     const base = { projectId: rt.header.projectId, sessionId, runId }
@@ -248,7 +359,7 @@ export class ToolExecutor {
     for (const batch of batches) {
       if (active.soft || active.abort.signal.aborted) {
         if (decidedEvent) { host.commit([decidedEvent]); decidedEvent = null }
-        this.synthesizeAborted(sessionId, runId, batch, active.soft ? '软中断：未执行' : '中断')
+        this.synthesizeAborted(sessionId, runId, batch, active.soft ? '软中断：未执行' : '中断：未执行')
         continue
       }
       // started + intent 同事务（批内一次 commit）
@@ -282,26 +393,45 @@ export class ToolExecutor {
         if (active.abort.signal.aborted) ac.abort()
         else active.abort.signal.addEventListener('abort', onOuterAbort, { once: true })
         let timedOut = false
-        const timer = setTimeout(() => { timedOut = true; ac.abort() }, deadlineMs)
-        const ctx = this.makeToolContext(sessionId, ac.signal, deadlineMs, metas)
+        let resolveTimeout: (() => void) | null = null
+        const timeoutPromise = new Promise<'timeout'>((resolve) => { resolveTimeout = () => resolve('timeout') })
+        const timer = setTimeout(() => { timedOut = true; ac.abort(); resolveTimeout?.() }, deadlineMs)
+        const ctx = this.makeToolContext(sessionId, ac.signal, deadlineMs, metas, { sandbox: opts.sandbox === true })
         const t0 = Date.now()
         let outcome: 'ok' | 'error' | 'aborted' | 'indeterminate' = 'ok'
         let result: ToolResultValue['content'] | undefined
         let error: string | undefined
         try {
           if (ac.signal.aborted && !timedOut) throw new DOMException('aborted', 'AbortError')
-          let value: ToolResultValue
-          if (ht.def) {
-            value = await ht.def.execute(item.argv, ctx)
-          } else {
+          const execPromise: Promise<ToolResultValue> = (async () => {
+            if (ht.def) return await ht.def.execute(item.argv, ctx)
             const r = await host.supervisor.call(ht.plugin!.id, ht.plugin!.tool, item.argv, ac.signal, deadlineMs)
-            value = { content: r.content, isError: r.isError }
-          }
-          if (value.isError) { outcome = 'error'; error = truncateError(typeof value.content === 'string' ? value.content : 'preview' in value.content ? value.content.preview : `[image ${value.content.mediaType}]`) }
-          else {
-            result = typeof value.content === 'string' && value.content.length > 30000
-              ? { blobRef: host.store.blobPut(value.content), size: value.content.length, preview: value.content.slice(0, 2000), truncated: true }
-              : value.content
+            return { content: r.content, isError: r.isError }
+          })()
+          execPromise.catch(() => { /* 超时后晚到的拒绝忽略，不得覆盖终态 */ })
+          const raced = await Promise.race([
+            execPromise.then((v) => ({ kind: 'value' as const, v })).catch((e) => ({ kind: 'error' as const, e })),
+            timeoutPromise.then(() => ({ kind: 'timeout' as const })),
+          ])
+          if (raced.kind === 'timeout' || timedOut) {
+            outcome = 'indeterminate'
+            error = truncateError(`工具超时 ${deadlineMs}ms，已取消执行，结果未知`)
+          } else if (raced.kind === 'error') {
+            const err: any = raced.e
+            if (active.abort.signal.aborted || ac.signal.aborted) { outcome = 'aborted'; error = '执行被中断' }
+            else if (err?.indeterminate) { outcome = 'indeterminate'; error = truncateError(`结果未知：${err?.message ?? err}`) }
+            else { outcome = 'error'; error = truncateError(String(err?.message ?? err)) }
+          } else {
+            const value = raced.v
+            if (active.abort.signal.aborted) {
+              outcome = 'aborted'; error = '执行被中断'
+            } else if (value.isError) {
+              outcome = 'error'; error = truncateError(typeof value.content === 'string' ? value.content : 'preview' in value.content ? value.content.preview : `[image ${value.content.mediaType}]`)
+            } else {
+              result = typeof value.content === 'string' && value.content.length > 30000
+                ? { blobRef: host.store.blobPut(value.content), size: value.content.length, preview: value.content.slice(0, 2000), truncated: true }
+                : value.content
+            }
           }
         } catch (err: any) {
           if (timedOut) { outcome = 'indeterminate'; error = truncateError(`工具超时 ${deadlineMs}ms，已取消执行，结果未知`) }
@@ -324,10 +454,20 @@ export class ToolExecutor {
     try {
       const p = path.resolve(ctx.cwd, argv.file_path ?? '')
       if ((tool === 'Edit' || tool === 'MultiEdit') && fs.existsSync(p)) {
+        const old = fs.readFileSync(p, 'utf8')
+        let next = old
         if (tool === 'MultiEdit') {
-          return (argv.edits ?? []).map((e: any, i: number) => `#${i + 1}\n-${String(e.old_string ?? '').slice(0, 200)}\n+${String(e.new_string ?? '').slice(0, 200)}`).join('\n')
+          for (const e of argv.edits ?? []) {
+            const a = String(e.old_string ?? '')
+            if (!a) continue
+            next = e.replace_all ? next.split(a).join(String(e.new_string ?? '')) : (() => { const i = next.indexOf(a); return i < 0 ? next : next.slice(0, i) + String(e.new_string ?? '') + next.slice(i + a.length) })()
+          }
+        } else {
+          const a = String(argv.old_string ?? '')
+          const b = String(argv.new_string ?? '')
+          next = argv.replace_all ? old.split(a).join(b) : (() => { const i = old.indexOf(a); return i < 0 ? old : old.slice(0, i) + b + old.slice(i + a.length) })()
         }
-        return `--- ${p}\n+++ ${p}\n-${argv.old_string?.slice(0, 400)}\n+${argv.new_string?.slice(0, 400)}`
+        return diffText(old, next, p)
       }
       if (tool === 'Write') {
         const old = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { isImageResult, type Event, type ToolResult, type ToolImageResult } from '@aganto/schema'
-import { lintMessages, stripInternal, type OpenAIMessage, type LintCapability, type ContentPart } from './linter.js'
+import { lintMessages, stripInternal, SYNTHETIC_RESULT, type OpenAIMessage, type LintCapability, type ContentPart } from './linter.js'
 
 // 图片占位 URL：事件/日志中只存 blob 引用，发送前由 host 解析为 data URL
 export function blobImageUrl(ref: string, mediaType: string): string {
@@ -24,14 +24,15 @@ export interface RenderOptions {
 
 export function toolResultText(result: ToolResult | undefined, outcome: string, error?: string): string {
   if (outcome === 'error') return error ?? '[error]'
-  if (outcome === 'aborted') return '[aborted] 执行被中断，结果未知。'
-  if (outcome === 'indeterminate') return '[indeterminate] 结果未知（进程崩溃或超时），请对账后重试。'
+  if (outcome === 'aborted') return `[aborted] ${error ?? '执行被中断'}` 
+  if (outcome === 'indeterminate') return `[indeterminate] ${error ?? '结果未知（进程崩溃或超时），请对账后重试。'}`
   if (result === undefined) return ''
   if (typeof result === 'string') return result
   if (isImageResult(result)) {
     return `[image] ${result.path ?? ''} (${result.mediaType}, ${result.size} bytes, ref=${result.blobRef})`
   }
-  return `${result.preview}\n…[truncated: ${result.size} chars total, ref=${result.blobRef}，用 expand 工具展开]`
+  const shown = result.preview.length
+  return `${result.preview}\n…[truncated: showing chars 1-${shown} of ${result.size}; ref=${result.blobRef}; continue with expand({ref:"${result.blobRef}", char_offset:${shown}, char_limit:20000})]`
 }
 
 interface Anchored extends OpenAIMessage { _seq: number }
@@ -64,9 +65,14 @@ export function baseMessages(events: Event[]): Anchored[] {
   for (const e of events) {
     if (e.t === 'user.msg') {
       const atts = e.payload.attachments
+      // 子代理/系统注入必须带明确来源，不能伪装成人类用户消息
+      const src = e.payload.source && e.payload.source !== 'user'
+        ? `[${e.payload.source}${e.payload.from ? ` from ${e.payload.from}` : ''}] `
+        : ''
+      const text = src ? src + e.payload.text : e.payload.text
       out.push({
         role: 'user',
-        content: atts?.length ? userMessageContent(e.payload.text, atts) : e.payload.text,
+        content: atts?.length ? userMessageContent(text, atts) : text,
         _seq: e.seq,
       })
     } else if (e.t === 'llm.response') {
@@ -103,7 +109,13 @@ export function applyCtxEdits(msgs: Anchored[], edits: Extract<Event, { t: 'ctx.
       const at = idx === -1 ? cur.length : position === 'before' ? idx : idx + 1
       cur.splice(at, 0, { ...message, _seq: e.seq })
     } else if (op === 'truncate') {
-      cur = cur.filter((m) => m._seq < anchorSeq)
+      // 顺序语义（不是数值比较）：anchorSeq 在当前渲染列表中的位置；插入/重排后依然正确
+      const idx = cur.findIndex((m) => m._seq === anchorSeq)
+      if (idx >= 0) {
+        cur = (e.payload as any).inclusive === true ? cur.slice(0, idx + 1) : cur.slice(0, idx)
+      } else {
+        cur = cur.filter((m) => m._seq < anchorSeq)
+      }
     } else if (op === 'reorder' && order?.length) {
       const bySeq = new Map(cur.map((m) => [m._seq, m]))
       const next: Anchored[] = []
@@ -152,16 +164,41 @@ export interface RenderedContext {
 /** 纯函数投影：每次 LLM 请求前重算。历史 ≠ 上下文。 */
 export function renderContext(events: Event[], opts: RenderOptions): RenderedContext {
   const edits = events.filter((e): e is Extract<Event, { t: 'ctx.edit' }> => e.t === 'ctx.edit')
+  const base = baseMessages(events)
+  const originalToolIds = new Set(base.filter((m) => m.role === 'tool' && m.tool_call_id).map((m) => m.tool_call_id!))
+  const edited = applyCtxEdits(base, edits)
+  const keptToolIds = new Set(edited.filter((m) => m.role === 'tool' && m.tool_call_id).map((m) => m.tool_call_id!))
+  const omittedToolIds = new Set([...originalToolIds].filter((id) => !keptToolIds.has(id)))
   let msgs: OpenAIMessage[] = [
     { role: 'system', content: opts.systemPrompt, _seq: 0 },
-    ...applyCtxEdits(baseMessages(events), edits),
+    ...edited,
   ]
   msgs = lintMessages(msgs, opts.capability)
-  // 预算：从最旧的非 system 消息丢弃（保 system 与尾部）
+  // 上下文预算：确定性地优先裁剪旧工具结果/旧助手消息，最后才动旧用户消息；保留 system 与最后一条用户消息，
+  // 并插入显式 `[context-budget]` 说明（绝不静默丢消息）。
+  let removed = 0
   if (opts.budgetTokens) {
+    const lastUserIdx = () => { for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'user') return i; return -1 }
     while (msgs.length > 2 && estimateTokens(msgs) > opts.budgetTokens) {
-      msgs.splice(1, 1)
+      const lu = lastUserIdx()
+      let pick = msgs.findIndex((m, i) => i > 0 && m.role === 'tool')
+      if (pick < 0) pick = msgs.findIndex((m, i) => i > 0 && m.role === 'assistant')
+      if (pick < 0) pick = msgs.findIndex((m, i) => i > 0 && m.role === 'user' && i !== lu)
+      if (pick < 0) break
+      msgs.splice(pick, 1)
+      removed++
       msgs = lintMessages(msgs, opts.capability)
+    }
+    if (removed > 0) {
+      msgs.splice(1, 0, { role: 'user', content: `[context-budget] 已自动省略 ${removed} 条较早消息以适配上下文窗口；当前用户请求与最近消息已保留。`, _seq: 0 })
+    }
+  }
+  // 用户通过上下文编辑移除的工具结果：明确标记“用户已移除，勿重试”，不伪装成未知结果
+  if (omittedToolIds.size) {
+    for (const m of msgs) {
+      if (m.role === 'tool' && m.tool_call_id && omittedToolIds.has(m.tool_call_id) && m.content === SYNTHETIC_RESULT) {
+        m.content = '[context-edited] 用户已从上下文移除该工具结果，不要重复调用；如确需请先询问用户。'
+      }
     }
   }
   const sendable = stripInternal(msgs)

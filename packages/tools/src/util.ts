@@ -23,6 +23,11 @@ export async function inlineOrBlob(
   }
 }
 
+/** 内容 hash（用于 Read→Edit 新鲜度校验） */
+export function contentHash(s: string): string {
+  return new Bun.CryptoHasher('sha256').update(s).digest('hex')
+}
+
 /** 相对路径基于 ctx.cwd 解析为绝对路径 */
 export function absPath(ctx: ToolContext, p: string): string {
   return path.resolve(ctx.cwd, p)

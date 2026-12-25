@@ -25,16 +25,29 @@ export class ApprovalGate {
           if (settled) return
           if (s.onTimeout === 'execute') {
             this.decideApproval(approvalId, 'approve', undefined, false, 'timeout')
-          } else if (s.onTimeout === 'reviewer' && s.reviewerProviderId) {
+          } else if (s.onTimeout === 'reviewer') {
+            const fail = (msg: string) => {
+              host.commit([{ t: 'approval.reviewer_failed', projectId: rt.header.projectId, sessionId, runId: rt.activeRun?.runId ?? null, payload: { approvalId, error: msg } }])
+              host.broadcast({ type: 'events', events: [] }) // 触发前端刷新由 commit 广播处理；此处保持等待人审
+            }
+            if (!s.reviewerProviderId) {
+              fail('已配置超时转审核模型，但未选择审核 Provider，继续等待人工确认')
+              return
+            }
             try {
-              const prompt = `你是操作审核员。待审计划(JSON)：\n${JSON.stringify({ reasons, items }, null, 2)}\n只输出 JSON：{"decision":"approve"|"reject","modifiedPlan":可选，资源键集合不得扩大}`
+              const prompt = `你是操作审核员。待审计划(JSON)：\n${JSON.stringify({ reasons, items }, null, 2)}\n只输出 JSON：{"decision":"approve"|"reject","modifiedPlan":可选（只允许同工具、同 callId，修改 argv；Host 会重算资源键并重新过权限门）}`
               const text = await host.reviewerFn(s.reviewerProviderId, prompt)
               const m = text.match(/\{[\s\S]*\}/)
               const j = m ? JSON.parse(m[0]) : null
               if (j?.decision === 'approve' || j?.decision === 'reject') {
                 this.decideApproval(approvalId, j.decision, j.modifiedPlan, false, 'reviewer')
+              } else {
+                fail('审核模型返回无法解析的决策，继续等待人工确认')
               }
-            } catch { /* 审核失败 → 继续等人审 */ }
+            } catch (e: any) {
+              // 审核失败必须显式落事件并通知 UI，不再静默继续等人
+              fail(`审核模型请求失败：${String(e?.message ?? e).slice(0, 300)}`)
+            }
           }
         }, s.timeoutSec * 1000)
       }
@@ -55,9 +68,9 @@ export class ApprovalGate {
       }
       const waiter = rt.approvalWaiters.get(approvalId)
       if (!waiter) {
-        // 恢复态：待审回待审，决策仅记录，绝不自动执行
-        host.commit([{ t: 'approval.decided', projectId: rt.header.projectId, sessionId, payload: { approvalId, decision, modifiedPlan, by } }])
-        return { ok: true }
+        // 无等待中的运行（如崩溃恢复后的残留）→ 明确失效，绝不假装已生效
+        host.commit([{ t: 'approval.decided', projectId: rt.header.projectId, sessionId, payload: { approvalId, decision: 'reject', by } }])
+        return { ok: false, error: '该审批已失效（没有等待中的运行），未执行；请重新发起操作' }
       }
       // 有 waiter：decided 事件与 tool.started 同事务由 execItems 提交；此处先 resolve
       if (remember && decision === 'approve') {

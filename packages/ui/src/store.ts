@@ -1,6 +1,8 @@
 import { reactive, computed } from 'vue'
 import { sessionTitle } from './utils'
 import { buildTurns, type TimelineItem } from './turns'
+import { derivePendingApprovals, deriveReviewerFailures, type ApprovalView } from './approvals'
+import { resolveAgentStatus } from './agentStatus'
 import type { ToolPair } from './toolsMeta'
 import type {
   Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
@@ -46,6 +48,8 @@ export const store = reactive({
   loadingOlder: false,
   renderLimit: INITIAL_RENDER_ROWS,
   run: null as { runId: string | null; status: RunStatus } | null,
+  queueHold: false,
+  runtime: { bind: '', port: 0 },
   queue: [] as QueueItem[],
   permission: 'auto' as PermissionMode,
   agents: [] as any[],
@@ -152,7 +156,10 @@ export function runToastAction() {
 }
 
 // ---------- 派生：回合时间线 ----------
-export const turns = computed<TimelineItem[]>(() => buildTurns(store.events, store.run?.status === 'running'))
+// waiting-approval 时回合并没有结束（工具调用还挂着），保持 live
+const LIVE_RUN_STATUSES = new Set(['running', 'waiting-approval'])
+export const runActive = computed<boolean>(() => LIVE_RUN_STATUSES.has(store.run?.status || ''))
+export const turns = computed<TimelineItem[]>(() => buildTurns(store.events, runActive.value))
 
 export function windowRows<T>(rows: T[], limit: number): T[] {
   return limit > 0 && rows.length > limit ? rows.slice(rows.length - limit) : rows
@@ -179,28 +186,12 @@ export const todos = computed<any[]>(() => {
   return store.serverTodos || []
 })
 
-// ---------- 派生：pendingApproval ----------
-export const pendingApproval = computed<any>(() => {
-  const decided = new Set<string>()
-  const plans: Record<string, any[]> = {}
-  let req: any = null
-  let sawApproval = false
-  for (const ev of store.events) {
-    if (ev.t === 'plan.proposed') plans[ev.payload.planId] = ev.payload.items
-    if (ev.t === 'approval.requested') { req = ev; sawApproval = true }
-    if (ev.t === 'approval.decided') { decided.add(ev.payload.approvalId); sawApproval = true }
-  }
-  if (req && !decided.has(req.payload.approvalId)) {
-    return {
-      approvalId: req.payload.approvalId,
-      planId: req.payload.planId,
-      reasons: req.payload.reasons || [],
-      items: plans[req.payload.planId] || [],
-    }
-  }
-  if (sawApproval) return null
-  return store.serverApproval
-})
+// ---------- 派生：待审队列（多个待审时按事件顺序排队，决策完自动显示下一个）----------
+export const pendingApprovals = computed<ApprovalView[]>(() => derivePendingApprovals(store.events, store.serverApproval))
+export const pendingApproval = computed<ApprovalView | null>(() => pendingApprovals.value[0] || null)
+export const approvalQueueTotal = computed<number>(() => pendingApprovals.value.length)
+// approvalId → 审核失败原因（后端 approval.reviewer_failed）
+export const approvalReviewFailures = computed<Map<string, string>>(() => deriveReviewerFailures(store.events))
 
 // ---------- 派生：会话用量（服务端全量基线 + 水位之后增量，避免 tail 分页漏算早期用量） ----------
 export const sessionUsage = computed<UsageSum>(() => {
@@ -231,8 +222,12 @@ export const sessionTree = computed<TreeNode[]>(() => {
     if (!id || seen.has(id)) continue
     seen.add(id)
     const depth = typeof a.depth === 'number' ? a.depth : (String(a.name || '').split('/').length)
-    const st = store.sessionRuns[id]?.status
-    nodes.push({ id, name: a.name || id, label: a.label || '', status: st === 'running' || a.status === 'running' ? 'running' : (a.status || 'idle'), mode: a.mode || 'spawn', depth: Math.max(1, depth), retired: a.status === 'retired' })
+    const retired = a.status === 'retired' || !!a.retired
+    nodes.push({
+      id, name: a.name || id, label: a.label || '',
+      status: resolveAgentStatus(store.sessionRuns[id]?.status, a.status, { retired: !!retired }),
+      mode: a.mode || 'spawn', depth: Math.max(1, depth), retired: !!retired,
+    })
   }
   return nodes
 })

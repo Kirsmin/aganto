@@ -52,15 +52,20 @@ export class Config {
     this.cache.delete('plugins')
   }
 
-  // token 估算校准系数：providerId → actual/estimate 滑动平均
-  calibration(providerId: string): number {
+  // token 估算校准系数：按 providerId+model 区分（换模型后比例不串用）；旧 key 作回退
+  calibration(providerId: string, model?: string): number {
+    if (model) {
+      const v = this.store.kvGet<number | null>(`calib:${providerId}:${model}`, null)
+      if (typeof v === 'number' && Number.isFinite(v)) return v
+    }
     return this.store.kvGet(`calib:${providerId}`, 1)
   }
-  calibrate(providerId: string, estimate: number, actualInput: number) {
+  calibrate(providerId: string, estimate: number, actualInput: number, model?: string) {
     if (estimate <= 0 || actualInput <= 0) return
     const ratio = actualInput / estimate
-    const prev = this.calibration(providerId)
-    this.store.kvSet(`calib:${providerId}`, prev * 0.7 + ratio * 0.3)
+    const key = model ? `calib:${providerId}:${model}` : `calib:${providerId}`
+    const prev = model ? this.calibration(providerId, model) : this.calibration(providerId)
+    this.store.kvSet(key, prev * 0.7 + ratio * 0.3)
   }
 
   preset(name: string): Partial<ProviderProfile> | null { return PROVIDER_PRESETS[name] ?? null }

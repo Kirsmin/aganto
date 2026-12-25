@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { SLASH_COMMANDS, matchCommands, slashQuery, commandById } from './commands'
+import { SLASH_COMMANDS, matchCommands, slashQuery, commandById, slashEnterAction, slashWord, slashCompletion } from './commands'
 import { fmtRelative, TOOL_GROUPS, TOOL_HINTS, respText } from './utils'
 import { TOOL_LABELS } from './toolsMeta'
 import { sysKind } from './turns'
@@ -28,8 +28,36 @@ describe('斜杠命令', () => {
   test('按 id / 标题 / 说明匹配', () => {
     expect(matchCommands('sto', { session: true, running: true }).map(c => c.id)).toContain('stop')
     expect(matchCommands('停止', { session: true, running: true }).map(c => c.id)).toContain('stop')
-    expect(matchCommands('上下文', { session: true, running: false }).map(c => c.id)).toEqual(['context'])
+    // 新增 /compact 后「上下文」会同时命中裁切与压缩两个命令
+    expect(matchCommands('上下文', { session: true, running: false }).map(c => c.id)).toEqual(['context', 'compact'])
     expect(matchCommands('__nope__', { session: true, running: true })).toEqual([])
+  })
+
+  test('/compact 在有会话时可用', () => {
+    expect(matchCommands('compact', { session: true, running: false }).map(c => c.id)).toContain('compact')
+    expect(matchCommands('compact', { session: false, running: false }).map(c => c.id)).not.toContain('compact')
+  })
+
+  test('Enter 只在完全等于命令名（或命令名+参数）时执行，不劫持 /u 这类路径输入', () => {
+    const st = { session: true, running: true }
+    expect(slashEnterAction('/usage', st).kind).toBe('run')
+    expect(slashEnterAction('/usage ', st).kind).toBe('run')
+    expect(slashEnterAction('/USAGE', st).kind).toBe('run')
+    expect(slashEnterAction('/u', st).kind).toBe('send')       // 前缀不是命令 → 当普通消息发出去
+    expect(slashEnterAction('/usr/local/bin', st).kind).toBe('send')
+    expect(slashEnterAction('/notacmd', st).kind).toBe('send')
+    expect(slashEnterAction('/', st).kind).toBe('send')
+    expect(slashEnterAction('普通消息', st).kind).toBe('send')
+    // scope 不满足时不执行（避免空闲时 /stop 吞掉输入）
+    expect(slashEnterAction('/stop', { session: true, running: false }).kind).toBe('send')
+    expect(slashEnterAction('/new\n第二行', st).kind).toBe('send')
+  })
+
+  test('Tab 补全只填命令名，不执行', () => {
+    expect(slashCompletion({ id: 'usage', title: '', hint: '', icon: '', scope: 'session' })).toBe('/usage')
+    expect(slashWord('/context 帮我裁')).toBe('context')
+    expect(slashWord('/usr/bin/node')).toBe('')
+    expect(slashWord('普通 /x')).toBe('')
   })
 
   test('命令表无重复 id 且都能查到', () => {

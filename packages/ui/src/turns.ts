@@ -1,5 +1,5 @@
 // 回合（turn）模型：对齐 kimi-code chatTurnRendering.ts 的分组、活动条带与回合折叠语义
-import { respText, respReasoning, sysText, translateGateReason, permissionLabel, oneLine } from './utils'
+import { respText, respReasoning, sysText, translateGateReason, permissionLabel, oneLine, CTX_OP_LABELS } from './utils'
 import { argSummary, baseName, filePathOf, toolLabel, type ToolPair } from './toolsMeta'
 
 export interface ThinkingBlockData { kind: 'thinking'; key: string; text: string; durationMs?: number }
@@ -94,7 +94,7 @@ export function sysKind(t: string): 'hidden' | 'divider' {
   return HIDDEN_SYS.has(t) || t === 'approval.decided' ? 'hidden' : 'divider'
 }
 
-function noticeText(ev: any): { text: string; tone: 'muted' | 'warn' | 'error' } | null {
+function noticeText(ev: any, ctxOrdinal?: number): { text: string; tone: 'muted' | 'warn' | 'error' } | null {
   const t = ev?.t
   const p = ev?.payload || {}
   if (t === 'approval.decided') {
@@ -104,7 +104,11 @@ function noticeText(ev: any): { text: string; tone: 'muted' | 'warn' | 'error' }
   if (HIDDEN_SYS.has(t)) return null
   switch (t) {
     case 'permission.change': return { text: `确认方式已切换为「${permissionLabel(p.to)}」`, tone: 'muted' }
-    case 'ctx.edit': return { text: sysText(ev), tone: 'muted' }
+    case 'ctx.edit': {
+      // payload.anchorSeq 是全局事件序号，不能当成「第几条消息」：能换算顺序号时用顺序号，否则只说操作类型
+      const label = CTX_OP_LABELS[p.op] || '调整'
+      return { text: ctxOrdinal ? `已${label}上下文 · 第 ${ctxOrdinal} 条` : `已${label}上下文`, tone: 'muted' }
+    }
     case 'run.pause': return { text: `已暂停${p.reason ? ' · ' + p.reason : ''}`, tone: 'muted' }
     case 'session.fork': return { text: '已从此处分叉为新分支', tone: 'muted' }
     case 'plugin.crash': return { text: `插件「${p.pluginId}」异常退出（第 ${p.restarts} 次重启）`, tone: 'warn' }
@@ -166,20 +170,81 @@ function finalizeTurn(t: AssistantTurn): AssistantTurn {
 }
 
 // ---------- 从事件流构建回合 ----------
+export interface PendingToolCall { callId: string; tool: string }
+
+/** 从 llm.response 的 raw 里取出模型声明的工具调用（OpenAI tool_calls / Anthropic tool_use） */
+export function respToolCalls(raw: any): PendingToolCall[] {
+  if (!raw || typeof raw !== 'object') return []
+  const out: PendingToolCall[] = []
+  const tcs = raw.tool_calls || raw.function_calls
+  if (Array.isArray(tcs)) {
+    for (const tc of tcs) {
+      const id = String(tc?.id ?? tc?.call_id ?? '')
+      const name = tc?.function?.name ?? tc?.name ?? ''
+      if (id) out.push({ callId: id, tool: String(name || '') })
+    }
+  } else if (raw.function_call && typeof raw.function_call === 'object') {
+    const fc = raw.function_call
+    const id = String(fc.id ?? 'fc')
+    out.push({ callId: id, tool: String(fc.name || '') })
+  }
+  const content = raw.content ?? raw.message?.content
+  if (Array.isArray(content)) {
+    for (const b of content) {
+      if (b?.type === 'tool_use' || b?.type === 'toolCall') {
+        const id = String(b.id ?? '')
+        if (id && !out.some(o => o.callId === id)) out.push({ callId: id, tool: String(b.name || '') })
+      }
+    }
+  }
+  return out
+}
+
 export function buildTurns(evs: any[], running = false): TimelineItem[] {
   const items: TimelineItem[] = []
   let cur: AssistantTurn | null = null
   let lastReqTs = 0
   const toolByCall = new Map<string, ToolPair>()
+  const toolKeyCount = new Map<string, number>()
+  // 上下文条目顺序号：ctx.edit 的 anchorSeq 是全局事件序号，直接显示成「第 N 条」会误导
+  const msgOrdinal = new Map<number, number>()
 
   let lastEvTs = 0
-  const closeTurn = () => {
+  const pairsByCall = new Map<string, ToolPair[]>()
+  const nextToolKey = (callId: string): string => {
+    const n = (toolKeyCount.get(callId) || 0) + 1
+    toolKeyCount.set(callId, n)
+    return n === 1 ? `tool-${callId}` : `tool-${callId}#${n}`
+  }
+  const addPair = (t: AssistantTurn, tp: ToolPair) => {
+    const arr = pairsByCall.get(tp.callId) || []
+    arr.push(tp)
+    pairsByCall.set(tp.callId, arr)
+    toolByCall.set(tp.callId, tp)
+    t.blocks.push({ kind: 'tool', key: nextToolKey(tp.callId), tool: tp })
+  }
+  /** 最近一个未配对（未 finished / 可选要求已 started）的同 callId 工具块 */
+  const lastUnfinished = (callId: string, requireStarted: boolean): ToolPair | null => {
+    const arr = pairsByCall.get(callId) || []
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const p = arr[i]
+      if (p.finished) continue
+      if (requireStarted && !p.started) continue
+      return p
+    }
+    return null
+  }
+  // endedMs 只有在该回合真的结束时才写；否则末尾的未结束回合会被误标为已完成，live 永远为 false
+  const closeTurn = (endMs?: number) => {
     if (cur) {
-      if (cur.endedMs === undefined) cur.endedMs = lastEvTs || undefined
+      if (endMs !== undefined && cur.endedMs === undefined) cur.endedMs = endMs
       if (cur.blocks.length > 0 || cur.error) items.push(finalizeTurn(cur))
     }
     cur = null
     lastReqTs = 0
+  }
+  const noteMsgSeq = (ev: any) => {
+    if (typeof ev?.seq === 'number' && !msgOrdinal.has(ev.seq)) msgOrdinal.set(ev.seq, msgOrdinal.size + 1)
   }
 
   const ensureTurn = (ev: any): AssistantTurn => {
@@ -225,8 +290,10 @@ export function buildTurns(evs: any[], running = false): TimelineItem[] {
       case 'user.msg': {
         const p = ev.payload || {}
         const src = p.source || 'user'
+        noteMsgSeq(ev)
         if (src === 'user') {
-          closeTurn()
+          // 新的用户消息确实终结了上一个回合（哪怕服务端还没写 run.finished）
+          closeTurn(lastEvTs)
           items.push({
             kind: 'user', key: 'u' + (ev.seq ?? items.length), seq: ev.seq ?? 0, ts: ev.ts || 0,
             text: p.text || '', source: src, from: p.from, attachments: Array.isArray(p.attachments) ? p.attachments : [],
@@ -251,6 +318,7 @@ export function buildTurns(evs: any[], running = false): TimelineItem[] {
       }
       case 'llm.response': {
         const t = ensureTurn(ev)
+        noteMsgSeq(ev)
         if (!t.model && ev.payload?.model) t.model = ev.payload.model
         const raw = ev.payload?.raw
         const reasoning = respReasoning(raw).trim()
@@ -266,29 +334,40 @@ export function buildTurns(evs: any[], running = false): TimelineItem[] {
           t.usage.outputTokens += u.outputTokens || 0
           t.usage.cacheHitTokens += u.cacheHitTokens || 0
         }
+        // 模型已声明但尚未执行的 tool_calls：先建 pending/running 块，等 tool.started 合并同一 callId
+        for (const tc of respToolCalls(raw)) {
+          if (toolByCall.get(tc.callId) && !lastUnfinished(tc.callId, false)) continue
+          const tp: ToolPair = { callId: tc.callId, tool: tc.tool || '工具', started: null, finished: null }
+          addPair(t, tp)
+        }
         break
       }
       case 'tool.started': {
         const t = ensureTurn(ev)
         const callId = ev.payload.callId
-        const existing = toolByCall.get(callId)
-        if (existing) {
-          if (!existing.started) existing.started = ev
+        const existing = lastUnfinished(callId, false)
+        if (existing && !existing.started) {
+          existing.started = ev
+          if (!existing.tool || existing.tool === '工具') existing.tool = ev.payload.tool || '工具'
           break
         }
         const tp: ToolPair = { callId, tool: ev.payload.tool, started: ev, finished: null }
-        toolByCall.set(callId, tp)
-        t.blocks.push({ kind: 'tool', key: 'tool-' + callId, tool: tp })
+        addPair(t, tp)
         break
       }
       case 'tool.finished': {
+        noteMsgSeq(ev)
         const callId = ev.payload.callId
-        let tp = toolByCall.get(callId)
-        if (tp) { tp.finished = ev; if (cur && cur.lastSeq < (ev.seq || 0)) cur.lastSeq = ev.seq; break }
+        let tp = lastUnfinished(callId, true) || lastUnfinished(callId, false)
+        if (tp) {
+          tp.finished = ev
+          if (!tp.started) tp.tool = ev.payload.tool || tp.tool || '工具'
+          if (cur && cur.lastSeq < (ev.seq || 0)) cur.lastSeq = ev.seq
+          break
+        }
         const t = ensureTurn(ev)
         tp = { callId, tool: ev.payload.tool || '工具', started: null, finished: ev }
-        toolByCall.set(callId, tp)
-        t.blocks.push({ kind: 'tool', key: 'tool-' + callId, tool: tp })
+        addPair(t, tp)
         break
       }
       case 'run.finished': {
@@ -311,7 +390,9 @@ export function buildTurns(evs: any[], running = false): TimelineItem[] {
         break
       }
       default: {
-        const n = noticeText(ev)
+        const ord = ev.t === 'ctx.edit' ? msgOrdinal.get(ev.payload?.anchorSeq) : undefined
+        if (ev.t === 'ctx.edit' && ev.payload?.op === 'insert') noteMsgSeq(ev)
+        const n = noticeText(ev, ord)
         if (n) pushDivider(ev, n.text, n.tone)
         else if (ev.t === 'approval.decided' || ev.t === 'plan.proposed' || ev.t === 'approval.requested') {
           // 审批类事件不产生分隔行；content 已在审批卡和工具行中体现
@@ -327,6 +408,13 @@ export function buildTurns(evs: any[], running = false): TimelineItem[] {
   if (running) {
     const last = items[items.length - 1]
     if (last?.kind === 'assistant' && last.endedMs === undefined) last.live = true
+  } else {
+    // 回合已结束（不在运行）：模型声明但从未 tool.started 的块不要永远挂在“执行中”
+    for (const it of items) {
+      if (it.kind !== 'assistant') continue
+      const keep = it.blocks.filter(b => b.kind !== 'tool' || b.tool.started || b.tool.finished)
+      if (keep.length !== it.blocks.length) { it.blocks = keep; finalizeTurn(it) }
+    }
   }
   return items
 }

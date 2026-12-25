@@ -7,7 +7,7 @@ import Icon from '../Icon.vue'
 import BlockList from './BlockList.vue'
 import ThinkingBlock from './ThinkingBlock.vue'
 import Markdown from '../Markdown.vue'
-import WorkingIndicator from './WorkingIndicator.vue'
+import { copyTextSafe } from '../../clipboard'
 
 const props = defineProps<{ turn: AssistantTurn }>()
 const emit = defineEmits<{ fork: [seq: number]; retry: [] }>()
@@ -35,11 +35,10 @@ function allTurnText(t: AssistantTurn): string {
 async function copyTurn() {
   const text = allTurnText(props.turn) || renderFlatTexts(props.turn.visible)
   if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
+  if (await copyTextSafe(text)) {
     copied.value = true
     setTimeout(() => { copied.value = false }, 1500)
-  } catch { /* 剪贴板不可用 */ }
+  }
 }
 
 function hhmm(ts: number): string {
@@ -77,8 +76,6 @@ const showUsage = computed(() => props.turn.usage.inputTokens > 0 || props.turn.
       <ThinkingBlock v-if="store.delta.reasoning" :text="store.delta.reasoning" :streaming="true" class="live-delta" />
       <div v-if="store.delta.text" class="msg live-delta"><Markdown :text="store.delta.text" /></div>
     </template>
-
-    <WorkingIndicator />
 
     <!-- 失败卡（kimi turn-failed：soft 底 + bd 描边 + raised chip + 重试按钮） -->
     <div v-if="turn.error && !turn.live" class="turn-failed" role="alert">
