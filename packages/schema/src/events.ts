@@ -131,6 +131,9 @@ const P = {
   }),
   'subagent/catalog': z.object({
     childId: z.string(), mode: z.enum(['fork', 'spawn']), name: z.string(), label: z.string(),
+    isolation: z.enum(['shared', 'worktree']).optional(),
+    cwd: z.string().optional(),
+    worktree: z.object({ path: z.string(), branch: z.string(), repoRoot: z.string() }).optional(),
   }),
   'subagent/retired': z.object({ childId: z.string(), reason: z.string() }),
   'subagent/descriptor': z.object({ childId: z.string(), descriptor: z.any() }),
@@ -138,7 +141,12 @@ const P = {
   'run.pause': z.object({ reason: z.string() }),
   'run.resume': z.object({}),
   'plugin.crash': z.object({ pluginId: z.string(), error: z.string(), restarts: z.number() }),
-  'session.fork': z.object({ fromSeq: z.number(), newBranchId: z.string(), fromSessionId: z.string() }),
+  'session.fork': z.object({
+    fromSeq: z.number(), newBranchId: z.string(), fromSessionId: z.string(),
+    isolation: z.enum(['shared', 'worktree']).optional(),
+    worktreePath: z.string().optional(),
+    worktreeBranch: z.string().optional(),
+  }),
 } as const
 
 export type EventType = keyof typeof P
@@ -204,6 +212,13 @@ export const JournalEntry = z.object({
 export type JournalEntry = z.infer<typeof JournalEntry>
 
 // ---------- Session / Project ----------
+export const SessionWorktree = z.object({
+  path: z.string(),
+  branch: z.string(),
+  repoRoot: z.string(),
+})
+export type SessionWorktree = z.infer<typeof SessionWorktree>
+
 export const SessionHeader = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -217,6 +232,9 @@ export const SessionHeader = z.object({
   branchId: z.string(),
   createdAt: z.number(),
   retiredAt: z.number().nullable().optional(),
+  // 文件隔离：worktree 子代理/分叉使用独立 worktree 目录与 aganto/<sessionId> 分支
+  isolation: z.enum(['shared', 'worktree']).optional(),
+  worktree: SessionWorktree.optional(),
 })
 export type SessionHeader = z.infer<typeof SessionHeader>
 

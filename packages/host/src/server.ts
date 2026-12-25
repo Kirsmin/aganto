@@ -510,9 +510,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
 
   app.post('/api/fork', async (c) => {
-    const { sessionId, fromSeq } = await c.req.json()
+    const { sessionId, fromSeq, isolation } = await c.req.json()
     if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
-    const r = host.fork(sessionId, Number(fromSeq))
+    if (isolation !== undefined && isolation !== 'shared' && isolation !== 'worktree') return c.json({ error: 'isolation 只能是 shared 或 worktree' }, 400)
+    const r = host.fork(sessionId, Number(fromSeq), isolation ? { isolation } : {})
     host.store.grant((c as any).get('device').id, r.newSessionId)
     return c.json(r)
   })

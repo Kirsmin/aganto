@@ -16,6 +16,8 @@ export interface GateInput {
   mode: PermissionMode
   rules: SensitiveRule[]
   projectPath: string
+  /** 额外允许的工作区根（如 worktree 隔离子代理的 worktree 路径）；路径在任一根内都不算越界 */
+  workspaceRoots?: string[]
   /** Linux bwrap 等命令沙箱是否可用；不可用时 auto 档 Bash 一律人审 */
   sandboxAvailable?: boolean
 }
@@ -62,7 +64,7 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
   const enabled = input.rules.filter((r) => r.enabled)
   const globs = compileGlobs(enabled)
   const invalidGlobs = globs.filter((g) => g.invalid)
-  const projectPath = resolveRealPath(input.projectPath)
+  const projectRoots = [resolveRealPath(input.projectPath), ...(input.workspaceRoots ?? []).map((p) => resolveRealPath(p))]
   const rulesByKind = (kind: SensitiveRule['kind']) => enabled.filter((r) => r.kind === kind)
 
   for (const item of input.items) {
@@ -83,7 +85,7 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
     }
 
     for (const k of checked) {
-      if (rulesByKind('path-outside-workspace').length && isOutside(projectPath, k)) {
+      if (rulesByKind('path-outside-workspace').length && projectRoots.every((root) => isOutside(root, k))) {
         hits.push(`workspace 外路径 ${k}`)
       }
     }

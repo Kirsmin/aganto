@@ -49,6 +49,11 @@ export class RunLoop {
       const branch = Bun.spawnSync(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rt.header.cwd }).stdout.toString().trim()
       if (branch) lines.push(`git 分支: ${branch}`)
     } catch { /* 非 git 仓库 */ }
+    if (rt.header.isolation === 'worktree' && rt.header.worktree) {
+      lines.push(`文件隔离: git worktree ${rt.header.worktree.path}（分支 ${rt.header.worktree.branch}，主工作区不受影响）`)
+    } else if (rt.header.parentSession && rt.header.isolation === 'shared') {
+      lines.push('文件隔离: 共享工作区（shared）— 与主会话共用文件系统，并行修改可能互相影响，修改前先确认没有并发冲突')
+    }
     // 项目约定：从项目根到工作目录逐级收集 AGENTS.md（+ 用户全局约定）；截断必须显式标记
     if (injectAgentsMd) {
       const projectRoot = this.host.store.getProject(rt.header.projectId)?.path ?? rt.header.cwd

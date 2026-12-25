@@ -5,7 +5,7 @@ import * as fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
-  NewEvent, JournalEntry, SessionHeader, QueueItem, PlanItem,
+  NewEvent, JournalEntry, SessionHeader, SessionWorktree, QueueItem, PlanItem,
   PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, newId, isUntitledSessionName, type Event, type UserAttachment,
 } from '@aganto/schema'
 import { Store, type JobRecord } from '@aganto/store'
@@ -21,6 +21,7 @@ import { ApprovalGate } from './approvalgate.js'
 import { AgentTree } from './agenttree.js'
 import { TitleGenerator } from './title.js'
 import { killOrphanJobProcess } from './jobs.js'
+import { createWorktree, removeWorktree } from './worktree.js'
 
 export interface ActiveRun {
   runId: string
@@ -99,6 +100,7 @@ export interface HostOptions {
 export class Host {
   store: Store
   config: Config
+  dataDir: string
   supervisor: PluginSupervisor
   runtimes = new Map<string, Runtime>()
   deletedSessions = new Set<string>()
@@ -120,6 +122,7 @@ export class Host {
   titleGen: TitleGenerator
 
   constructor(opts: HostOptions) {
+    this.dataDir = opts.dataDir
     this.store = new Store(opts.dataDir)
     this.config = new Config(this.store)
     this.retryDelays = opts.retryDelays ?? [2000, 5000, 15000, 30000, 60000]
@@ -363,6 +366,16 @@ export class Host {
     return this.config.profile(rt.header.profileId) ?? DEFAULT_PROFILE
   }
 
+  /**
+   * 会话工作区边界：worktree 隔离会话只允许自己的 worktree 路径（主工作区视为外部，
+   * 防止子代理/分叉绕过隔离直接改主仓库）；普通会话 = 项目根（缺省 cwd）。
+   */
+  workspaceRootsFor(sessionId: string): string[] {
+    const header = this.store.getSession(sessionId) ?? this.runtime(sessionId).header
+    if (header.worktree?.path) return [path.resolve(header.worktree.path)]
+    return [this.store.getProject(header.projectId)?.path ?? header.cwd]
+  }
+
   // ---------- 工具注册 ----------
   buildToolList(sessionId: string): HostTool[] {
     const profile = this.profileFor(sessionId)
@@ -451,7 +464,10 @@ export class Host {
     this.runLoop.synthesizeUnfinished(sessionId, runId, outcome, detail)
   }
   treeSessions(rootId: string): SessionHeader[] { return this.agentTree.treeSessions(rootId) }
-  subagentCreate(parentId: string, req: { description: string; prompt: string; name?: string; mode: 'fork' | 'spawn'; background: boolean }): Promise<{ childId: string; name: string }> {
+  subagentCreate(parentId: string, req: {
+    description: string; prompt: string; name?: string; mode: 'fork' | 'spawn'; background: boolean
+    profileId?: string; providerId?: string; cwd?: string; isolation?: 'shared' | 'worktree'
+  }): Promise<{ childId: string; name: string; isolation: 'shared' | 'worktree'; cwd: string; worktree?: SessionWorktree }> {
     return this.agentTree.subagentCreate(parentId, req)
   }
   effectiveDepth(sessionId: string): number { return this.agentTree.effectiveDepth(sessionId) }
@@ -509,7 +525,10 @@ export class Host {
       }
       this.runtimes.delete(id)
     }
+    // 永久删除：移除关联 worktree 目录（git worktree remove --force），**保留分支** aganto/<id> 供用户查看/合并
+    const worktrees = ids.map((id) => this.store.getSession(id)?.worktree).filter((w): w is SessionWorktree => !!w)
     this.store.deleteSessions(ids)
+    for (const wt of worktrees) { try { removeWorktree(wt) } catch { /* 清理失败不阻塞删除 */ } }
     try { this.store.gcBlobs() } catch { /* 尽力回收该会话独占 blob（24h 保护在途上传） */ }
     for (const id of ids) this.broadcast({ type: 'session', sessionId: id, deleted: true })
     this.broadcastQueue(root.projectId)
@@ -670,18 +689,28 @@ export class Host {
   }
 
   // ---------- 分叉 ----------
-  fork(sessionId: string, fromSeq: number): { newSessionId: string } {
+  fork(sessionId: string, fromSeq: number, opts: { isolation?: 'shared' | 'worktree' } = {}): { newSessionId: string; isolation: 'shared' | 'worktree'; worktreePath?: string; branch?: string } {
     const src = this.store.getSession(sessionId)!
     const all = this.store.sessionEvents(sessionId).filter((e) => e.seq <= fromSeq)
     // 只复制到最后一个完整 run 的边界：绝不把半截审批/未完成 tool 复制到新分支
     const events = seedEvents(all)
     const newSessionId = newId('s')
     const branchId = newId('br')
+    // 可选 worktree 隔离：git 仓库请求 worktree 时建独立目录+分支；不可用则降级 shared（调用方据返回值提示）
+    let isolation: 'shared' | 'worktree' = 'shared'
+    let worktree: SessionWorktree | undefined
+    let cwd = src.cwd
+    if (opts.isolation === 'worktree') {
+      const wt = createWorktree(this.dataDir, newSessionId, src.worktree?.repoRoot ?? src.cwd)
+      if (wt.ok) { isolation = 'worktree'; worktree = wt.worktree; cwd = worktree.path }
+    }
     const baseName = isUntitledSessionName(src.name) ? '会话' : (src.name.split('/').pop() || '会话').split('-fork-')[0]
     const shortBr = branchId.replace(/^br_/, '').slice(0, 4)
+    const { worktree: _oldWorktree, ...srcRest } = src
     const header: SessionHeader = {
-      ...src, id: newSessionId, parentSession: null, origin: 'fork', delegationDepth: 0,
+      ...srcRest, id: newSessionId, parentSession: null, origin: 'fork', delegationDepth: 0,
       isSeeded: true, name: `${baseName}-fork-${shortBr}`, branchId, createdAt: Date.now(), retiredAt: null,
+      cwd, isolation, ...(worktree ? { worktree } : {}),
     }
     this.store.putSession(header)
     const copies: NewEvent[] = events.map((e) => {
@@ -693,23 +722,50 @@ export class Host {
     })
     copies.push({
       t: 'session.fork', projectId: src.projectId, sessionId: newSessionId, branchId,
-      payload: { fromSeq, newBranchId: branchId, fromSessionId: sessionId },
+      payload: {
+        fromSeq, newBranchId: branchId, fromSessionId: sessionId, isolation,
+        ...(worktree ? { worktreePath: worktree.path, worktreeBranch: worktree.branch } : {}),
+      },
     })
     this.commit(copies)
-    return { newSessionId }
+    return { newSessionId, isolation, ...(worktree ? { worktreePath: worktree.path, branch: worktree.branch } : {}) }
   }
 
   diff(sessionId: string, callId: string): { path: string; diff: string; pre: string; post: string } | null {
     const entries = this.store.journalForCall(callId).filter((j) => j.sessionId === sessionId)
-    const intent = entries.find((j) => j.kind === 'intent')
-    const result = entries.find((j) => j.kind === 'result')
-    if (!intent) return null
-    const pre = intent.preBlobRef ? this.store.blobGet(intent.preBlobRef) : ''
-    let post = ''
-    if (result?.postBlobRef && this.store.blobExists(result.postBlobRef)) post = this.store.blobGet(result.postBlobRef)
-    else if (result?.postHash) {
-      try { const cur = fs.readFileSync(intent.path, 'utf8'); if (hashBytes(cur) === result.postHash) post = cur } catch {}
+    const intents = entries.filter((j) => j.kind === 'intent')
+    const results = entries.filter((j) => j.kind === 'result')
+    if (!intents.length && !results.length) return null
+    const readPre = (e: any): string => (e?.preBlobRef ? this.store.blobGet(e.preBlobRef) : '')
+    const readPost = (e: any, p: string): string => {
+      if (e?.postBlobRef && this.store.blobExists(e.postBlobRef)) return this.store.blobGet(e.postBlobRef)
+      if (e?.postHash) {
+        try { const cur = fs.readFileSync(p, 'utf8'); if (hashBytes(cur) === e.postHash) return cur } catch {}
+      }
+      return ''
     }
+    // 多路径（Move：source + destination；各自有独立 journal intent/result）→ 合并 diff；单路径保持旧行为
+    const paths = [...new Set([...intents.map((i) => i.path), ...results.map((r) => r.path)])]
+    if (paths.length > 1) {
+      const blocks: string[] = []
+      let pre = '', post = ''
+      for (const p of paths) {
+        const intent = intents.find((i) => i.path === p)
+        const result = results.find((r) => r.path === p)
+        const a = readPre(intent)
+        // Move 源路径没有 result 条目 = 已移走（后像为空）
+        const b = result ? readPost(result, p) : ''
+        if (!pre && a) pre = a
+        if (b) post = b
+        blocks.push(diffText(a, b, p))
+      }
+      return { path: paths.join(' → '), diff: blocks.join('\n'), pre, post }
+    }
+    const intent = intents[0]
+    const result = results[0]
+    if (!intent) return null
+    const pre = readPre(intent)
+    const post = result ? readPost(result, intent.path) : ''
     return { path: intent.path, diff: diffText(pre, post, intent.path), pre, post }
   }
 

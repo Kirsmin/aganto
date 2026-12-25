@@ -71,6 +71,10 @@ export const ToolParams = {
     name: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).optional(),
     run_in_background: z.boolean().optional(),
     mode: z.enum(['fork', 'spawn']).optional(),
+    profileId: z.string().optional(), // 子代理使用的工作模式（缺省继承父会话）
+    providerId: z.string().optional(), // 子代理使用的模型服务（缺省继承父 run 覆盖）
+    cwd: z.string().optional(), // 子代理工作目录（相对父 cwd 或绝对路径）
+    isolation: z.enum(['shared', 'worktree']).optional(), // 文件隔离：git 仓库缺省 worktree，非 git 降级 shared
   }),
   send_message: z.object({ agent_id: z.string(), message: z.string() }),
   list_agents: z.object({ scope: z.enum(['children', 'descendants']).default('children') }),

@@ -99,7 +99,7 @@ export const api = {
   resumeQueue: (sessionId: string) => req('POST', `/api/session/${encodeURIComponent(sessionId)}/queue/resume`),
   context: (sessionId: string) => req('GET', `/api/context/${encodeURIComponent(sessionId)}`),
   ctxQuote: (body: { sessionId: string; ops: any[] }) => req('POST', '/api/ctx/quote', body),
-  fork: (sessionId: string, fromSeq: number) => req('POST', '/api/fork', { sessionId, fromSeq }),
+  fork: (sessionId: string, fromSeq: number, isolation?: 'shared' | 'worktree') => req('POST', '/api/fork', { sessionId, fromSeq, ...(isolation ? { isolation } : {}) }),
 
   getSettings: () => req('GET', '/api/settings'),
   putSettings: (settings: any) => req('PUT', '/api/settings', settings),

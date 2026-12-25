@@ -109,12 +109,17 @@ async function copyAll() {
   if (store.sessionId) await exportSessionById(store.sessionId, 'markdown', { download: false })
 }
 
-async function fork(fromSeq: number) {
+async function fork(fromSeq: number, isolation?: 'shared' | 'worktree') {
   kebab.value = false
   if (!store.sessionId || !fromSeq) return
   try {
-    const r = await api.fork(store.sessionId, fromSeq)
-    if (r?.newSessionId) { toast('已创建分支会话'); await openSession(r.newSessionId) }
+    const r = await api.fork(store.sessionId, fromSeq, isolation)
+    if (r?.newSessionId) {
+      if (isolation === 'worktree' && r.isolation !== 'worktree') toast('已分叉：当前仓库无法创建 worktree，只复制对话，不隔离文件', true)
+      else if (r.isolation === 'worktree') toast('已创建隔离分支会话（git worktree）')
+      else toast('已创建分支会话')
+      await openSession(r.newSessionId)
+    }
   } catch (e: any) { toast('创建分支失败：' + e.message, true) }
 }
 /** 用户消息气泡「从此处分支」：以该消息之前为界分叉，并把原消息/附件预填到新会话输入框 */
@@ -134,9 +139,9 @@ async function forkBeforeUser(item: UserTurn) {
     await openSession(r.newSessionId)
   } catch (e: any) { toast('创建分支失败：' + e.message, true) }
 }
-function forkLatest() {
+function forkLatest(isolation?: 'shared' | 'worktree') {
   const last = store.events[store.events.length - 1]
-  if (last?.seq) fork(last.seq)
+  if (last?.seq) void fork(last.seq, isolation)
 }
 
 function hhmm(ts: number): string {
@@ -469,6 +474,7 @@ onUnmounted(() => {
               <button class="menu-item" type="button" @click="startHeaderRename"><Icon class="mi-icon" name="pencil" size="sm" />重命名会话</button>
               <button class="menu-item" type="button" @click="kebab = false; store.modal = 'context'"><Icon class="mi-icon" name="layers" size="sm" />上下文裁切</button>
               <button class="menu-item" type="button" @click="kebab = false; forkLatest()"><Icon class="mi-icon" name="git-fork" size="sm" />从最新处分叉会话</button>
+              <button class="menu-item" type="button" @click="kebab = false; forkLatest('worktree')"><Icon class="mi-icon" name="git-fork" size="sm" />分叉会话（worktree 隔离）</button>
               <div class="menu-sep"></div>
               <button class="menu-item" type="button" @click="copyAll"><Icon class="mi-icon" name="copy" size="sm" />复制全部对话为 Markdown</button>
               <SessionExportMenuItem :session-id="store.sessionId" side="left" @done="kebab = false" />
