@@ -429,6 +429,7 @@ export class ToolExecutor {
           if (ac.signal.aborted && !timedOut) throw new DOMException('aborted', 'AbortError')
           const execPromise: Promise<ToolResultValue> = (async () => {
             if (ht.def) return await ht.def.execute(item.argv, ctx)
+            host.notePluginUse(ht.plugin!.id, sessionId)
             const r = await host.supervisor.call(ht.plugin!.id, ht.plugin!.tool, item.argv, ac.signal, deadlineMs)
             return { content: r.content, isError: r.isError }
           })()

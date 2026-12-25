@@ -31,25 +31,30 @@ interface Child {
   stderrTail: string
   starting: Promise<void> | null
   inflight: number
+  logs: string[]
 }
+
+export const PLUGIN_CANCEL_GRACE_MS = 500
 
 export class PluginSupervisor {
   private children = new Map<string, Child>()
   onCrash: (pluginId: string, error: string, restarts: number) => void = () => {}
+  onLog: (pluginId: string, line: string) => void = () => {}
 
   constructor(
     private getManifests: () => PluginManifest[],
     private opts: { idleKillSec: number; maxHeapMB: number },
   ) {}
 
-  list(): { id: string; command: string; args: string[]; env: Record<string, string>; cwd?: string; autoStart: boolean; status: string; restarts: number; tools: string[] }[] {
-    const out: { id: string; command: string; args: string[]; env: Record<string, string>; cwd?: string; autoStart: boolean; status: string; restarts: number; tools: string[] }[] = []
+  list(): { id: string; command: string; args: string[]; env: Record<string, string>; cwd?: string; autoStart: boolean; status: string; restarts: number; tools: string[]; logs: string[] }[] {
+    const out: { id: string; command: string; args: string[]; env: Record<string, string>; cwd?: string; autoStart: boolean; status: string; restarts: number; tools: string[]; logs: string[] }[] = []
     for (const m of this.getManifests()) {
       const c = this.children.get(m.id)
       // 同时返回 manifest 字段（设置页编辑用）与运行状态（supervisor 实时）
       out.push({
         id: m.id, command: m.command, args: m.args, env: m.env, ...(m.cwd ? { cwd: m.cwd } : {}), autoStart: m.autoStart,
         status: c?.status ?? 'stopped', restarts: c?.restarts ?? 0, tools: c?.tools.map((t) => t.name) ?? [],
+        logs: c?.logs.slice(-20) ?? [],
       })
     }
     return out
@@ -61,7 +66,7 @@ export class PluginSupervisor {
     if (!m) throw new Error(`未知插件 ${id}`)
     let c = this.children.get(id)
     if (!c) {
-      c = { manifest: m, proc: null, pending: new Map(), tools: [], status: 'stopped', restarts: 0, idleTimer: null, stderrTail: '', starting: null, inflight: 0 }
+      c = { manifest: m, proc: null, pending: new Map(), tools: [], status: 'stopped', restarts: 0, idleTimer: null, stderrTail: '', starting: null, inflight: 0, logs: [] }
       this.children.set(id, c)
     } else {
       // 配置热更新：reload/后续调用必须使用最新 manifest（否则改了脚本仍在跑旧配置）
@@ -79,6 +84,7 @@ export class PluginSupervisor {
     const m = c.manifest
     const env: Record<string, string> = {
       ...process.env as any, ...m.env,
+      // maxHeapMB 通过 NODE_OPTIONS 传给 Node 系插件进程；Bun 运行时会忽略该选项（仅 Node 生效）
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=${this.opts.maxHeapMB}`.trim(),
     }
     const proc = Bun.spawn([m.command, ...m.args], {
@@ -86,6 +92,7 @@ export class PluginSupervisor {
     })
     c.proc = proc
     c.stderrTail = ''
+    c.logs = []
     this.readLoop(c, proc)
     this.collectStderr(c, proc)
     proc.exited.then((code) => {
@@ -127,15 +134,26 @@ export class PluginSupervisor {
           const line = buf.slice(0, nl).trim()
           buf = buf.slice(nl + 1)
           if (!line) continue
-          try {
-            const msg = JSON.parse(line)
-            const p = c.pending.get(msg.id)
-            if (p) {
-              c.pending.delete(msg.id)
-              if (msg.error) p.reject(new Error(msg.error.message ?? 'plugin error'))
-              else p.resolve(msg.result)
-            }
-          } catch { /* 非 JSON 行忽略 */ }
+          let msg: any = null
+          try { msg = JSON.parse(line) } catch { msg = null }
+          if (!msg || typeof msg !== 'object') {
+            // 非 JSON stdout 行：不再完全静默（环形日志 + onLog 回调）
+            this.noteLog(c, line)
+            continue
+          }
+          if (msg.id != null && c.pending.has(msg.id)) {
+            const p = c.pending.get(msg.id)!
+            c.pending.delete(msg.id)
+            if (msg.error) p.reject(new Error(msg.error.message ?? 'plugin error'))
+            else p.resolve(msg.result)
+            continue
+          }
+          // JSON-RPC 通知（无 id）：日志 / 进度
+          if (typeof msg.method === 'string' && /log|progress/i.test(msg.method)) {
+            const params = msg.params ?? {}
+            const text = typeof params === 'string' ? params : (params.message ?? params.text ?? JSON.stringify(params))
+            this.noteLog(c, String(text))
+          }
         }
       }
     } catch { /* 流关闭 */ }
@@ -153,6 +171,23 @@ export class PluginSupervisor {
     } catch {}
   }
 
+  private noteLog(c: Child, line: string) {
+    const text = String(line ?? '').trim()
+    if (!text) return
+    c.logs.push(text.slice(0, 500))
+    if (c.logs.length > 50) c.logs.shift()
+    try { this.onLog(c.manifest.id, text) } catch { /* ignore */ }
+  }
+
+  private writeFrame(c: Child, payload: any) {
+    try {
+      const sink = c.proc?.stdin as { write: (s: string) => number; flush: () => void } | undefined
+      if (!sink) return
+      sink.write(JSON.stringify(payload) + '\n')
+      sink.flush()
+    } catch { /* 进程已退出 */ }
+  }
+
   private rpc(c: Child, method: string, params: any, timeoutMs: number): Promise<any> {
     const id = newId('rpc')
     return new Promise((resolve, reject) => {
@@ -166,15 +201,7 @@ export class PluginSupervisor {
         resolve: (v) => { clearTimeout(timer); resolve(v) },
         reject: (e) => { clearTimeout(timer); reject(e) },
       })
-      try {
-        const sink = c.proc!.stdin as { write: (s: string) => number; flush: () => void }
-        sink.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
-        sink.flush()
-      } catch (e) {
-        c.pending.delete(id)
-        clearTimeout(timer)
-        reject(e)
-      }
+      this.writeFrame(c, { jsonrpc: '2.0', id, method, params })
     })
   }
 
@@ -191,14 +218,50 @@ export class PluginSupervisor {
     const c = this.children.get(pluginId)!
     c.inflight++
     if (c.idleTimer) { clearTimeout(c.idleTimer); c.idleTimer = null }
-    const p = this.rpc(c, 'tools/call', { name: toolName, argv }, deadlineMs)
-    const onAbort = () => { /* 调用中 abort：杀进程 = indeterminate */ this.kill(pluginId) }
+    const id = newId('rpc')
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    let rejectPending: (e: any) => void = () => {}
+    const clearTimers = () => {
+      if (timer) { clearTimeout(timer); timer = null }
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null }
+    }
+    const p = new Promise<any>((resolve, reject) => {
+      rejectPending = reject
+      // 超时：先发 tools/cancel 协议宽限，插件不响应/不支持才杀进程（避免影响共享会话）
+      timer = setTimeout(() => {
+        this.writeFrame(c, { jsonrpc: '2.0', method: 'tools/cancel', params: { id, name: toolName } })
+        graceTimer = setTimeout(() => {
+          if (!c.pending.has(id)) return
+          c.pending.delete(id)
+          try { this.kill(pluginId) } catch { /* ignore */ }
+          reject(Object.assign(new Error('plugin tools/call 超时'), { indeterminate: true }))
+        }, PLUGIN_CANCEL_GRACE_MS)
+      }, deadlineMs)
+      c.pending.set(id, {
+        resolve: (v) => { clearTimers(); resolve(v) },
+        reject: (e) => { clearTimers(); reject(e) },
+      })
+      this.writeFrame(c, { jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, argv } })
+    })
+    const onAbort = () => {
+      if (!c.pending.has(id)) return
+      // 外部中断：先优雅取消，宽限期内未返回再杀进程
+      this.writeFrame(c, { jsonrpc: '2.0', method: 'tools/cancel', params: { id, name: toolName } })
+      graceTimer = setTimeout(() => {
+        if (!c.pending.has(id)) return
+        c.pending.delete(id)
+        try { this.kill(pluginId) } catch { /* ignore */ }
+        rejectPending(Object.assign(new Error('插件调用被中断'), { indeterminate: true }))
+      }, PLUGIN_CANCEL_GRACE_MS)
+    }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       return CallResult.parse(await p)
     } finally {
       c.inflight = Math.max(0, c.inflight - 1)
       signal.removeEventListener('abort', onAbort)
+      clearTimers()
       if (c.status === 'ready') this.touchIdle(c)
     }
   }

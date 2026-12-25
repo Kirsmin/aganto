@@ -9,7 +9,7 @@ import {
   CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
 } from '../utils'
 import { parseKeyValueLines, formatKeyValueLines, parseJsonObject, formatJsonObject, normTiers, serializeTiers, tierErrors, type TierRow } from '../providerForm'
-import { normPlugin, serializePlugins, type PluginFormRow } from '../pluginForm'
+import { normPlugin, serializePlugins, pluginToolNames, type PluginFormRow } from '../pluginForm'
 import { colorScheme, applyScheme, fontScale, applyFontScale, type ColorScheme, type FontScale } from '../theme'
 import Icon from '../components/Icon.vue'
 import Dialog from '../components/ui/Dialog.vue'
@@ -292,6 +292,7 @@ async function savePluginsInner() {
   const r = await api.putPlugins(list)
   const fresh = await api.plugins().catch(() => ({ plugins: r.plugins || [] }))
   plugins.value = fresh.plugins || r.plugins || []
+  store.plugins = plugins.value
   pluginRows.value = (plugins.value || []).map(normPlugin)
   takeSnapSlice('plugins')
 }
@@ -343,6 +344,7 @@ async function probe(row: PRow) {
 
 // ---------- 工作模式 ----------
 const curProfile = computed(() => profiles.value.find(p => p.id === selProfile.value) || null)
+const pluginToolChips = computed(() => pluginToolNames(plugins.value))
 function addProfile() {
   const id = 'profile-' + (profiles.value.length + 1)
   profiles.value.push({
@@ -638,7 +640,7 @@ const FONT_OPTS = [
 
                     <div class="field">
                       <label class="sp-between">
-                        <span>可用工具（已选 {{ curProfile.tools.length }} / {{ BUILTIN_TOOL_NAMES.length }}）</span>
+                        <span>可用工具（已选 {{ curProfile.tools.length }} / {{ BUILTIN_TOOL_NAMES.length + pluginToolChips.length }}）</span>
                         <span class="tool-links"><button class="lnk" type="button" @click="curProfile.tools = [...BUILTIN_TOOL_NAMES]">全选</button><button class="lnk muted" type="button" @click="curProfile.tools = []">清空</button></span>
                       </label>
                       <div class="tool-groups">
@@ -648,6 +650,17 @@ const FONT_OPTS = [
                             <button
                               v-for="t in g.tools" :key="t" type="button" class="tool-chip"
                               :class="{ on: curProfile.tools.includes(t) }" :title="TOOL_HINTS[t] || t"
+                              @click="toggleTool(curProfile, t)"
+                            >{{ t }}</button>
+                          </div>
+                        </div>
+                        <div v-if="pluginToolChips.length" class="tool-group">
+                          <div class="tg-label">插件工具（来自已配置插件）</div>
+                          <div class="tool-chip-grid">
+                            <button type="button" class="tool-chip" :class="{ on: curProfile.tools.includes('*') }" title="放行所有插件工具（*）" @click="toggleTool(curProfile, '*')">* 全部</button>
+                            <button
+                              v-for="t in pluginToolChips" :key="t" type="button" class="tool-chip"
+                              :class="{ on: curProfile.tools.includes('*') || curProfile.tools.includes(t) }" :title="'插件工具 ' + t"
                               @click="toggleTool(curProfile, t)"
                             >{{ t }}</button>
                           </div>
@@ -718,7 +731,7 @@ const FONT_OPTS = [
                   <div class="sg-row"><span class="rlabel">单文件历史保留</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.journal.retainPerPath" class="ctl-num" /><span class="dim unit">份</span></span></div>
                   <div class="sg-row"><span class="rlabel">修改历史保留时间</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.journal.ttlDays" class="ctl-num" /><span class="dim unit">天</span></span></div>
                   <div class="sg-row"><span class="rlabel">插件闲置关闭时间</span><span class="row-ctl"><input type="number" min="10" v-model.number="settings.plugin.idleKillSec" class="ctl-num" /><span class="dim unit">秒</span></span></div>
-                  <div class="sg-row"><span class="rlabel">插件内存上限</span><span class="row-ctl"><input type="number" min="64" v-model.number="settings.plugin.maxHeapMB" class="ctl-num" /><span class="dim unit">MB</span></span></div>
+                  <div class="sg-row"><span class="rlabel">插件内存上限<span class="hint">仅 Node 运行的插件生效（Bun 运行时忽略）</span></span><span class="row-ctl"><input type="number" min="64" v-model.number="settings.plugin.maxHeapMB" class="ctl-num" /><span class="dim unit">MB</span></span></div>
                   <div class="sg-row"><span class="rlabel">单次工具执行超时</span><span class="row-ctl"><input type="number" min="5" v-model.number="settings.tool.deadlineSec" class="ctl-num" /><span class="dim unit">秒</span></span></div>
                 </div>
               </details>
