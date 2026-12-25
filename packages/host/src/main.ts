@@ -119,6 +119,7 @@ console.log(`http://${bind}:${port}/?token=${token}`)
 
 host.recoverOnStartup()
 await host.supervisor.warmAutoStart()
+await host.mcp.warmAutoStart()
 
 let shuttingDown = false
 const shutdown = async () => {

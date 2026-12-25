@@ -150,11 +150,15 @@ export class ToolExecutor {
     const host = this.host
     const ctx = this.makeToolContext(sessionId, active.abort.signal, deadlineMs, [])
     const readonly = ht.def ? (ht.def.readonly || ht.def.readonlyFor?.(argv, ctx) === true) : ht.readonly
-    const destructive = ht.def ? ht.def.destructiveFor?.(argv, ctx) === true : ht.plugin!.destructive
+    const destructive = ht.def ? ht.def.destructiveFor?.(argv, ctx) === true : ht.mcp ? ht.mcp.destructive : ht.plugin!.destructive
     const resourceKeys = ht.def
       ? ht.def.resourceKeys(argv, ctx)
-      : await host.supervisor.resourceKeysFor(ht.plugin!.id, ht.plugin!.tool, argv, ht.plugin!.resourceKeys)
-    let intent: any = ht.def ? ht.def.intentFor(argv, ctx) : { kind: 'plugin', resourceKeys, summary: `${ht.name}(${JSON.stringify(argv).slice(0, 120)})` }
+      : ht.mcp
+        ? ['unknown'] // MCP 工具资源范围未知 → gate 强制人工确认
+        : await host.supervisor.resourceKeysFor(ht.plugin!.id, ht.plugin!.tool, argv, ht.plugin!.resourceKeys)
+    let intent: any = ht.def
+      ? ht.def.intentFor(argv, ctx)
+      : { kind: ht.mcp ? 'mcp' : 'plugin', resourceKeys, summary: `${ht.name}(${JSON.stringify(argv).slice(0, 120)})` }
     // web_fetch 始终视为 network intent（不依赖工具自报），资源键带上完整 URL
     if (ht.name === 'web_fetch') {
       const url = String(argv?.url ?? '')
@@ -440,6 +444,10 @@ export class ToolExecutor {
           else {
           const execPromise: Promise<ToolResultValue> = (async () => {
             if (ht.def) return await ht.def.execute(item.argv, ctx)
+            if (ht.mcp) {
+              const r = await host.mcp.call(ht.mcp.serverId, ht.mcp.tool, item.argv, ac.signal, deadlineMs)
+              return { content: r.content, isError: r.isError }
+            }
             host.notePluginUse(ht.plugin!.id, sessionId)
             const r = await host.supervisor.call(ht.plugin!.id, ht.plugin!.tool, item.argv, ac.signal, deadlineMs)
             return { content: r.content, isError: r.isError }

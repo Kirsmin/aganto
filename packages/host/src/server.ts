@@ -66,6 +66,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     providers: maskProviders(host.config.providers),
     profiles: host.config.profiles,
     plugins: host.supervisor.list(),
+    mcp: host.mcp.list(),
     devices: host.store.deviceList(),
     runtime: { bind: opts.bind, port: opts.port },
   }))

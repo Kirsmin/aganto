@@ -109,6 +109,21 @@ export const DEFAULT_SENSITIVE_RULES: SensitiveRule[] = [
   { id: 'network', kind: 'network', enabled: true },
 ]
 
+// ---------- MCP 服务（stdio / streamable HTTP） ----------
+export const McpServerConfig = z.object({
+  id: z.string(),
+  transport: z.enum(['stdio', 'http']).default('stdio'),
+  command: z.string().optional(), // stdio
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).default({}),
+  cwd: z.string().optional(),
+  url: z.string().optional(), // http（streamable HTTP endpoint）
+  headers: z.record(z.string(), z.string()).default({}),
+  enabled: z.boolean().default(true),
+  timeoutSec: z.number().positive().default(30),
+})
+export type McpServerConfig = z.infer<typeof McpServerConfig>
+
 // ---------- Hooks（外部命令 + JSON stdin；可拒绝/返回原因） ----------
 export const HookDef = z.object({
   command: z.string(),
@@ -148,9 +163,10 @@ export const Settings = z.object({
   recovery: z.object({ autoResume: z.boolean().default(false) }).default({ autoResume: false }),
   sensitiveRules: z.array(SensitiveRule).default(DEFAULT_SENSITIVE_RULES),
   hooks: HooksSettings.default({}),
+  mcpServers: z.array(McpServerConfig).default([]),
 })
 export type Settings = z.infer<typeof Settings>
-export const DEFAULT_SETTINGS: Settings = Settings.parse({ permission: {}, approval: {}, approvalMemory: {}, subagent: {}, journal: {}, plugin: {}, tool: {}, messaging: {}, recovery: {}, hooks: {} })
+export const DEFAULT_SETTINGS: Settings = Settings.parse({ permission: {}, approval: {}, approvalMemory: {}, subagent: {}, journal: {}, plugin: {}, tool: {}, messaging: {}, recovery: {}, hooks: {}, mcpServers: [] })
 
 // ---------- 插件清单 ----------
 export const PluginManifest = z.object({

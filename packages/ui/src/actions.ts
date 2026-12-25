@@ -91,6 +91,7 @@ export async function bootstrap() {
     store.providers = b.providers || []
     store.profiles = b.profiles || []
     store.plugins = b.plugins || []
+    store.mcp = b.mcp || []
     store.devices = b.devices || []
     if (b.runtime) store.runtime = { bind: b.runtime.bind || '', port: b.runtime.port || 0 }
     store.authFailed = false

@@ -24,6 +24,7 @@ import { killOrphanJobProcess } from './jobs.js'
 import { createWorktree, removeWorktree } from './worktree.js'
 import { summarizeMessages } from './compact.js'
 import { hookMatches, parsePreHookDecision, runHook } from './hooks.js'
+import { McpManager } from './mcp.js'
 
 export interface ActiveRun {
   runId: string
@@ -89,6 +90,7 @@ export interface HostTool {
   version: string
   def?: ToolDef
   plugin?: { id: string; tool: string; resourceKeys: string[]; destructive: boolean }
+  mcp?: { serverId: string; tool: string; destructive: boolean }
 }
 
 export interface HostOptions {
@@ -104,6 +106,7 @@ export class Host {
   config: Config
   dataDir: string
   supervisor: PluginSupervisor
+  mcp: McpManager
   runtimes = new Map<string, Runtime>()
   deletedSessions = new Set<string>()
   listeners = new Set<(msg: WsServer) => void>()
@@ -134,6 +137,7 @@ export class Host {
     this.fsService = makeFsService(this.store)
     for (const t of createBuiltinTools()) this.builtin.set(t.name, t)
     const cfg = this.config
+    this.mcp = new McpManager(() => cfg.settings.mcpServers)
     this.supervisor = new PluginSupervisor(() => cfg.plugins, {
       get idleKillSec() { return cfg.settings.plugin.idleKillSec },
       get maxHeapMB() { return cfg.settings.plugin.maxHeapMB },
@@ -457,6 +461,24 @@ export class Host {
         name, description: meta.description, jsonSchema: meta.parameters,
         readonly: meta.readonly, version: `${meta.version ?? '1'}:${schemaHash}`,
         plugin: { id: pluginId, tool: meta.name, resourceKeys: meta.resourceKeys, destructive: this.supervisor.defaultDestructive(meta) },
+      })
+    }
+    // MCP 工具：mcp_<serverId>_<tool>，同样受工作模式 tools 白名单约束（支持 '*'）
+    for (const { serverId, tool } of this.mcp.readyTools()) {
+      const baseName = `mcp_${serverId}_${tool.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+      if (!(profile.tools.includes('*') || profile.tools.includes(baseName))) continue
+      let name = baseName
+      for (let n = 2; used.has(name); n++) name = `${baseName.slice(0, 60)}_${n}`
+      used.add(name)
+      const ann = tool.annotations ?? {}
+      const readonly = ann.readOnlyHint === true
+      const destructive = ann.destructiveHint === true || !readonly
+      const schemaHash = createHash('sha256').update(JSON.stringify(tool.inputSchema ?? {})).digest('hex').slice(0, 8)
+      out.push({
+        name, description: tool.description || `MCP tool ${tool.name} on ${serverId}`,
+        jsonSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+        readonly, version: `1:${schemaHash}`,
+        mcp: { serverId, tool: tool.name, destructive },
       })
     }
     return out
@@ -1011,6 +1033,7 @@ export class Host {
       }
     }
     this.supervisor.killAll()
+    try { this.mcp.killAll() } catch { /* ignore */ }
     this.store.close()
   }
 }
