@@ -53,6 +53,8 @@ export const WorkProfile = z.object({
   systemPrompt: z.string(),
   tools: z.array(z.string()), // 工具名列表
   providerId: z.string(),
+  // 是否注入 AGENTS.md 项目约定文件到系统环境上下文（默认开启，向后兼容）
+  injectAgentsMd: z.boolean().default(true),
   params: z.object({
     temperature: z.number().optional(),
     maxTokens: z.number().optional(),
@@ -81,6 +83,7 @@ export const DEFAULT_PROFILE: WorkProfile = {
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   tools: [...BUILTIN_TOOL_NAMES],
   providerId: '',
+  injectAgentsMd: true,
   params: {},
 }
 
