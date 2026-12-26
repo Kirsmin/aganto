@@ -59,6 +59,7 @@ export const store = reactive({
   agents: [] as any[],
   serverTodos: [] as any[],
   serverApproval: null as any,
+  approvalGrace: {} as Record<string, number>,
   sessionRuns: {} as Record<string, { runId: string | null; status: string }>,
 
   // usage

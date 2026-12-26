@@ -19,7 +19,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { id: 'usage', title: '会话信息', hint: 'Token 用量、缓存命中率与会话详情', icon: 'activity', scope: 'session' },
   { id: 'context', title: '上下文裁切', hint: '上下文管理：裁切发送给模型的历史，支持角色筛选与工具摘要', icon: 'layers', scope: 'session' },
   { id: 'compact', title: '压缩上下文', hint: '把较早的历史压缩为摘要（可附保留侧重点参数）', icon: 'collapse', scope: 'session', takesArgs: true },
-  { id: 'permission', title: '确认方式', hint: '逐步确认 / 敏感操作确认 / 完全自动', icon: 'shield-check', scope: 'always' },
+  { id: 'permission', title: '确认方式', hint: '逐步确认 / 敏感操作确认 / 完全权限', icon: 'shield-check', scope: 'always' },
   { id: 'model', title: '选择模型', hint: '选择本次发送使用的模型', icon: 'cpu', scope: 'always' },
   { id: 'fork', title: '分叉会话', hint: '从当前最新进度创建分支会话', icon: 'git-fork', scope: 'session' },
   { id: 'export', title: '导出会话', hint: '导出为 Markdown（可带 json 参数导出 JSON）', icon: 'download', scope: 'session', takesArgs: true },

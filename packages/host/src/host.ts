@@ -19,6 +19,7 @@ import { PluginSupervisor } from './plugins.js'
 import { RunLoop } from './runloop.js'
 import { ToolExecutor } from './toolexecutor.js'
 import { ApprovalGate } from './approvalgate.js'
+import type { MemoryRule } from './gate.js'
 import { AgentTree } from './agenttree.js'
 import { TitleGenerator } from './title.js'
 import { killOrphanJobProcess } from './jobs.js'
@@ -111,6 +112,7 @@ export interface HostOptions {
   runtimeLimit?: number // 内存 runtime 上限（LRU 淘汰）
   runtimeIdleMs?: number // 空闲 runtime 淘汰阈值
   interactive?: boolean // 缺省 true；无头 CLI 传 false，禁用需要用户界面点击的交互工具
+  rejectGraceMs?: number // 拒绝挽回倒计时（默认 3000ms；0 关闭）
 }
 
 export class Host {
@@ -132,6 +134,8 @@ export class Host {
   retryDelays: number[]
   runtimeLimit: number
   runtimeIdleMs: number
+  rejectGraceMs: number
+  sessionApprovalRules = new Map<string, MemoryRule[]>()
   reviewerFn: (providerId: string, prompt: string) => Promise<string>
   fsService: ReturnType<typeof makeFsService>
   runLoop: RunLoop
@@ -143,6 +147,7 @@ export class Host {
   constructor(opts: HostOptions) {
     this.dataDir = opts.dataDir
     this.interactive = opts.interactive !== false
+    this.rejectGraceMs = Math.max(0, opts.rejectGraceMs ?? 3000)
     this.store = new Store(opts.dataDir)
     this.config = new Config(this.store)
     this.retryDelays = opts.retryDelays ?? [2000, 5000, 15000, 30000, 60000]
@@ -748,11 +753,14 @@ export class Host {
   previewFor(tool: string, argv: any, ctx: ToolContext): string | undefined {
     return this.toolExecutor.previewFor(tool, argv, ctx)
   }
-  waitApproval(sessionId: string, approvalId: string, items: PlanItem[], reasons: string[], active: ActiveRun): Promise<ApprovalDecisionInternal> {
-    return this.approvalGate.waitApproval(sessionId, approvalId, items, reasons, active)
+  waitApproval(sessionId: string, approvalId: string, items: PlanItem[], reasons: string[], active: ActiveRun, opts?: { autoRejectMs?: number }): Promise<ApprovalDecisionInternal> {
+    return this.approvalGate.waitApproval(sessionId, approvalId, items, reasons, active, opts)
   }
-  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user', feedback?: string): { ok: boolean; error?: string } {
-    return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by, feedback)
+  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user', feedback?: string, opts?: { sessionRemember?: boolean }): { ok: boolean; error?: string } {
+    return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by, feedback, opts)
+  }
+  onPermissionModeChanged(projectId: string, mode: PermissionMode) {
+    this.approvalGate.onPermissionModeChanged(projectId, mode)
   }
   startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
     return this.runLoop.startRun(sessionId, text, opts)
@@ -899,6 +907,7 @@ export class Host {
         for (const w of waiters) { try { w({ runId: '', stopReason: 'aborted', finalText: '会话已删除' }) } catch {} }
       }
       this.runtimes.delete(id)
+      this.sessionApprovalRules.delete(id)
     }
     // 永久删除：移除关联 worktree 目录（git worktree remove --force），**保留分支** aganto/<id> 供用户查看/合并
     const worktrees = ids.map((id) => this.store.getSession(id)?.worktree).filter((w): w is SessionWorktree => !!w)
@@ -1441,6 +1450,8 @@ export class Host {
 
   close() {
     this.closed = true
+    this.approvalGate.clearAllGraces()
+    this.sessionApprovalRules.clear()
     for (const rt of this.runtimes.values()) {
       rt.activeRun?.abort.abort()
       this.cancelPendingInteractions(rt)

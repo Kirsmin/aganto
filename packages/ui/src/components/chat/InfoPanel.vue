@@ -5,7 +5,7 @@ import { todoSummaryOf } from '../../todoSummary'
 import { api } from '../../api'
 import { retireSession, restoreSession, deleteSession, setSessionCwdLocal, refreshContextEstimate } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
-import { fmtTok, permissionLabel, fmtDate } from '../../utils'
+import { fmtTok, permissionLabel, fmtDate, tailEllipsis } from '../../utils'
 import { resolveEffectiveModelSelection } from '../../modelOptions'
 import { providerModels } from '@aganto/schema'
 import { copyTextSafe } from '../../clipboard'
@@ -60,6 +60,7 @@ const cachePctText = computed(() => {
 })
 
 const profileName = computed(() => prof.value?.name || store.session?.profileId || '—')
+const curModelDisplayText = computed(() => tailEllipsis(curModelSel.value?.model || '—', 28))
 const isRetired = computed(() => !!store.session?.retiredAt)
 
 const todoSum = computed(() => todoSummaryOf(todos.value))
@@ -175,7 +176,7 @@ async function confirmDelete() {
         <h3 class="sec-title">会话</h3>
         <div class="settings-group">
           <div class="sg-row compact"><span class="rlabel">工作模式</span><span class="v">{{ profileName }}</span></div>
-          <div class="sg-row compact"><span class="rlabel">当前模型</span><span class="v mono" :title="curModelSel ? curModelSel.providerId + ' / ' + curModelSel.model : ''">{{ curModelSel?.model || '—' }}</span></div>
+          <div class="sg-row compact model-row"><span class="rlabel">当前模型</span><span class="v mono model-val" :title="curModelSel?.model || ''">{{ curModelDisplayText }}</span></div>
           <div class="sg-row compact"><span class="rlabel">确认方式</span><span class="v">{{ permissionLabel(store.permission) }}</span></div>
           <div class="sg-row compact cwd-row">
             <span class="rlabel">工作目录<span class="v-sub block-sub" :title="store.session?.cwd">{{ store.session?.cwd || '—' }}</span></span>
@@ -310,8 +311,9 @@ async function confirmDelete() {
 
 .sg-row.compact { min-height: 38px; padding: 8px var(--space-3); border-top: var(--p-hairline) solid var(--color-subtle); }
 .sg-row.compact:first-child { border-top: none; }
-.sg-row.compact .rlabel { font-size: var(--text-xs); font-weight: var(--weight-regular); color: var(--color-text-muted); }
+.sg-row.compact .rlabel { font-size: var(--text-xs); font-weight: var(--weight-regular); color: var(--color-text-muted); flex: none; white-space: nowrap; }
 .v { font-size: var(--text-xs); color: var(--color-text); }
+.model-row .model-val { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-align: right; }
 .v-sub { color: var(--color-text-faint); margin-left: 2px; }
 .ellip { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .block-sub { display: block; margin-left: 0; margin-top: 2px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }

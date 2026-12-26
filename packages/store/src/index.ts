@@ -693,7 +693,7 @@ export class Store {
 }
 
 // 记忆覆盖判定：cmd: 精确相等；目录前缀必须以 / 结尾或按路径边界匹配，避免 /ws/a.ts 覆盖 /ws/a.ts.bak
-function memoryCoversKey(key: string, prefix: string): boolean {
+export function memoryCoversKey(key: string, prefix: string): boolean {
   if (key.startsWith('cmd:')) return key === prefix
   if (key === prefix) return true
   if (prefix.endsWith('/')) return key.startsWith(prefix)

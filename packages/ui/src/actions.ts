@@ -63,6 +63,7 @@ function clearSessionState() {
   store.queue = []
   store.run = null
   store.serverApproval = null
+  store.approvalGrace = {}
   store.serverTodos = []
   store.ctxTokens = 0
   store.ctxWindow = 0
@@ -272,6 +273,7 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     store.agents = st.agents || []
     store.serverTodos = st.todos || []
     store.serverApproval = st.pendingApproval || null
+    store.approvalGrace = { ...(st.approvalGrace || {}) }
     const maxEvSeq = st.events?.length ? st.events[st.events.length - 1].seq : 0
     const baseSeq = typeof st.usageSeq === 'number' && st.usageSeq >= maxEvSeq ? st.usageSeq : maxEvSeq
     store.planModeBase = { enabled: !!st.planMode, seq: baseSeq }
@@ -434,6 +436,7 @@ export async function refreshRunState() {
     if (Array.isArray(st?.queue)) store.queue = st.queue
     if (typeof st?.queueHold === 'boolean') store.queueHold = st.queueHold
     if (st && 'pendingApproval' in st) store.serverApproval = st.pendingApproval || null
+    if (st && 'approvalGrace' in st) store.approvalGrace = { ...(st.approvalGrace || {}) }
     if (Array.isArray(st?.agents) && st.agents.length) store.agents = st.agents
   } catch { /* 刷新失败不影响主流程 */ }
 }

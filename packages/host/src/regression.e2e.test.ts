@@ -29,7 +29,7 @@ function setup(handler: (body: any) => ScriptStep | Promise<ScriptStep>, opts: {
   const outside = path.join(dir, 'outside'); fs.mkdirSync(outside)
   const mock = mockProvider(handler)
   cleanups.push(() => mock.stop())
-  const host = new Host({ dataDir, retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer })
+  const host = new Host({ dataDir, retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer, rejectGraceMs: 0 })
   cleanups.push(() => host.close())
   host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' } as any])
   host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: opts.tools ?? ['Read', 'Write', 'Edit', 'Bash', 'web_fetch', 'TodoWrite'], providerId: 'mock', injectAgentsMd: true, params: {} } as any])
@@ -55,18 +55,26 @@ describe('P0 权限边界回归', () => {
     expect(host.projection('s1').toolCalls.get(host.projection('s1').runs[0].steps[0].callIds[0])?.outcome).toBe('aborted')
   })
 
-  test('web_fetch 在 auto 下按 network 规则审批', async () => {
+  test('网络不被 network 规则禁用：旧规则加载时被剥离，auto 档 Bash 可直接访问网络且无审批', async () => {
+    const srv = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('NET_REACHABLE_OK') })
+    cleanups.push(() => srv.stop(true))
     const { host } = setup((body) => {
       const hasTool = body.messages.some((m: any) => m.role === 'tool')
-      if (!hasTool) return { toolCalls: [{ id: 'w1', name: 'web_fetch', args: { url: 'https://example.com/?q=1' } }] }
+      if (!hasTool) return { toolCalls: [{ id: 'w1', name: 'Bash', args: { command: `curl -s http://127.0.0.1:${srv.port}/ping` } }] }
       return { content: 'ok' }
     })
-    host.startRun('s1', '抓网页')
-    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
-    expect(host.projection('s1').pendingApprovals[0].reasons.length).toBeGreaterThan(0)
-    host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'reject')
-    await waitFor(() => finished(host))
-  })
+    const s = host.config.settings
+    expect(s.sensitiveRules.some((r) => r.kind === 'network')).toBe(false)
+    s.sensitiveRules = [...s.sensitiveRules, { id: 'legacy-net', kind: 'network', enabled: true } as any]
+    host.config.saveSettings(s)
+    expect(host.config.settings.sensitiveRules.some((r) => r.kind === 'network')).toBe(false)
+
+    host.startRun('s1', '访问网络')
+    await waitFor(() => finished(host), 10000)
+    expect(host.projection('s1').events.some((e) => e.t === 'approval.requested')).toBe(false)
+    expect(host.projection('s1').toolCalls.get('w1')?.outcome).toBe('ok')
+    expect(String(host.projection('s1').toolCalls.get('w1')?.result ?? '')).toContain('NET_REACHABLE_OK')
+  }, 15000)
 
   test('symlink 指向工作区外：Write 被真实路径校验拦截', async () => {
     const { host, workspace, outside } = setup((body) => {
@@ -87,7 +95,7 @@ describe('P0 权限边界回归', () => {
   test('审核模型 modifiedPlan 换 argv + resourceKeys:[] 不能绕过：Host 重算并转人审', async () => {
     const { host, outside } = setup((body) => {
       const hasTool = body.messages.some((m: any) => m.role === 'tool')
-      if (!hasTool) return { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'curl http://example.com' } }] }
+      if (!hasTool) return { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: `touch ${outside}/orig-touch.txt` } }] }
       return { content: 'ok' }
     }, {
       reviewer: async () => JSON.stringify({

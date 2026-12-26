@@ -102,6 +102,7 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
       break
     case 'events': {
       const evs = msg.events || []
+      for (const e of evs) if (e?.t === 'approval.decided' && e.payload?.approvalId) delete store.approvalGrace[e.payload.approvalId]
       applyRunEvents(evs)
       pushEvents(evs)
       const mine = store.sessionId ? evs.filter((e: any) => e.sessionId === store.sessionId) : []
@@ -132,6 +133,11 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
       if (!msg.sessionId || msg.sessionId !== store.sessionId) break
       clearDelta()
       store.llmRetry = { attempt: msg.attempt, maxAttempts: msg.maxAttempts, delayMs: msg.delayMs, error: msg.error, at: Date.now() }
+      break
+    case 'approval-grace':
+      if (!msg.sessionId || msg.sessionId !== store.sessionId || !msg.approvalId) break
+      if (Number(msg.graceUntil) > 0) store.approvalGrace[msg.approvalId] = Number(msg.graceUntil)
+      else delete store.approvalGrace[msg.approvalId]
       break
     case 'delta':
       if (!msg.sessionId || msg.sessionId !== store.sessionId) break

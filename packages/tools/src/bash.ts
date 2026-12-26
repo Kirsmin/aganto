@@ -4,7 +4,6 @@ import { ToolParams, TOOL_VERSION } from '@aganto/schema'
 import type { z } from 'zod'
 import type { ToolDef, ToolContext, ToolResultValue } from './types.js'
 import { errResult } from './util.js'
-import { sandboxAvailable, sandboxedBashArgv } from './sandbox.js'
 
 type Args = z.infer<typeof ToolParams.Bash>
 
@@ -124,15 +123,10 @@ export const bashTool: ToolDef = {
       return errResult(`Bash failed: cannot access working directory ${cwd}: ${e?.message ?? e}`)
     }
 
-    if (argv.run_in_background && ctx.sandboxReadonly) {
-      return errResult('Read-only/plan mode does not allow run_in_background commands.')
-    }
-
     if (argv.run_in_background) {
       const timeoutSec = argv.timeout ? Math.max(1, Math.round(Math.min(argv.timeout, 86_400_000) / 1000)) : 0
       try {
-        const useSandbox = ctx.sandbox === true && sandboxAvailable()
-        const job = await ctx.services.jobs.start(argv.command, cwd, timeoutSec, useSandbox)
+        const job = await ctx.services.jobs.start(argv.command, cwd, timeoutSec)
         return { content: `Started background job ${job.jobId} (${timeoutSec > 0 ? `timeout ${timeoutSec}s` : 'no timeout'}). Use job_output with this job_id to read output, job_kill to stop it (if enabled).\n${job.preview}` }
       } catch (e: any) {
         return errResult(`Failed to start background job: ${e?.message ?? e}`)
@@ -142,15 +136,7 @@ export const bashTool: ToolDef = {
     const timeoutMs = Math.max(1, Math.min(argv.timeout ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS))
     let proc: Bun.Subprocess
     try {
-      const roSandbox = ctx.sandboxReadonly === true
-      if (roSandbox && !sandboxAvailable()) {
-        return errResult('Read-only sandbox is required for this Bash call but is not available on this host.')
-      }
-      const useSandbox = roSandbox || (ctx.sandbox === true && sandboxAvailable())
-      const spawnArgv = useSandbox
-        ? sandboxedBashArgv(argv.command, cwd, ctx.workspaceRoot, { readonly: roSandbox })
-        : ['bash', '-c', argv.command]
-      proc = Bun.spawn(spawnArgv, {
+      proc = Bun.spawn(['bash', '-c', argv.command], {
         cwd,
         stdout: 'pipe',
         stderr: 'pipe',

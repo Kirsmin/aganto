@@ -109,8 +109,15 @@ export function blobImageSrc(result: any): string {
 export const PERMISSION_OPTIONS = [
   { id: 'manual', label: '逐步确认', short: '每次操作均需确认', desc: '每次修改文件或执行命令前，都先征得你的同意。' },
   { id: 'auto', label: '敏感操作确认', short: '仅风险操作需确认', desc: '常规操作自动执行，遇到风险或不可逆操作时请求确认。' },
-  { id: 'full', label: '完全自动', short: '所有操作自动执行', desc: '所有操作均自动执行，不再弹出确认。请确保项目已做好备份。' },
+  { id: 'full', label: '完全权限', short: '所有操作自动执行', desc: '所有操作均自动执行，不再弹出确认。请确保项目已做好备份。' },
 ] as const
+
+/** 保留末尾的头部省略截断：超长时返回 '...' + 末尾 (maxChars - 3) 个字符 */
+export function tailEllipsis(text: string, maxChars = 28): string {
+  const s = String(text ?? '')
+  if (maxChars <= 3 || s.length <= maxChars) return s
+  return '...' + s.slice(-(maxChars - 3))
+}
 
 export const MESSAGE_MODE_OPTIONS = [
   { id: 'queue', label: '排队发送', short: '排队发送', desc: '等当前任务结束后，按顺序逐条执行。' },
@@ -143,7 +150,6 @@ export const RULE_KIND_OPTIONS = [
   { id: 'path-glob', label: '指定文件或目录', needsPattern: true, hint: '匹配路径通配符，例如 **/.ssh/**' },
   { id: 'exec-bit', label: '赋予可执行权限', needsPattern: false, hint: '修改文件权限，使其可以作为程序执行' },
   { id: 'destructive', label: '不可逆操作', needsPattern: false, hint: '删除文件、丢弃工作区改动等无法恢复的操作' },
-  { id: 'network', label: '访问外部网络', needsPattern: false, hint: '通过 curl、ssh 等命令连接外部服务' },
 ] as const
 
 export const THINKING_OPTIONS = [
@@ -263,7 +269,7 @@ export const TOOL_HINTS: Record<string, string> = {
   Write: '写入或覆盖文件',
   Glob: '按通配符查找文件',
   Grep: '按正则搜索文件内容',
-  Bash: '执行 shell 命令（只读命令免审；写操作按权限门与沙箱规则）',
+  Bash: '执行 shell 命令（只读命令免审；写操作按权限规则审批）',
   git: 'git 操作（status/diff/commit/push 等）',
   Delete: '删除文件（不可逆，需确认）',
   Move: '移动或重命名文件',
@@ -278,7 +284,7 @@ export const TOOL_HINTS: Record<string, string> = {
   job_kill: '终止后台任务',
   web_fetch: '抓取公开网页文本',
   skill: '按名称加载可用技能（SKILL.md）完整说明',
-  ask_user_question: '向用户发起结构化选项提问并等待回答（完全自动档自动禁用）',
+  ask_user_question: '向用户发起结构化选项提问并等待回答',
 }
 
 export const TOOL_GROUPS: Array<{ label: string; tools: string[] }> = [
