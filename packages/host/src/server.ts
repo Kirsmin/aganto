@@ -20,6 +20,24 @@ const { upgradeWebSocket, websocket } = createBunWebSocket<ServerWebSocket>()
 
 interface SocketState { deviceId: string; sessions: Set<string>; cursor: number; ws: ServerWebSocket<any> | null }
 
+/** 上传插件文件名清洗：去目录、去控制字符、限制字符集，防路径穿越 */
+function safePluginFileName(raw: string): string {
+  const base = path.basename(String(raw || '').replace(/\\/g, '/')).replace(/[\u0000-\u001f\u007f]/g, '')
+  const extRaw = path.extname(base)
+  const stemRaw = extRaw ? base.slice(0, -extRaw.length) : base
+  const stem = stemRaw.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^\.+/, '').slice(0, 80)
+  const extBody = extRaw.slice(1).replace(/[^a-zA-Z0-9]+/g, '')
+  return `${stem || 'plugin'}${extBody ? `.${extBody.slice(0, 16)}` : ''}`
+}
+
+/** 插件 id：文件名去扩展名后清洗为合法标识 */
+function pluginIdFromFileName(fileName: string): string {
+  const ext = path.extname(fileName)
+  const stem = ext ? fileName.slice(0, -ext.length) : fileName
+  const id = stem.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64)
+  return id || 'plugin'
+}
+
 export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<string, string>; bind: string; port: number }) {
   const app = new Hono()
   const auth = new Auth(host.store)
@@ -768,6 +786,41 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       host.config.savePlugins(list)
       return c.json({ plugins: host.supervisor.list() })
     } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+  // 上传插件脚本：单文件 multipart 字段 file → <dataDir>/plugins/<清洗后的原文件名>，并注册插件配置
+  app.post('/api/plugins/upload', async (c) => {
+    const declared = Number(c.req.header('content-length') || 0)
+    if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES + 1024 * 1024) {
+      return c.json({ error: `文件过大（上限 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)}MB）` }, 413)
+    }
+    if (!(c.req.header('content-type') || '').toLowerCase().startsWith('multipart/form-data')) {
+      return c.json({ error: '需要 multipart/form-data（字段名 file）' }, 400)
+    }
+    let file: File | null = null
+    try {
+      const form = await c.req.parseBody()
+      const picked = form['file']
+      const f = Array.isArray(picked) ? picked[0] : picked
+      if (f instanceof File) file = f
+    } catch { return c.json({ error: '无法解析上传内容' }, 400) }
+    if (!file) return c.json({ error: '缺少上传文件' }, 400)
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    if (bytes.length > MAX_UPLOAD_BYTES) {
+      return c.json({ error: `文件过大（上限 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)}MB）` }, 413)
+    }
+    const fileName = safePluginFileName(file.name || 'plugin.js')
+    const id = pluginIdFromFileName(fileName)
+    const list = host.config.plugins
+    if (list.some((p) => p.id === id)) return c.json({ error: '插件 id 已存在' }, 400)
+    const pluginDir = path.resolve(host.dataDir, 'plugins')
+    const dest = path.resolve(pluginDir, fileName)
+    if (path.dirname(dest) !== pluginDir) return c.json({ error: '非法文件名' }, 400)
+    try {
+      fs.mkdirSync(pluginDir, { recursive: true })
+      fs.writeFileSync(dest, bytes)
+    } catch (e: any) { return c.json({ error: `保存插件失败: ${e?.message ?? e}` }, 500) }
+    host.config.savePlugins([...list, PluginManifest.parse({ id, command: 'bun', args: [dest], autoStart: false })])
+    return c.json({ plugins: host.supervisor.list() })
   })
   app.post('/api/plugins/:id/reload', async (c) => {
     try {

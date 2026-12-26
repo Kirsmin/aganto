@@ -417,6 +417,49 @@ describe('附件上传 API 与会话命名', () => {
 })
 
 
+describe('插件上传 API', () => {
+  test('上传插件文件落盘并注册配置；重复 id 报错；文件名清洗防路径穿越', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const src = '// uploaded plugin\n'
+    const fd = new FormData()
+    fd.append('file', new File([src], 'my-plugin.ts', { type: 'text/typescript' }))
+    const r = await fetch(`${base}/api/plugins/upload`, { method: 'POST', headers: { cookie }, body: fd })
+    expect(r.status).toBe(200)
+    const j = await r.json()
+    const entry = j.plugins.find((p: any) => p.id === 'my-plugin')
+    expect(entry).toBeTruthy()
+    const saved = path.join(host.dataDir, 'plugins', 'my-plugin.ts')
+    expect(entry.command).toBe('bun')
+    expect(entry.args).toEqual([saved])
+    expect(entry.autoStart).toBe(false)
+    expect(fs.readFileSync(saved, 'utf8')).toBe(src)
+    expect(host.config.plugins.some((p) => p.id === 'my-plugin' && p.command === 'bun' && p.args[0] === saved)).toBe(true)
+
+    // 重复 id：400 且不覆盖配置
+    const fd2 = new FormData()
+    fd2.append('file', new File(['other'], 'my-plugin.ts'))
+    const dup = await fetch(`${base}/api/plugins/upload`, { method: 'POST', headers: { cookie }, body: fd2 })
+    expect(dup.status).toBe(400)
+    expect(host.config.plugins.filter((p) => p.id === 'my-plugin').length).toBe(1)
+    expect(fs.readFileSync(saved, 'utf8')).toBe(src)
+
+    // 路径穿越文件名被清洗到 plugins 目录内
+    const fd3 = new FormData()
+    fd3.append('file', new File(['evil'], '../../evil.ts'))
+    const trav = await fetch(`${base}/api/plugins/upload`, { method: 'POST', headers: { cookie }, body: fd3 })
+    expect(trav.status).toBe(200)
+    expect(fs.existsSync(path.join(host.dataDir, 'plugins', 'evil.ts'))).toBe(true)
+    expect(fs.existsSync(path.join(path.dirname(host.dataDir), 'evil.ts'))).toBe(false)
+
+    // 未认证 401；缺文件 400
+    const fd4 = new FormData()
+    fd4.append('file', new File(['x'], 'a.ts'))
+    expect((await fetch(`${base}/api/plugins/upload`, { method: 'POST', body: fd4 })).status).toBe(401)
+    expect((await fetch(`${base}/api/plugins/upload`, { method: 'POST', headers: { cookie }, body: new FormData() })).status).toBe(400)
+  })
+})
+
 describe('D13 pause/resume 清理与审批 wire 收紧', () => {
   test('旧 /api/pause、/api/resume 已删除（404），队列暂停走 queue/resume', async () => {
     const { base, token } = setup()
