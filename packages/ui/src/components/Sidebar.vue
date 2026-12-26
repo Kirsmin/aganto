@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { store, sessionTree, toast } from '../store'
+import { store, toast } from '../store'
+import { rootSessionIdOf, childRowsForRoot, isTreeExpanded, toggleTree } from '../views/agenttree'
 import {
   openSession, startNewSession, retireSession, restoreSession, deleteSession,
   renameSession, selectProject,
@@ -59,7 +60,12 @@ function pickTheme(id: ColorScheme) { applyScheme(id); openPop.value = '' }
 interface SideItem {
   id: string; name: string; createdAt: number; retired: boolean
   isChild: boolean; status: string; projectId: string
+  hasChildren?: boolean; treeOpen?: boolean
 }
+
+// 子会话树展开状态：显式切换记录 + 当前会话所在根会话默认展开
+const expandedTrees = reactive<Record<string, boolean>>({})
+const anchorRoot = computed(() => rootSessionIdOf(store.sessionId, store.allSessions as any))
 
 function statusOf(id: string): string {
   const live = store.sessionRuns[id]?.status
@@ -81,10 +87,12 @@ const groups = computed(() => {
     for (const s of roots) {
       const name = sessionTitle(s.name)
       if (q && !matchSessionSearch(q, s, p)) continue
-      items.push({ id: s.id, name, createdAt: s.createdAt, retired: false, isChild: false, status: statusOf(s.id), projectId: p.id })
-      if (s.id === store.sessionId && !q) {
-        for (const n of sessionTree.value.filter(x => x.depth > 0)) {
-          items.push({ id: n.id, name: sessionTitle(n.name), createdAt: s.createdAt, retired: n.retired, isChild: true, status: n.retired ? 'idle' : n.status, projectId: p.id })
+      const children = q ? [] : childRowsForRoot(s.id, store.allSessions as any, store.agents || [], store.sessionRuns)
+      const treeOpen = children.length > 0 && isTreeExpanded(expandedTrees, s.id, anchorRoot.value)
+      items.push({ id: s.id, name, createdAt: s.createdAt, retired: false, isChild: false, status: statusOf(s.id), projectId: p.id, hasChildren: children.length > 0, treeOpen })
+      if (treeOpen) {
+        for (const n of children) {
+          items.push({ id: n.id, name: n.name, createdAt: s.createdAt, retired: n.retired, isChild: true, status: n.retired ? 'idle' : n.status, projectId: p.id })
         }
       }
     }
@@ -147,8 +155,18 @@ function onPickSession(n: SideItem) {
   if (ctxMenu.show) { closeCtxMenu(); return }
   if (suppressClick) return
   if (renamingId.value) return
-  if (n.id !== store.sessionId || store.modal) openSession(n.id)
-  else store.modal = ''
+  if (n.isChild) {
+    // 进入子会话不折叠子树：根会话不变，展开状态保持
+    if (n.id !== store.sessionId || store.modal) openSession(n.id)
+    else store.modal = ''
+  } else if (n.id !== store.sessionId || store.modal) {
+    openSession(n.id)
+    if (n.hasChildren) expandedTrees[n.id] = true
+  } else {
+    store.modal = ''
+    // 点击当前主会话名称：展开/折叠子 Agent 列表
+    if (n.hasChildren) toggleTree(expandedTrees, n.id, anchorRoot.value)
+  }
   if (window.innerWidth <= 900) emit('set-collapsed', true)
 }
 
@@ -444,7 +462,8 @@ onUnmounted(() => {
               <Icon v-if="n.isChild" name="message" size="xs" class="se-lead" />
               <span class="t">{{ n.name }}</span>
               <span v-if="sessionQuery.trim()" class="se-proj-tag">{{ g.name }}</span>
-              <span v-else class="act">
+              <Icon v-else-if="n.hasChildren" name="chevron-down" size="xs" class="se-car" :class="{ closed: !n.treeOpen }" />
+              <span v-if="!sessionQuery.trim()" class="act">
                 <span v-if="n.status === 'waiting-approval'" class="tag warn mini-badge">待确认</span>
                 <Spinner v-else-if="n.status === 'running'" size="sm" />
                 <span v-else class="ts">{{ fmtRelative(n.createdAt) }}</span>
@@ -673,6 +692,8 @@ onUnmounted(() => {
 .se.kb { background: var(--color-selected); box-shadow: inset 0 0 0 1px var(--color-accent-bd); }
 .se.child { height: 29px; margin-left: var(--space-4); width: calc(100% - var(--space-4)); }
 .se-lead { color: var(--color-text-faint); flex: none; }
+.se-car { color: var(--color-text-faint); flex: none; transition: transform var(--duration-base) var(--ease-out); }
+.se-car.closed { transform: rotate(-90deg); }
 
 .t {
   flex: 1; min-width: 0; color: var(--color-text); font-size: var(--text-sm); font-weight: 450;
