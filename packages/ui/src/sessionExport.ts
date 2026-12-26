@@ -14,6 +14,36 @@ export interface SessionExportData {
   events: any[]
   usage?: any
   projectName?: string
+  /** 主会话导出时附带的子代理对话（子会话自身导出不带 children） */
+  children?: SessionExportData[]
+}
+
+export interface ExportSessionLike { id: string; parentSession?: string | null; createdAt?: number }
+
+/** 导出作用域：子会话只导出自己；主会话附带全部后代（BFS，按创建时间排序，环保护） */
+export function exportScopeChildIds(session: { id: string; parentSession?: string | null } | null | undefined, sessions: ExportSessionLike[]): string[] {
+  if (!session?.id || session.parentSession) return []
+  const childrenOf = new Map<string, ExportSessionLike[]>()
+  for (const s of sessions) {
+    if (!s.parentSession) continue
+    const arr = childrenOf.get(s.parentSession) || []
+    arr.push(s)
+    childrenOf.set(s.parentSession, arr)
+  }
+  for (const arr of childrenOf.values()) arr.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+  const out: string[] = []
+  const seen = new Set<string>([session.id])
+  const queue = [session.id]
+  while (queue.length) {
+    const pid = queue.shift()!
+    for (const c of childrenOf.get(pid) || []) {
+      if (seen.has(c.id)) continue
+      seen.add(c.id)
+      out.push(c.id)
+      queue.push(c.id)
+    }
+  }
+  return out
 }
 
 export interface DeliverOptions {
@@ -63,6 +93,14 @@ export function formatSessionJson(data: SessionExportData, now = new Date()): st
     usage: data.usage ?? null,
     eventCount: (data.events || []).length,
     events: data.events || [],
+    ...(data.children?.length ? {
+      children: data.children.map(c => ({
+        session: c.session || null,
+        usage: c.usage ?? null,
+        eventCount: (c.events || []).length,
+        events: c.events || [],
+      })),
+    } : {}),
   }, null, 2)
 }
 
@@ -78,7 +116,7 @@ function toolResultToText(p: any): string {
   return ''
 }
 
-export function formatSessionMarkdown(data: SessionExportData, now = new Date()): string {
+function appendConversation(lines: string[], data: SessionExportData): void {
   const s = data.session || {}
   const events = [...(data.events || [])].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
   const callTools = new Map<string, string>()
@@ -92,12 +130,9 @@ export function formatSessionMarkdown(data: SessionExportData, now = new Date())
     }
   }
 
-  const lines: string[] = []
-  lines.push(`# ${sessionTitle(s.name)}`, '')
   lines.push(`- 会话 ID：\`${s.id || ''}\``)
   if (data.projectName || s.cwd) lines.push(`- 项目：${data.projectName || ''}${s.cwd ? `（\`${s.cwd}\`）` : ''}`)
   if (s.createdAt) lines.push(`- 创建时间：${new Date(s.createdAt).toLocaleString()}`)
-  lines.push(`- 导出时间：${now.toLocaleString()}`)
   if (s.retiredAt) lines.push(`- 状态：已归档（${new Date(s.retiredAt).toLocaleString()}）`)
   const u = data.usage
   if (u) lines.push(`- Token 用量：输入 ${u.inputTokens || 0} / 输出 ${u.outputTokens || 0} / 缓存命中 ${u.cacheHitTokens || 0}`)
@@ -138,6 +173,18 @@ export function formatSessionMarkdown(data: SessionExportData, now = new Date())
       const body = toolResultToText(p)
       lines.push(`<details><summary>工具结果：${tName}（${outLabel}）</summary>`, '', '```text', body || '（空结果）', '```', '', '</details>', '')
     }
+  }
+}
+
+export function formatSessionMarkdown(data: SessionExportData, now = new Date()): string {
+  const lines: string[] = []
+  lines.push(`# ${sessionTitle(data.session?.name)}`, '')
+  lines.push(`- 导出时间：${now.toLocaleString()}`)
+  appendConversation(lines, data)
+  for (const c of data.children || []) {
+    // 子代理段落：清晰分隔标题 + 自己的对话
+    lines.push('---', '', `# 子代理 · ${sessionTitle(c.session?.name)}`, '')
+    appendConversation(lines, c)
   }
   return lines.join('\n')
 }
@@ -200,7 +247,24 @@ export async function exportSessionById(
     const s = st?.session || (store.session?.id === sessionId ? store.session : null)
     const events = Array.isArray(st?.events) ? st.events : (store.sessionId === sessionId ? store.events : [])
     const projName = store.projects.find(p => p.id === (s?.projectId || store.projectId))?.name
-    const data: SessionExportData = { session: s || { id: sessionId, name: '' }, events, usage: st?.usage, projectName: projName }
+    // 作用域：子会话只导出自己；主会话附带全部子代理对话（拉最新会话列表构建子树）
+    let sessions: any[] = store.allSessions
+    try { const r = await api.sessions(); if (Array.isArray(r?.sessions)) sessions = r.sessions } catch { /* 用已有列表兜底 */ }
+    const childIds = exportScopeChildIds(s || { id: sessionId }, sessions)
+    const children: SessionExportData[] = []
+    for (const cid of childIds) {
+      try {
+        try { await api.grant(cid) } catch { /* ignore */ }
+        const cst = await api.sessionState(cid, 0)
+        children.push({
+          session: cst?.session || { id: cid, name: '' },
+          events: Array.isArray(cst?.events) ? cst.events : [],
+          usage: cst?.usage,
+          projectName: projName,
+        })
+      } catch { /* 单个子会话拉取失败不阻塞整体导出 */ }
+    }
+    const data: SessionExportData = { session: s || { id: sessionId, name: '' }, events, usage: st?.usage, projectName: projName, children }
     const r = await deliverSessionExport(data, format, { download: opts.download })
     if (r.action === 'copied') {
       toast(format === 'json' ? '会话 JSON 已复制到剪贴板' : '会话 Markdown 已复制到剪贴板')
