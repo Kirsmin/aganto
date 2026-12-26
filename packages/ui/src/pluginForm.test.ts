@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { splitArgs, formatArgs, parseEnvText, formatEnvText, normPlugin, serializePlugins, pluginToolNames } from './pluginForm'
+import { splitArgs, formatArgs, parseEnvText, formatEnvText, normPlugin, serializePlugins, pluginToolNames, pluginConfig, withoutPlugin } from './pluginForm'
 
 describe('设置页插件表单', () => {
   test('参数文本切分：空白分隔、引号保留、转义', () => {
@@ -36,6 +36,26 @@ describe('设置页插件表单', () => {
   })
 })
 
+
+describe('插件即时管理（上传/删除模式）', () => {
+  test('pluginConfig 只保留配置字段，去掉运行时信息', () => {
+    const p = { id: 'demo', command: 'bun', args: ['run', 'x.ts'], env: { A: '1' }, cwd: '/tmp/p', autoStart: true, status: 'running', restarts: 3, tools: ['echo'] }
+    expect(pluginConfig(p)).toEqual({ id: 'demo', command: 'bun', args: ['run', 'x.ts'], env: { A: '1' }, cwd: '/tmp/p', autoStart: true })
+    expect(pluginConfig({ id: 'x', command: 'bun' })).toEqual({ id: 'x', command: 'bun', args: [], env: {}, autoStart: false })
+  })
+
+  test('withoutPlugin 移除指定 id 并返回可 PUT 的配置列表', () => {
+    const list = [
+      { id: 'a', command: 'bun', args: ['a.ts'], status: 'running' },
+      { id: 'b', command: 'bun', args: ['b.ts'], restarts: 2 },
+    ]
+    expect(withoutPlugin(list, 'a')).toEqual([{ id: 'b', command: 'bun', args: ['b.ts'], env: {}, autoStart: false }])
+    expect(withoutPlugin(list, 'missing')).toHaveLength(2)
+    expect(withoutPlugin(undefined, 'a')).toEqual([])
+    // 不修改原列表
+    expect(list).toHaveLength(2)
+  })
+})
 
 describe('插件工具白名单名称', () => {
   test('生成 <pluginId>_<tool> 名称并清洗/去重', () => {
