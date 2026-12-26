@@ -36,7 +36,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   app.get('/', async (c, next) => {
     const token = c.req.query('token')
     if (token) {
-      const r = auth.consumeToken(token, auth.fingerprint(c.req.raw.headers))
+      // 已有有效设备 cookie：直接进主页，不消费 token、不新建、不覆盖 cookie
+      if (auth.deviceFromCookie(auth.parseCookie(c.req.header('cookie'), COOKIE_NAME))) return c.redirect('/')
+      const headers = c.req.raw.headers
+      const r = auth.consumeToken(token, auth.fingerprint(headers), headers.get('user-agent') ?? '')
       if (r) {
         c.header('Set-Cookie', `${COOKIE_NAME}=${r.cookie}; HttpOnly; Path=/; SameSite=Lax; Max-Age=31536000`)
         return c.redirect('/')

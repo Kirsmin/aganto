@@ -38,6 +38,9 @@ async function bootstrap(base: string, token: string): Promise<string> {
   return cookie
 }
 
+const CHROME_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+const EDGE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0'
+
 describe('认证与 API', () => {
   test('bootstrap token 一次性；cookie  thereafter；未认证 401', async () => {
     const { base, token } = setup()
@@ -52,6 +55,29 @@ describe('认证与 API', () => {
     expect(again.status).not.toBe(302)
     // Referrer-Policy
     expect(ok.headers.get('referrer-policy')).toBe('no-referrer')
+  })
+
+  test('设备标签为浏览器名（Edge 优先于 Chrome/Safari）；已有有效 cookie 时访问新 token 链接不新增设备', async () => {
+    const { base, token, host } = setup()
+    const auth = new Auth(host.store)
+    // 无 cookie：按 UA 创建设备（Chrome UA 含 Safari，标签应为 Chrome）
+    const first = await fetch(`${base}/?token=${token}`, { redirect: 'manual', headers: { 'user-agent': CHROME_UA } })
+    expect(first.status).toBe(302)
+    const cookie = first.headers.get('set-cookie')!.split(';')[0]
+    expect(host.store.deviceList().map((d) => d.label)).toEqual(['Chrome'])
+    // 同一浏览器已有有效 cookie：新 token 链接直接 redirect，不消费 token、不新增设备、不覆盖 cookie
+    const token2 = auth.newBootstrapToken()
+    const reuse = await fetch(`${base}/?token=${token2}`, { redirect: 'manual', headers: { cookie, 'user-agent': CHROME_UA } })
+    expect(reuse.status).toBe(302)
+    expect(reuse.headers.get('set-cookie')).toBeNull()
+    expect(host.store.deviceList().length).toBe(1)
+    expect(auth.peekToken()).toBe(token2)
+    // 无 cookie 时正常创建：Edge UA 含 Chrome/Safari，标签应为 Edge
+    const second = await fetch(`${base}/?token=${token2}`, { redirect: 'manual', headers: { 'user-agent': EDGE_UA } })
+    expect(second.status).toBe(302)
+    expect(second.headers.get('set-cookie')).toContain(COOKIE_NAME)
+    expect(host.store.deviceList().map((d) => d.label)).toEqual(['Chrome', 'Edge'])
+    expect(auth.peekToken()).toBeNull()
   })
 
   test('配对设备 = 全权：已存在会话可直接访问（不再有自授 grant 形式主义）', async () => {
