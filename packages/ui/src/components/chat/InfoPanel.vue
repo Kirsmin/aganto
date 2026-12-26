@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
-import { store, sessionUsage, todos, toast } from '../../store'
+import { store, sessionUsage, todos, toast, type UsageSum } from '../../store'
 import { todoSummaryOf } from '../../todoSummary'
 import { api } from '../../api'
-import { retireSession, restoreSession, deleteSession, setSessionCwdLocal, refreshContextEstimate } from '../../actions'
+import { retireSession, restoreSession, deleteSession, setSessionCwdLocal, refreshContextEstimate, openSession } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
-import { fmtTok, permissionLabel, fmtDate, tailEllipsis } from '../../utils'
+import { fmtTok, fmtCompact, permissionLabel, fmtDate } from '../../utils'
+import { resolveAgentStatus } from '../../agentStatus'
 import { resolveEffectiveModelSelection } from '../../modelOptions'
 import { providerModels } from '@aganto/schema'
 import { copyTextSafe } from '../../clipboard'
@@ -15,6 +16,7 @@ import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import Dialog from '../ui/Dialog.vue'
 import FolderPicker from '../FolderPicker.vue'
 import Spinner from '../ui/Spinner.vue'
+import StatusDot from '../ui/StatusDot.vue'
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -60,8 +62,36 @@ const cachePctText = computed(() => {
 })
 
 const profileName = computed(() => prof.value?.name || store.session?.profileId || '—')
-const curModelDisplayText = computed(() => tailEllipsis(curModelSel.value?.model || '—', 28))
+const curModelDisplayText = computed(() => curModelSel.value?.model || '—')
 const isRetired = computed(() => !!store.session?.retiredAt)
+
+// ---------- 子代理列表（状态环 + 上下文小环；点击跳转子会话） ----------
+const subagents = computed(() => {
+  const list: Array<{ id: string; name: string; status: string; retired: boolean; ctxPct: number; hasCtx: boolean; usage: UsageSum | null }> = []
+  const seen = new Set<string>()
+  for (const a of store.agents || []) {
+    const id = a.id || a.childId
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const retired = a.status === 'retired' || !!a.retired
+    const status = resolveAgentStatus(store.sessionRuns[id]?.status, a.status, { retired })
+    const ctx = store.agentCtx[id]
+    list.push({
+      id, name: a.name || id, status, retired,
+      ctxPct: ctx?.window ? Math.min(100, Math.max(0, ctx.tokens / ctx.window * 100)) : 0,
+      hasCtx: !!ctx?.window,
+      usage: store.agentUsage[id] || null,
+    })
+  }
+  return list
+})
+const subagentsWithUsage = computed(() => subagents.value.filter(a => a.usage))
+// 有 Todo 或子代理时用量改为单行紧凑格式
+const compactUsage = computed(() => todos.value.length > 0 || subagents.value.length > 0)
+function usageLine(u: UsageSum): string {
+  const pct = u.inputTokens ? (u.cacheHitTokens / u.inputTokens * 100).toFixed(1) + '%' : '0%'
+  return `↑ ${fmtCompact(u.inputTokens)} ↓ ${fmtCompact(u.outputTokens)} ${pct}`
+}
 
 const todoSum = computed(() => todoSummaryOf(todos.value))
 const todosExpanded = ref(false)
@@ -140,6 +170,27 @@ async function confirmDelete() {
         </div>
       </section>
 
+      <section class="sec">
+        <h3 class="sec-title">用量</h3>
+        <div class="settings-group">
+          <template v-if="compactUsage">
+            <div class="sg-row compact"><span class="rlabel">本会话</span><span class="v mono usage-compact">{{ usageLine(sessionUsage) }}</span></div>
+            <div v-for="a in subagentsWithUsage" :key="a.id" class="sg-row compact">
+              <span class="rlabel usage-agent-name" :title="a.name">{{ a.name }}</span>
+              <span class="v mono usage-compact">{{ usageLine(a.usage!) }}</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="sg-row compact"><span class="rlabel">输入 Token</span><span class="v mono">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
+            <div class="sg-row compact"><span class="rlabel">输出 Token</span><span class="v mono">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
+            <div class="sg-row compact">
+              <span class="rlabel">缓存命中</span>
+              <span class="v mono">{{ fmtTok(sessionUsage.cacheHitTokens) }}<span class="v-sub">（{{ cachePctText }}）</span></span>
+            </div>
+          </template>
+        </div>
+      </section>
+
       <section v-if="todos.length" class="sec todo-sec">
         <h3 class="sec-title">任务清单</h3>
         <div class="todo-card">
@@ -160,15 +211,17 @@ async function confirmDelete() {
         </div>
       </section>
 
-      <section class="sec">
-        <h3 class="sec-title">用量</h3>
+      <section v-if="subagents.length" class="sec">
+        <h3 class="sec-title">子代理</h3>
         <div class="settings-group">
-          <div class="sg-row compact"><span class="rlabel">输入 Token</span><span class="v mono">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
-          <div class="sg-row compact"><span class="rlabel">输出 Token</span><span class="v mono">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
-          <div class="sg-row compact">
-            <span class="rlabel">缓存命中</span>
-            <span class="v mono">{{ fmtTok(sessionUsage.cacheHitTokens) }}<span class="v-sub">（{{ cachePctText }}）</span></span>
-          </div>
+          <button v-for="a in subagents" :key="a.id" type="button" class="sg-row compact sg-btn agent-row" :title="a.name + '（点击进入子会话）'" @click="openSession(a.id)">
+            <span class="agent-status">
+              <Spinner v-if="a.status === 'running'" size="xs" />
+              <StatusDot v-else :status="a.status === 'waiting-approval' ? 'warn' : 'idle'" size="sm" />
+            </span>
+            <span class="agent-name">{{ a.name }}</span>
+            <ContextRing v-if="a.hasCtx" :pct="a.ctxPct" :size="14" :stroke="2.5" class="agent-ctx-ring" />
+          </button>
         </div>
       </section>
 
@@ -176,7 +229,7 @@ async function confirmDelete() {
         <h3 class="sec-title">会话</h3>
         <div class="settings-group">
           <div class="sg-row compact"><span class="rlabel">工作模式</span><span class="v">{{ profileName }}</span></div>
-          <div class="sg-row compact model-row"><span class="rlabel">当前模型</span><span class="v mono model-val" :title="curModelSel?.model || ''">{{ curModelDisplayText }}</span></div>
+          <div class="sg-row compact model-row"><span class="rlabel">当前模型<span class="v mono model-val" :title="curModelSel?.model || ''">{{ curModelDisplayText }}</span></span></div>
           <div class="sg-row compact"><span class="rlabel">确认方式</span><span class="v">{{ permissionLabel(store.permission) }}</span></div>
           <div class="sg-row compact cwd-row">
             <span class="rlabel">工作目录<span class="v-sub block-sub" :title="store.session?.cwd">{{ store.session?.cwd || '—' }}</span></span>
@@ -313,7 +366,15 @@ async function confirmDelete() {
 .sg-row.compact:first-child { border-top: none; }
 .sg-row.compact .rlabel { font-size: var(--text-xs); font-weight: var(--weight-regular); color: var(--color-text-muted); flex: none; white-space: nowrap; }
 .v { font-size: var(--text-xs); color: var(--color-text); }
-.model-row .model-val { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-align: right; }
+.model-row { display: block; }
+.model-row .rlabel { display: block; white-space: normal; }
+.model-row .model-val { display: block; margin-top: 2px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.usage-compact { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-agent-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-row { width: 100%; text-align: left; background: transparent; gap: 8px; }
+.agent-status { flex: none; width: 14px; display: inline-flex; align-items: center; justify-content: center; }
+.agent-name { flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-ctx-ring { flex: none; }
 .v-sub { color: var(--color-text-faint); margin-left: 2px; }
 .ellip { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .block-sub { display: block; margin-left: 0; margin-top: 2px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }

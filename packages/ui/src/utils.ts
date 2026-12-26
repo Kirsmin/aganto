@@ -28,6 +28,30 @@ export function fmtTok(n: number | undefined | null): string {
   return String(Math.round(v))
 }
 
+/** 紧凑数字（十进制单位）：<1000 原样；≥1000 k；≥1e6 M；≥1e8 亿。<10 保留 1 位小数，其余取整；四舍五入进位到下一单位 */
+export function fmtCompact(n: number | undefined | null): string {
+  if (n == null || !Number.isFinite(n as number)) return '—'
+  const v = n as number
+  const sign = v < 0 ? '-' : ''
+  const abs = Math.abs(v)
+  const tiers: Array<[number, string]> = [[1e8, '亿'], [1e6, 'M'], [1e3, 'k']]
+  for (let i = 0; i < tiers.length; i++) {
+    const [div, suffix] = tiers[i]
+    if (abs >= div) {
+      const x = abs / div
+      const val = x >= 10 ? Math.round(x) : Math.round(x * 10) / 10
+      if (val >= 1000 && i > 0) {
+        // 999.95k → 1000k 不好看：进位到上一级单位
+        const [d2, s2] = tiers[i - 1]
+        const x2 = abs / d2
+        return sign + (x2 >= 10 ? Math.round(x2) : Math.round(x2 * 10) / 10) + s2
+      }
+      return sign + val + suffix
+    }
+  }
+  return String(Math.round(v))
+}
+
 export function fmtDur(ms: number | undefined | null): string {
   if (ms == null || isNaN(ms as number) || ms < 0) return '—'
   const v = ms as number
