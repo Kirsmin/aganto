@@ -79,12 +79,14 @@ export class TitleGenerator {
     // 仅空名（新建/已迁移）触发；历史占位名由 Host 启动迁移置空
     if (!header || header.parentSession || header.retiredAt || header.name.trim()) return
     if (this.pending.has(sessionId)) return
-    this.pending.add(sessionId)
     const source = titleInput(text, attachments)
     const fallback = fallbackTitle(source)
+    const provider = this.host.runtime(sessionId).lastProvider
+      ?? this.host.resolveSessionProvider(sessionId, providerIdOverride ? { providerIdOverride } : {})
     host.renameSession(sessionId, fallback)
-    const providerId = providerIdOverride || host.profileFor(sessionId).providerId
-    void this.generate(providerId, source).then((title) => {
+    if (!provider) return
+    this.pending.add(sessionId)
+    void this.generateWithProvider(provider, source).then((title) => {
       if (!title || title === fallback) return
       // 用户期间手动改名（或其它来源）则不覆盖
       const cur = host.store.getSession(sessionId)
@@ -93,8 +95,12 @@ export class TitleGenerator {
   }
 
   async generate(providerId: string, source: string): Promise<string | null> {
-    const provider = this.host.config.provider(providerId)
+    const provider = this.host.config.resolveModelProvider(providerId)
     if (!provider) return null
+    return this.generateWithProvider(provider, source)
+  }
+
+  private async generateWithProvider(provider: ProviderProfile, source: string): Promise<string | null> {
     // 标题生成：强制 thinking 关闭 + 低预算，避免 reasoning 模型把 64 token 全花在思考上返回空标题；
     // 用户配置的 thinkingOff / extraBody 仍会按 buildRequestBody 规则应用。
     const titleProfile = { ...provider, thinking: 'off' as const }

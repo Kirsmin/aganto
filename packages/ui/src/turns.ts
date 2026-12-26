@@ -27,6 +27,7 @@ export interface UserTurn {
   source: string
   from?: string
   attachments: any[]
+  contextRefs?: string[]
 }
 
 export interface AssistantTurn {
@@ -88,6 +89,7 @@ export function formatWorkDuration(ms: number | undefined | null): string {
 const HIDDEN_SYS = new Set([
   'run.started', 'run.finished', 'plan.proposed', 'approval.requested',
   'subagent/catalog', 'subagent/retired', 'subagent/descriptor', 'message.accepted', 'run.resume',
+  'plan.presented', 'plan.decided', 'question.presented', 'question.decided',
 ])
 
 export function sysKind(t: string): 'hidden' | 'divider' {
@@ -112,6 +114,14 @@ function noticeText(ev: any, ctxOrdinal?: number): { text: string; tone: 'muted'
     case 'run.pause': return { text: `已暂停${p.reason ? ' · ' + p.reason : ''}`, tone: 'muted' }
     case 'ctx.compact': return { text: `上下文已压缩为摘要${p.trigger === 'manual' ? '（手动）' : '（自动）'} · 覆盖 #${p.fromSeq}-#${p.toSeq}`, tone: 'muted' }
     case 'session.fork': return { text: '已从此处分叉为新分支', tone: 'muted' }
+    case 'session.plan_mode':
+      return { text: p.enabled ? '计划模式已开启' : (p.reason === 'approved' ? '计划已批准，已退出计划模式' : '计划模式已关闭'), tone: 'muted' }
+    case 'session.config': {
+      const parts: string[] = []
+      if (p.profileId) parts.push('工作模式已切换')
+      if (p.cwd) parts.push('工作目录已更新')
+      return parts.length ? { text: parts.join(' · '), tone: 'muted' } : null
+    }
     case 'plugin.crash': return { text: `插件「${p.pluginId}」异常退出（第 ${p.restarts} 次重启）`, tone: 'warn' }
     case 'undo.started': return { text: sysText(ev), tone: 'muted' }
     case 'undo.finished': return { text: sysText(ev), tone: 'muted' }
@@ -298,9 +308,11 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
           closeTurn(lastEvTs)
           items.push({
             kind: 'user', key: 'u' + (ev.seq ?? items.length), seq: ev.seq ?? 0, ts: ev.ts || 0,
-            text: p.text || '', source: src, from: p.from, attachments: Array.isArray(p.attachments) ? p.attachments : [],
+            text: p.text || '', source: src, from: p.from,
+            attachments: Array.isArray(p.attachments) ? p.attachments : [],
+            contextRefs: Array.isArray(p.contextRefs) ? p.contextRefs : [],
           })
-        } else {
+        } else if (src !== 'system-reminder') {
           pushNotice(ev, sourceLabel(src) + (p.from ? ` · ${p.from}` : ''), p.text || '')
         }
         break
@@ -422,10 +434,11 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
 }
 
 // ---------- 活动条带摘要（kimi activitySummary 中文版） ----------
-type ClauseKind = 'read' | 'bash' | 'edit' | 'write' | 'grep' | 'glob' | 'web_fetch' | 'other'
+type ClauseKind = 'read' | 'bash' | 'edit' | 'write' | 'grep' | 'glob' | 'web_fetch' | 'plan' | 'other'
 
 function clauseKind(tool: string): ClauseKind {
   switch (tool) {
+    case 'present_plan': return 'plan'
     case 'Read': return 'read'
     case 'Bash': return 'bash'
     case 'Edit': case 'MultiEdit': return 'edit'
@@ -446,6 +459,7 @@ function doneText(kind: ClauseKind, count: number): string {
     case 'grep': return `搜索了 ${count} 次`
     case 'glob': return `查找了 ${count} 次文件`
     case 'web_fetch': return `抓取了 ${count} 个页面`
+    case 'plan': return `呈递了 ${count} 次执行计划`
     default: return `执行了 ${count} 次操作`
   }
 }
@@ -463,6 +477,7 @@ export function toolDoingText(tool: string, argv: any): string {
     case 'grep': return a.pattern ? `正在搜索 ${oneLine(String(a.pattern), 32)}` : '正在搜索…'
     case 'glob': return a.pattern ? `正在匹配 ${oneLine(String(a.pattern), 32)}` : '正在匹配…'
     case 'web_fetch': return argSummary('web_fetch', a) ? `正在抓取 ${argSummary('web_fetch', a)}` : '正在抓取…'
+    case 'plan': return '正在呈递执行计划'
     default: return tool ? `正在调用 ${toolLabel(tool)}` : '正在执行…'
   }
 }

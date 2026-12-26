@@ -50,6 +50,29 @@ export interface ProcResult {
  * 通用子进程执行：捕获 stdout/stderr，尊重 ctx.signal 与超时（abort 即 kill）。
  * 用于 git / grep 等无需进程组语义的短命令。
  */
+const PROC_STREAM_CAP = 4 * 1024 * 1024
+
+async function readCappedText(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader()
+  const dec = new TextDecoder('utf-8')
+  let text = ''
+  let truncated = false
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      text += dec.decode(value, { stream: true })
+      if (text.length > PROC_STREAM_CAP) {
+        text = text.slice(-PROC_STREAM_CAP)
+        truncated = true
+      }
+    }
+    text += dec.decode()
+  } catch { /* 超时或中断中止流 */ }
+  return truncated ? `[output stream capped at ${PROC_STREAM_CAP} chars, showing tail]\n` + text : text
+}
+
 export async function runProc(
   cmd: string[],
   cwd: string,
@@ -70,8 +93,8 @@ export async function runProc(
   try {
     const proc = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', signal: ac.signal })
     const [stdout, stderr] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      readCappedText(proc.stdout as ReadableStream<Uint8Array>),
+      readCappedText(proc.stderr as ReadableStream<Uint8Array>),
     ])
     const exitCode = await proc.exited
     return { exitCode, stdout, stderr, timedOut }

@@ -1,4 +1,4 @@
-import type { ProviderProfile, Usage } from '@aganto/schema'
+import { resolveProviderModel, type ProviderProfile, type Usage } from '@aganto/schema'
 
 export interface ChatTool { type: 'function'; function: { name: string; description: string; parameters: any } }
 export interface AssembledMessage {
@@ -37,19 +37,28 @@ function sanitizeChatMessages(messages: any[]): any[] {
   })
 }
 
-/** 用户自定义请求体字段合并：extraBody（始终）→ thinkingOn/thinkingOff（按 thinking）→ ignoredParams 剔除 */
-function applyUserBodyConfig(profile: ProviderProfile, body: any, thinking: boolean): any {
-  if (profile.extraBody && typeof profile.extraBody === 'object') Object.assign(body, profile.extraBody)
-  const map = thinking ? profile.thinkingOn : profile.thinkingOff
-  if (map && typeof map === 'object') Object.assign(body, map)
-  for (const k of profile.ignoredParams) delete body[k]
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+/** 用户自定义请求体字段合并：extraBody → thinkingLevels[level]（缺省回退旧 thinkingOn/thinkingOff）→ ignoredParams 剔除 */
+function applyUserBodyConfig(profile: ProviderProfile, body: any): any {
+  if (isPlainObject(profile.extraBody)) Object.assign(body, profile.extraBody)
+  const level = profile.thinking
+  const legacy = level === 'off' ? profile.thinkingOff : profile.thinkingOn
+  if (isPlainObject(legacy)) Object.assign(body, legacy)
+  const levels = profile.thinkingLevels
+  if (isPlainObject(levels) && Object.prototype.hasOwnProperty.call(levels, level) && isPlainObject(levels[level])) {
+    Object.assign(body, levels[level])
+  }
+  for (const k of profile.ignoredParams ?? []) delete body[k]
   return body
 }
 
-/** 按用户配置构建请求体；thinking 字段映射完全由 thinkingOn/thinkingOff/extraBody 决定（无厂商预设/硬编码） */
+/** 按用户配置构建请求体；思考档位字段映射由 thinkingLevels / thinkingOn / thinkingOff / extraBody 决定，不发送温度参数 */
 export function buildRequestBody(
   profile: ProviderProfile, messages: any[], tools: ChatTool[] | undefined,
-  params: { temperature?: number; maxTokens?: number }, stream: boolean,
+  params: { maxTokens?: number }, stream: boolean,
 ): any {
   if (profile.apiStyle === 'responses') return buildResponsesBody(profile, messages, tools, params, stream)
   const cleaned = sanitizeChatMessages(messages)
@@ -57,19 +66,13 @@ export function buildRequestBody(
   if (profile.reasoningPassback === 'never') for (const m of cleaned) delete m.reasoning_content
   const body: any = { model: profile.model, messages: cleaned, stream }
   if (stream) body.stream_options = { include_usage: true }
-  const thinking = profile.thinking !== 'off'
-  if (!thinking && params.temperature !== undefined) body.temperature = params.temperature
   const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
   if (maxTokens !== undefined) body[profile.maxTokensParam ?? 'max_tokens'] = maxTokens
   if (tools?.length && profile.supportsTools) {
     body.tools = tools
     body.tool_choice = 'auto'
   }
-  // thinking 下不发送采样参数（用户可在 extraBody / thinkingOn 中显式覆盖）
-  if (thinking) {
-    delete body.temperature; delete body.presence_penalty; delete body.frequency_penalty
-  }
-  return applyUserBodyConfig(profile, body, thinking)
+  return applyUserBodyConfig(profile, body)
 }
 
 /** chat 消息序列 → Responses API input items（保留原始 responses_items 的交错顺序） */
@@ -145,7 +148,7 @@ export function inlineBlobImages(body: any, getBytes: (ref: string) => Uint8Arra
 
 export function buildResponsesBody(
   profile: ProviderProfile, messages: any[], tools: ChatTool[] | undefined,
-  params: { temperature?: number; maxTokens?: number }, stream: boolean,
+  params: { maxTokens?: number }, stream: boolean,
 ): any {
   const body: any = {
     model: profile.model,
@@ -153,15 +156,13 @@ export function buildResponsesBody(
     stream,
     store: false,
   }
-  const thinking = profile.thinking !== 'off'
-  if (!thinking && params.temperature !== undefined) body.temperature = params.temperature
   const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
   if (maxTokens !== undefined) body[profile.maxTokensParam ?? 'max_output_tokens'] = maxTokens
   if (tools?.length && profile.supportsTools) {
     body.tools = tools.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters, strict: false }))
     body.tool_choice = 'auto'
   }
-  return applyUserBodyConfig(profile, body, thinking)
+  return applyUserBodyConfig(profile, body)
 }
 
 /** 应用用户自定义模型档位（不内置档位预设）：覆盖 model / thinking / defaultMaxTokens */
@@ -177,23 +178,17 @@ export function applyProviderTier(profile: ProviderProfile, tierName?: string | 
   }
 }
 
-/** usage 三计数：input / output / cacheHit / cacheMiss；缓存字段优先按配置读取，并自动兼容常见变体 */
-export function parseUsage(profile: ProviderProfile, u: any): Usage {
+/** usage 三计数：缓存命中统一按默认模式自动识别常见字段（不再区分 deepseek/openai 模式，旧 cacheUsageFields 配置仍兼容） */
+export function parseUsage(_profile: ProviderProfile, u: any): Usage {
   if (!u) return { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
   const input = u.prompt_tokens ?? u.input_tokens ?? 0
   const output = u.completion_tokens ?? u.output_tokens ?? 0
-  const dsHit = u.prompt_cache_hit_tokens
   const oaHit = u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens
-  const moonshotHit = u.cached_tokens
-  const anthropicHit = u.cache_read_input_tokens
   const pick = (...vals: unknown[]) => {
     for (const v of vals) if (typeof v === 'number' && Number.isFinite(v)) return v
     return undefined
   }
-  let hit: number
-  if (profile.cacheUsageFields === 'deepseek') hit = pick(dsHit, oaHit, moonshotHit, anthropicHit) ?? 0
-  else if (profile.cacheUsageFields === 'openai') hit = pick(oaHit, moonshotHit, dsHit, anthropicHit) ?? 0
-  else hit = pick(dsHit, oaHit, moonshotHit, anthropicHit) ?? 0
+  const hit = pick(u.prompt_cache_hit_tokens, oaHit, u.cached_tokens, u.cache_read_input_tokens) ?? 0
   const miss = pick(u.prompt_cache_miss_tokens)
   return { inputTokens: input, outputTokens: output, cacheHitTokens: hit, cacheMissTokens: miss ?? Math.max(0, input - hit) }
 }
@@ -562,9 +557,51 @@ export async function streamChat(
   throw lastErr
 }
 
+/** 拉取 Provider 可用模型列表（GET {baseURL}/models，自动去掉末尾 chat/completions 或 responses 路径） */
+export function modelsEndpoint(profile: Pick<ProviderProfile, 'baseURL' | 'query'>): string {
+  let base = String(profile.baseURL ?? '').replace(/\/+$/, '')
+  for (const suffix of ['/chat/completions', '/responses']) {
+    if (base.endsWith(suffix)) { base = base.slice(0, -suffix.length); break }
+  }
+  if (!base.endsWith('/models')) base += '/models'
+  try {
+    const u = new URL(base)
+    for (const [k, v] of Object.entries(profile.query ?? {})) u.searchParams.set(k, String(v))
+    return u.toString()
+  } catch { return base }
+}
+
+export async function fetchProviderModels(
+  profile: Pick<ProviderProfile, 'baseURL' | 'apiKey' | 'headers' | 'query'>,
+): Promise<{ ok: boolean; models: string[]; error?: string }> {
+  if (!String(profile.baseURL ?? '').trim()) return { ok: false, models: [], error: '请先填写接口地址' }
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 20_000)
+  try {
+    const res = await fetch(modelsEndpoint(profile), { method: 'GET', headers: providerHeaders(profile), signal: ctrl.signal })
+    const text = await res.text().catch(() => '')
+    if (!res.ok) return { ok: false, models: [], error: `HTTP ${res.status}: ${text.slice(0, 300)}` }
+    let j: any
+    try { j = JSON.parse(text) } catch { return { ok: false, models: [], error: `响应不是有效 JSON：${text.slice(0, 200)}` } }
+    const rawList: any[] = Array.isArray(j) ? j : Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : []
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const it of rawList) {
+      const name = String(typeof it === 'string' ? it : (it?.id ?? it?.name ?? '')).trim()
+      if (name && !seen.has(name)) { seen.add(name); out.push(name) }
+    }
+    return { ok: true, models: out }
+  } catch (e: any) {
+    const msg = e?.name === 'AbortError' ? '获取模型列表超时（20s）' : String(e?.message ?? e)
+    return { ok: false, models: [], error: msg }
+  } finally { clearTimeout(timer) }
+}
+
 /** 能力探测：一次真实小请求 + 报告 */
 export async function probeProvider(profile: ProviderProfile): Promise<{ ok: boolean; report: string }> {
   const t0 = Date.now()
+  const resolved = resolveProviderModel(profile)
+  profile = resolved
   try {
     const body = buildRequestBody(profile, [{ role: 'user', content: '回复"ok"两个字母即可' }], undefined, { maxTokens: 16 }, false)
     const ctrl = new AbortController()

@@ -26,8 +26,10 @@ function promptTokens(body: any): number {
   return Math.ceil(n)
 }
 
-export function mockProvider(handler: (body: any, index: number) => ScriptStep | Promise<ScriptStep>) {
+export function mockProvider(handler: (body: any, index: number) => ScriptStep | Promise<ScriptStep>, opts: { models?: string[]; modelsStatus?: number } = {}) {
   const requests: any[] = []
+  const modelRequests: Array<{ url: string; authorization: string | null; headers: Record<string, string> }> = []
+  const modelIds = [...(opts.models ?? ['mock-model'])]
   let index = 0
   let lastPrompt = 0
   const usageOf = (body: any) => {
@@ -39,6 +41,17 @@ export function mockProvider(handler: (body: any, index: number) => ScriptStep |
   const server = Bun.serve({
     port: 0, hostname: '127.0.0.1',
     async fetch(req) {
+      const u = new URL(req.url)
+      if (req.method === 'GET') {
+        if (u.pathname !== '/v1/models') return Response.json({ error: 'not found' }, { status: 404 })
+        const headers: Record<string, string> = {}
+        req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+        modelRequests.push({ url: req.url, authorization: req.headers.get('authorization'), headers })
+        if (opts.modelsStatus && opts.modelsStatus !== 200) {
+          return Response.json({ error: { message: 'models denied' } }, { status: opts.modelsStatus })
+        }
+        return Response.json({ object: 'list', data: modelIds.map((id) => ({ id, object: 'model' })) })
+      }
       const body = await req.json()
       requests.push(body)
       const step = await handler(body, index++)
@@ -94,6 +107,8 @@ export function mockProvider(handler: (body: any, index: number) => ScriptStep |
   return {
     url: `http://127.0.0.1:${server.port}/v1`,
     requests,
+    models: modelIds,
+    modelRequests,
     stop: () => server.stop(true),
   }
 }

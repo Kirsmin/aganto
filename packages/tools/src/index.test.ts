@@ -3,15 +3,16 @@ import { createBuiltinTools, inlineOrBlob } from './index.js'
 import { ToolParams } from '@aganto/schema'
 
 describe('createBuiltinTools', () => {
-  test('导出 19 个工具，名称齐全', () => {
+  test('导出全部内置工具，名称齐全', () => {
     const tools = createBuiltinTools()
-    expect(tools.length).toBe(19)
+    expect(tools.length).toBe(23)
     const names = tools.map((t) => t.name).sort()
     expect(names).toEqual(
       [
         'Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Bash', 'git',
         'Delete', 'Move', 'TodoWrite', 'expand', 'subagent',
-        'send_message', 'list_agents', 'job_output', 'job_kill', 'web_fetch', 'skill',
+        'send_message', 'list_agents', 'agent_output', 'agent_control', 'job_output', 'job_kill', 'web_fetch', 'skill',
+        'present_plan', 'ask_user_question',
       ].sort(),
     )
   })

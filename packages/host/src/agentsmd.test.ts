@@ -91,7 +91,7 @@ describe('AGENTS.md 注入（按工作模式开关）', () => {
     }])
     const s3: SessionHeader = { id: 's3', projectId: 'p1', cwd: host.store.getSession('s1')!.cwd, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'p2', name: '', branchId: 'main', createdAt: Date.now() }
     host.store.putSession(s3)
-    host.startRun('s3', '更新任务')
+    host.startRun('s3', '更新任务', { providerIdOverride: 'mock2' })
     await waitFor(() => host.projection('s3').runs.some((r) => r.finishedSeq !== undefined))
     const usage = host.projection('s3').usage
     expect(mock2.requests.filter((b) => b.stream !== false).length).toBe(2)

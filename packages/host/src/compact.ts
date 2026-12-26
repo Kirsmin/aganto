@@ -5,13 +5,14 @@ import {
 } from './llm.js'
 import type { Host } from './host.js'
 
-export const COMPACT_MAX_TOKENS = 1024
+export const COMPACT_MAX_TOKENS = 2048
 export const COMPACT_TIMEOUT_MS = 60_000
 
-export function compactionPrompt(messages: any[]): string {
+export function compactionPrompt(messages: any[], instructions?: string): string {
   const lines: string[] = [
     '你负责压缩较早的对话历史，供后续继续任务使用。',
-    '要求：保留用户目标与约束、关键事实与决定、涉及的文件路径/命令/修改、未完成事项；不要编造；只输出摘要正文（中文或与原文一致）。',
+    '要求：用紧凑要点保留：1) 用户目标与明确约束；2) 关键决定与已确认事实；3) 涉及的文件完整路径及各自修改要点；4) 关键命令、测试/验证结果；5) 遇到的错误与原因/解法；6) 未完成事项与下一步。不要编造，不要复述客套话，只输出摘要正文（中文或与原文一致）。',
+    ...(instructions?.trim() ? [`用户特别要求保留的侧重点：${instructions.trim()}`] : []),
     '',
     '对话历史：',
   ]
@@ -54,10 +55,10 @@ function responseText(provider: ProviderProfile, j: any): string {
 
 /** 对旧消息请求摘要：强制 thinking off + 小预算，走统一 providerEndpoint/providerHeaders */
 export async function summarizeMessages(
-  _host: Host, provider: ProviderProfile, messages: any[], opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  _host: Host, provider: ProviderProfile, messages: any[], opts: { signal?: AbortSignal; timeoutMs?: number; instructions?: string } = {},
 ): Promise<CompactSummaryResult> {
   const profile: ProviderProfile = { ...provider, thinking: 'off' }
-  const body = buildRequestBody(profile, [{ role: 'user', content: compactionPrompt(messages) }], undefined, { maxTokens: COMPACT_MAX_TOKENS }, false)
+  const body = buildRequestBody(profile, [{ role: 'user', content: compactionPrompt(messages, opts.instructions) }], undefined, { maxTokens: COMPACT_MAX_TOKENS }, false)
   const url = providerEndpoint(provider, provider.apiStyle === 'responses' ? '/responses' : '/chat/completions')
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? COMPACT_TIMEOUT_MS)

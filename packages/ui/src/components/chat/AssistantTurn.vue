@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { store } from '../../store'
 import { fmtTok } from '../../utils'
 import { formatWorkDuration, type AssistantTurn, type RenderBlock } from '../../turns'
@@ -9,10 +9,11 @@ import ThinkingBlock from './ThinkingBlock.vue'
 import Markdown from '../Markdown.vue'
 import { copyTextSafe } from '../../clipboard'
 
-const props = defineProps<{ turn: AssistantTurn }>()
+const props = withDefaults(defineProps<{ turn: AssistantTurn; reveal?: boolean }>(), { reveal: false })
 const emit = defineEmits<{ fork: [seq: number]; retry: []; undo: [runId: string] }>()
 
 const open = ref(false)
+watch(() => props.reveal, (v) => { if (v) open.value = true })
 const copied = ref(false)
 
 const foldOpen = computed(() => props.turn.live || open.value)

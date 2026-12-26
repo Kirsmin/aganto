@@ -1,15 +1,18 @@
 import {
-  Settings, DEFAULT_SETTINGS, ProviderProfile, WorkProfile, DEFAULT_PROFILE,
-  PluginManifest,
+  Settings, DEFAULT_SETTINGS, ProviderProfile, WorkProfile, DEFAULT_PROFILE, BUILTIN_PROFILES,
+  PluginManifest, resolveProviderModel,
 } from '@aganto/schema'
 import type { Store } from '@aganto/store'
 import { applyProviderTier } from './llm.js'
 
-/** 解析结果缓存：settings/providers/profiles 高频读取，避免每次 zod 全量 parse */
+const BUILTIN_SEED_KEY = 'builtinProfilesSeeded:v1'
+
 export class Config {
   private cache = new Map<string, any>()
 
-  constructor(private store: Store) {}
+  constructor(private store: Store) {
+    this.seedBuiltinProfilesOnce()
+  }
 
   private cached<T>(key: string, load: () => T): T {
     if (!this.cache.has(key)) this.cache.set(key, load())
@@ -28,19 +31,68 @@ export class Config {
     return this.cached('providers', () => ProviderProfile.array().parse(this.store.kvGet('providers', [])))
   }
   saveProviders(list: ProviderProfile[]) {
-    this.store.kvSet('providers', ProviderProfile.array().parse(list))
+    const parsed = ProviderProfile.array().parse(list).map((p) => {
+      const first = p.models?.[0]
+      return {
+        ...p,
+        // 默认 model 与模型列表首项保持一致（兼容仍读取 provider.model 的位置）
+        ...(first ? { model: first.model } : {}),
+        cacheUsageFields: 'default' as const,
+      }
+    })
+    this.store.kvSet('providers', parsed)
     this.cache.delete('providers')
   }
   provider(id: string): ProviderProfile | null { return this.providers.find((p) => p.id === id) ?? null }
 
+  private seedBuiltinProfilesOnce() {
+    try {
+      if (this.store.kvGet(BUILTIN_SEED_KEY, false)) return
+      const raw = this.store.kvGet<WorkProfile[] | null>('profiles', null)
+      const list = Array.isArray(raw) ? WorkProfile.array().parse(raw) : [DEFAULT_PROFILE]
+      const merged = [...list]
+      for (const bp of BUILTIN_PROFILES) {
+        if (!merged.some((p) => p.id === bp.id)) merged.push(structuredClone(bp))
+      }
+      this.store.kvSet('profiles', WorkProfile.array().parse(merged))
+      this.store.kvSet(BUILTIN_SEED_KEY, true)
+    } catch {
+      try { this.store.kvSet(BUILTIN_SEED_KEY, true) } catch { /* 忽略 */ }
+    }
+  }
+
+  /** 显式恢复缺失的内置工作模式（不覆盖用户已有的同名模式） */
+  ensureBuiltinProfiles(): WorkProfile[] {
+    const cur = this.profiles
+    const next = [...cur]
+    for (const bp of BUILTIN_PROFILES) {
+      if (!next.some((p) => p.id === bp.id)) next.push(structuredClone(bp))
+    }
+    if (next.length !== cur.length) this.saveProfiles(next)
+    return this.profiles
+  }
+
   get profiles(): WorkProfile[] {
     return this.cached('profiles', () => {
       const list = WorkProfile.array().parse(this.store.kvGet('profiles', [DEFAULT_PROFILE]))
-      return list.length ? list : [DEFAULT_PROFILE]
+      const effective = list.length ? list : [DEFAULT_PROFILE]
+      // 启用了 subagent 的工作模式自动具备子代理列表/监视/控制能力（旧配置无需手动补勾）
+      return effective.map((p) => {
+        if (!p.tools.includes('subagent') && !p.tools.includes('*')) return p
+        const extra = ['list_agents', 'agent_output', 'agent_control'].filter((t) => !p.tools.includes(t))
+        return extra.length ? { ...p, tools: [...p.tools, ...extra] } : p
+      })
     })
   }
   saveProfiles(list: WorkProfile[]) {
-    this.store.kvSet('profiles', WorkProfile.array().parse(list))
+    const ids = new Set<string>()
+    for (const p of list) {
+      if (!p.id || !p.id.trim()) throw new Error('工作模式 id 不能为空')
+      if (ids.has(p.id)) throw new Error(`工作模式 id 重复: ${p.id}`)
+      ids.add(p.id)
+    }
+    const parsed = WorkProfile.array().parse(list)
+    this.store.kvSet('profiles', parsed)
     this.cache.delete('profiles')
   }
   profile(id: string): WorkProfile | null { return this.profiles.find((p) => p.id === id) ?? null }
@@ -69,9 +121,25 @@ export class Config {
     this.store.kvSet(key, prev * 0.7 + ratio * 0.3)
   }
 
+  /** 基础 provider：profile.providerId 为空时回退到首个已配置 provider；显式指定的 provider 不存在则不静默换模型 */
+  baseProviderForProfile(profile: WorkProfile): ProviderProfile | null {
+    return profile.providerId ? this.provider(profile.providerId) : (this.providers[0] ?? null)
+  }
+
   /** 解析工作模式使用的 provider：应用用户自定义档位（model / thinking / maxTokens 覆盖） */
   providerForProfile(profile: WorkProfile): ProviderProfile | null {
-    const provider = this.provider(profile.providerId)
+    const provider = this.baseProviderForProfile(profile)
     return provider ? applyProviderTier(provider, profile.tier) : null
+  }
+
+  providerIdForProfile(profile: WorkProfile): string {
+    return this.baseProviderForProfile(profile)?.id ?? ''
+  }
+
+  /** 按 providerId（缺省首个 Provider）与可选模型名解析实际请求用的 ProviderProfile（合并模型级覆盖） */
+  resolveModelProvider(providerId?: string | null, model?: string | null): ProviderProfile | null {
+    const base = providerId ? this.provider(providerId) : (this.providers[0] ?? null)
+    if (!base) return null
+    return resolveProviderModel(base, model)
   }
 }

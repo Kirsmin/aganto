@@ -1,18 +1,44 @@
 import { z } from 'zod'
 
+export const THINKING_LEVELS = ['off', 'low', 'medium', 'high', 'max'] as const
+export const ThinkingLevel = z.enum(['off', 'low', 'medium', 'high', 'max'])
+export type ThinkingLevel = z.infer<typeof ThinkingLevel>
+export const ThinkingLevelsMap = z.record(z.string(), z.record(z.string(), z.any()))
+
+// 同一 Provider 下的单个模型配置：未填字段继承 Provider 级默认
+export const ModelEntry = z.object({
+  model: z.string(),
+  thinking: ThinkingLevel.optional(),
+  thinkingLevels: ThinkingLevelsMap.optional(),
+  reasoningPassback: z.enum(['always', 'when-tools', 'never']).optional(),
+  supportsTools: z.boolean().optional(),
+  vision: z.boolean().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  defaultMaxTokens: z.number().int().positive().optional(),
+  maxTokensParam: z.string().optional(),
+  extraBody: z.record(z.string(), z.any()).optional(),
+})
+export type ModelEntry = z.infer<typeof ModelEntry>
+
 // ---------- Provider capability profile ----------
 export const ProviderProfile = z.object({
   id: z.string(),
   baseURL: z.string(),
   apiKey: z.string(),
+  // 默认模型名（保持与 model 字段兼容；models 非空时通常为首个模型）
   model: z.string(),
-  // thinking 档位：仅作为用户自定义映射的开关（不内置任何厂商预设/方言判断）
-  thinking: z.enum(['off', 'low', 'medium', 'high', 'max']).default('off'),
+  // 同一 Provider 下管理的模型列表（缺省回退单个 model 字段）
+  models: z.array(ModelEntry).optional(),
+  // thinking 档位：作为用户自定义映射的开关与档位名（不内置厂商预设/方言判断）
+  thinking: ThinkingLevel.default('off'),
+  // 各思考档位独立的请求体附加字段（key: off/low/medium/high/max），优先于 thinkingOn/thinkingOff
+  thinkingLevels: ThinkingLevelsMap.optional(),
   reasoningPassback: z.enum(['always', 'when-tools', 'never']).default('always'),
   supportsTools: z.boolean().default(true),
   // 视觉能力：true 时工具返回的图片以多模态 content parts 发送；false 降级为文本占位
   vision: z.boolean().default(false),
-  cacheUsageFields: z.enum(['deepseek', 'openai', 'none']).default('none'),
+  // 缓存用量统计统一走默认自动识别；保留旧枚举值仅作读取兼容，不再区分 deepseek/openai
+  cacheUsageFields: z.enum(['default', 'deepseek', 'openai', 'none']).default('default'),
   ignoredParams: z.array(z.string()).default([]),
   // API 方言：chat = OpenAI Chat Completions；responses = OpenAI Responses API
   apiStyle: z.enum(['chat', 'responses']).default('chat'),
@@ -20,17 +46,17 @@ export const ProviderProfile = z.object({
   headers: z.record(z.string(), z.string()).optional(),
   query: z.record(z.string(), z.string()).optional(),
   // 用户自定义请求体字段（完全由用户按服务商文档填写；不内置厂商方言预设）：
-  //  - extraBody 始终合并；thinking !== 'off' 时合并 thinkingOn；关闭时合并 thinkingOff
+  //  - extraBody 始终合并；档位映射按 thinkingLevels[level] → 旧 thinkingOn/thinkingOff 顺序回退
   extraBody: z.record(z.string(), z.any()).optional(),
   thinkingOn: z.record(z.string(), z.any()).optional(),
   thinkingOff: z.record(z.string(), z.any()).optional(),
   // 输出上限字段名（聊天默认 max_tokens；Responses 默认 max_output_tokens）
   maxTokensParam: z.string().optional(),
-  // 用户自定义模型档位（可增删；不内置预设）：每个档位可覆盖 model / thinking / maxTokens
+  // 用户自定义模型档位（兼容保留；新配置请直接使用 models 列表）
   tiers: z.array(z.object({
     name: z.string(),
     model: z.string(),
-    thinking: z.enum(['off', 'low', 'medium', 'high', 'max']).optional(),
+    thinking: ThinkingLevel.optional(),
     maxTokens: z.number().int().positive().optional(),
   })).optional(),
   // 上下文窗口（token），用于 UI 占用提示与自动压缩预算
@@ -40,14 +66,52 @@ export const ProviderProfile = z.object({
 })
 export type ProviderProfile = z.infer<typeof ProviderProfile>
 
-// ---------- Profile / 工作模式 ----------
+/** 读取 Provider 的模型列表；旧配置只有单个 model 字段时回退为单元素列表 */
+export function providerModels(p: { model?: string; models?: ModelEntry[] | null }): ModelEntry[] {
+  if (Array.isArray(p.models) && p.models.length) {
+    const list = p.models.filter((m) => m && typeof m.model === 'string' && m.model.trim().length > 0)
+      .map((m) => ({ ...m, model: m.model.trim() }))
+    if (list.length) return list
+  }
+  const single = String(p.model ?? '').trim()
+  return single ? [{ model: single }] : []
+}
+
+/** 将单个模型的覆盖配置合并到 Provider 配置，生成实际请求使用的 ProviderProfile */
+export function applyModelEntry(base: ProviderProfile, entry?: Partial<ModelEntry> | null): ProviderProfile {
+  if (!entry) return { ...base, model: String(base.model ?? '').trim() }
+  const thinkingLevels = { ...(base.thinkingLevels ?? {}), ...(entry.thinkingLevels ?? {}) }
+  const extraBody = { ...(base.extraBody ?? {}), ...(entry.extraBody ?? {}) }
+  return {
+    ...base,
+    model: entry.model?.trim() || base.model,
+    thinking: entry.thinking ?? base.thinking,
+    ...(Object.keys(thinkingLevels).length ? { thinkingLevels } : {}),
+    reasoningPassback: entry.reasoningPassback ?? base.reasoningPassback,
+    supportsTools: entry.supportsTools ?? base.supportsTools,
+    vision: entry.vision ?? base.vision,
+    contextWindow: entry.contextWindow ?? base.contextWindow,
+    defaultMaxTokens: entry.defaultMaxTokens ?? base.defaultMaxTokens,
+    maxTokensParam: entry.maxTokensParam ?? base.maxTokensParam,
+    ...(Object.keys(extraBody).length ? { extraBody } : {}),
+  }
+}
+
+/** 解析 Provider 下指定模型（未指定时取模型列表首个/兼容 model 字段；显式 modelName 不在列表也允许按 Provider 默认参数使用） */
+export function resolveProviderModel(provider: ProviderProfile, modelName?: string | null): ProviderProfile {
+  const models = providerModels(provider)
+  const wanted = String(modelName ?? '').trim() || models[0]?.model || String(provider.model ?? '').trim()
+  const entry = models.find((m) => m.model === wanted) ?? (wanted ? { model: wanted } : undefined)
+  return applyModelEntry(provider, entry)
+}
+
+// ---------- Profile / 工作模式（仅提示词 / 工具 / 环境注入，不携带模型配置；旧字段仅作读取兼容） ----------
 export const WorkProfile = z.object({
   id: z.string(),
   name: z.string(),
   systemPrompt: z.string(),
   tools: z.array(z.string()), // 工具名列表
-  providerId: z.string(),
-  // 可选：使用模型服务上自定义的档位名（见 ProviderProfile.tiers）
+  providerId: z.string().optional(),
   tier: z.string().optional(),
   // 是否注入 AGENTS.md 项目约定文件到系统环境上下文（默认开启，向后兼容）
   injectAgentsMd: z.boolean().default(true),
@@ -69,8 +133,8 @@ export const DEFAULT_SYSTEM_PROMPT = `你是一个高效的编程助手。简洁
 
 export const BUILTIN_TOOL_NAMES = [
   'Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Bash', 'git', 'Delete', 'Move',
-  'TodoWrite', 'expand', 'subagent', 'send_message', 'list_agents',
-  'job_output', 'job_kill', 'web_fetch', 'skill',
+  'TodoWrite', 'expand', 'subagent', 'send_message', 'list_agents', 'agent_output', 'agent_control',
+  'job_output', 'job_kill', 'web_fetch', 'skill', 'ask_user_question',
 ] as const
 
 export const DEFAULT_PROFILE: WorkProfile = {
@@ -82,6 +146,18 @@ export const DEFAULT_PROFILE: WorkProfile = {
   injectAgentsMd: true,
   params: {},
 }
+
+export const EXECUTOR_PROFILE: WorkProfile = {
+  id: 'executor',
+  name: '执行器',
+  systemPrompt: '你是一个高效的助手，简洁直接完成任务。',
+  tools: ['Bash', 'Read', 'Edit', 'git'],
+  providerId: '',
+  injectAgentsMd: false,
+  params: {},
+}
+
+export const BUILTIN_PROFILES: WorkProfile[] = [DEFAULT_PROFILE, EXECUTOR_PROFILE]
 
 // ---------- 敏感清单（op 级判定，可编辑） ----------
 // 旧 kind 'undo-none' 迁移为 'destructive'（不可逆操作）
@@ -152,7 +228,13 @@ export const Settings = z.object({
     reviewerProviderId: z.string().optional(),
   }),
   approvalMemory: z.object({ ttlSec: z.number().min(0).default(1800), maxUses: z.number().int().min(1).default(20) }),
-  subagent: z.object({ maxDepth: z.number().int().min(0).default(1), maxActive: z.number().int().min(1).default(8) }),
+  subagent: z.object({
+    maxDepth: z.number().int().min(0).default(1),
+    maxActive: z.number().int().min(1).default(8),
+    // 子代理独立默认模型：providerId/model 均为空时使用主会话当前模型
+    providerId: z.string().default(''),
+    model: z.string().default(''),
+  }),
   journal: z.object({ retainPerPath: z.number().int().min(1).default(20), ttlDays: z.number().min(0).default(7) }),
   plugin: z.object({ idleKillSec: z.number().min(0).default(300), maxHeapMB: z.number().int().min(64).default(512) }),
   tool: z.object({ deadlineSec: z.number().positive().default(120), parallel: z.number().int().min(1).default(8) }),

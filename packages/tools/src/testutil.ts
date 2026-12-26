@@ -5,7 +5,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach } from 'bun:test'
 import { createHash } from 'node:crypto'
-import type { ToolContext, FsJournalService, FileOpMeta, SubagentService, JobService } from './types.js'
+import type { ToolContext, FsJournalService, FileOpMeta, SubagentService, JobService, WriteEncoding } from './types.js'
+import type { QuestionItem } from '@aganto/schema'
 
 export const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16)
 
@@ -36,11 +37,13 @@ export function makeFsJournal(blobs: Map<string, string>): FsJournalService {
     preBlobRef: pre == null ? null : putBlob(blobs, pre),
   })
   return {
-    async writeFile(p: string, content: string): Promise<FileOpMeta> {
+    async writeFile(p: string, content: string, opts?: { encoding?: WriteEncoding }): Promise<FileOpMeta> {
       const { existed, pre } = await readPre(p)
       await fs.mkdir(path.dirname(p), { recursive: true })
       const tmp = `${p}.tmp-${Math.random().toString(36).slice(2)}`
-      await fs.writeFile(tmp, content)
+      const enc = opts?.encoding ?? 'utf8'
+      const data = enc === 'utf16be' ? swapUtf16LeBe(Buffer.from(content, 'utf16le')) : enc === 'utf16le' ? Buffer.from(content, 'utf16le') : content
+      await fs.writeFile(tmp, data)
       await fs.rename(tmp, p)
       return meta(p, existed, pre, content)
     },
@@ -59,6 +62,14 @@ export function makeFsJournal(blobs: Map<string, string>): FsJournalService {
   }
 }
 
+export function swapUtf16LeBe(buf: Buffer): Buffer {
+  const out = Buffer.from(buf)
+  for (let i = 0; i + 1 < out.length; i += 2) {
+    const t = out[i]; out[i] = out[i + 1]; out[i + 1] = t
+  }
+  return out
+}
+
 export function putBlob(blobs: Map<string, string>, data: string | Uint8Array): string {
   // 字节内容以 base64 存入 stub（真实 Store 按原始字节 CAS）
   const s = typeof data === 'string' ? data : Buffer.from(data).toString('base64')
@@ -74,7 +85,12 @@ export interface StubState {
   created: Array<{ description: string; prompt: string; name?: string; mode: string; background: boolean }>
   sent: Array<{ to: string; text: string }>
   agentRows: ReturnType<SubagentService['list']>
+  inspectResult?: import('./types.js').AgentInspectResult
   settleResult: { stopReason: string; finalText: string }
+  planRequests: string[]
+  planDecision: { decision: 'approve' | 'reject'; feedback?: string }
+  questionRequests: QuestionItem[][]
+  questionDecision: { outcome: 'answered' | 'dismissed'; answers?: Record<string, string> }
 }
 
 export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ctx: ToolContext; stub: StubState } {
@@ -86,6 +102,10 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
     sent: [],
     agentRows: [],
     settleResult: { stopReason: 'stop', finalText: 'child final text' },
+    planRequests: [],
+    planDecision: { decision: 'approve' },
+    questionRequests: [],
+    questionDecision: { outcome: 'dismissed' },
   }
   const subagents: SubagentService = {
     async create(req) {
@@ -101,6 +121,24 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
     },
     list(_scope) {
       return stub.agentRows
+    },
+    inspect(_agentKey, _limit) {
+      if (stub.inspectResult) return stub.inspectResult
+      const row = stub.agentRows[0]
+      return {
+        id: row?.id ?? 'child_1', name: row?.name ?? 'agent-1', label: row?.label ?? '', status: row?.status ?? 'idle', mode: row?.mode ?? 'spawn',
+        finalText: stub.settleResult.finalText, recent: [], createdAt: 1, lastEventTs: 2,
+        usage: { inputTokens: 10, outputTokens: 5, cacheHitTokens: 0, cacheMissTokens: 10 },
+      }
+    },
+    async wait(_agentKey, _timeoutMs, _sig) {
+      return this.inspect!(_agentKey)
+    },
+    async interrupt(agentKey, _level, _message) {
+      return { id: agentKey, name: agentKey, wasRunning: true }
+    },
+    retire(agentKey, _reason) {
+      return { id: agentKey, name: agentKey }
     },
   }
   const jobs: JobService = {
@@ -142,6 +180,16 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
       hasRead: (p) => stub.readSet.has(p),
       subagents,
       jobs,
+      interaction: {
+        async presentPlan(plan) {
+          stub.planRequests.push(plan)
+          return stub.planDecision
+        },
+        async askQuestion(questions) {
+          stub.questionRequests.push(questions)
+          return stub.questionDecision
+        },
+      },
     },
     ...overrides,
   }

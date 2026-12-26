@@ -10,6 +10,8 @@ const only = process.env.E2E_ONLY || ''
 const scenarios = [
   { tag: 'smoke', port: 7990, script: 'ui-e2e-smoke.cjs' },
   { tag: 'deep', port: 7991, script: 'ui-e2e-deep.cjs' },
+  { tag: 'plan', port: 7992, script: 'ui-e2e-plan.cjs' },
+  { tag: 'models', port: 7993, script: 'ui-e2e-models-fonts.cjs' },
 ].filter((s) => !only || s.tag === only)
 
 function startServer(tag, port) {
@@ -31,9 +33,12 @@ function startServer(tag, port) {
   })
 }
 
-function runScript(script, url) {
+function runScript(script, url, base) {
   return new Promise((resolve) => {
-    const c = spawn(process.execPath, [path.join(root, 'scripts', script), url], { cwd: root, stdio: 'inherit', env: process.env })
+    const c = spawn(process.execPath, [path.join(root, 'scripts', script), url], {
+      cwd: root, stdio: 'inherit',
+      env: { ...process.env, WORKSPACE_DIR: path.join(base, 'ws'), SCENARIO_BASE: base },
+    })
     c.on('exit', (code) => resolve(code ?? 1))
   })
 }
@@ -43,7 +48,7 @@ function runScript(script, url) {
   for (const s of scenarios) {
     const server = await startServer(s.tag, s.port)
     let code = 1
-    try { code = await runScript(s.script, server.url) }
+    try { code = await runScript(s.script, server.url, server.base) }
     finally {
       try { server.child.kill('SIGTERM') } catch {}
       try { fs.rmSync(server.base, { recursive: true, force: true }) } catch {}

@@ -4,12 +4,13 @@ import { ToolParams, TOOL_VERSION } from '@aganto/schema'
 import type { z } from 'zod'
 import type { ToolDef, ToolContext, ToolResultValue } from './types.js'
 import { absPath, errResult, contentHash } from './util.js'
+import { decodeTextBytes, renderLineForRead } from './text-codec.js'
 
 type Args = z.infer<typeof ToolParams.Read>
 
-const MAX_OUT_CHARS = 26_000 // 单页模型可见字符上限（保证整页完整进入上下文，不被 Host 截断）
-const DEFAULT_LIMIT = 2000 // 行
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024 // 8MB：超过则拒绝（base64 后更大，防撑爆请求）
+const MAX_OUT_CHARS = 26_000
+const DEFAULT_LIMIT = 2000
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 const IMAGE_MEDIA_TYPES: Record<string, 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
@@ -18,7 +19,7 @@ const IMAGE_MEDIA_TYPES: Record<string, 'image/png' | 'image/jpeg' | 'image/webp
 export const readTool: ToolDef = {
   name: 'Read',
   description:
-    'Read a UTF-8 text file and return line-numbered content (`     1→line` style). Accepts absolute paths or paths relative to the session cwd. Defaults to 2000 lines, but each page is capped at ~26k characters so the full returned page always fits in the model context; the PARTIAL footer reports the exact lines shown, the real total line count, and the next offset. Over-long single lines are truncated with an expand(ref, char_offset) continuation. Image files (png/jpg/jpeg/webp/gif, max 8MB) are returned as viewable images when the model supports vision, otherwise as a text placeholder.',
+    'Read a UTF-8 or UTF-16 text file and return line-numbered content (`     1→line` style). Accepts absolute paths or paths relative to the session cwd. offset (default 1) may be negative to read from the end (-100 = last 100 lines); char_offset (0-based, forward reads only) resumes within the first line for very long lines. Defaults to 2000 lines capped at ~26k chars; [PARTIAL] and [LINE TRUNCATED] footers give exact Read continuation arguments. Images (png/jpg/jpeg/webp/gif, max 8MB) are returned as viewable images when vision is supported, otherwise a placeholder.',
   params: ToolParams.Read,
   version: TOOL_VERSION,
   readonly: true,
@@ -31,13 +32,20 @@ export const readTool: ToolDef = {
   },
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     const p = absPath(ctx, argv.file_path)
+    let st
+    try {
+      st = await fs.stat(p)
+    } catch {
+      return errResult(`File not found or unreadable: ${p}`)
+    }
+    if (st.isDirectory()) return errResult(`Read failed: path is a directory, not a file: ${p}. List it with Bash ls or search with Glob.`)
+    if (!st.isFile()) return errResult(`Read failed: not a regular file: ${p}`)
     let raw: Buffer
     try {
       raw = await fs.readFile(p)
     } catch {
       return errResult(`File not found or unreadable: ${p}`)
     }
-    // 图片：按扩展名识别，字节走 blob CAS，结果只带引用与元信息
     const mediaType = IMAGE_MEDIA_TYPES[path.extname(p).toLowerCase()]
     if (mediaType) {
       if (raw.length > MAX_IMAGE_BYTES) {
@@ -47,48 +55,69 @@ export const readTool: ToolDef = {
       ctx.services.markRead(p)
       return { content: { kind: 'image', blobRef, mediaType, size: raw.length, path: p } }
     }
-    const text = raw.toString('utf8')
-    const allLines = text.split('\n')
+    const dec = decodeTextBytes(new Uint8Array(raw))
+    if (!dec.ok) return errResult(`Read failed on ${p}: ${dec.error}`)
+    const fmt = dec.fmt
+    const allLines = fmt.viewText.split('\n')
     if (allLines.length > 0 && allLines[allLines.length - 1] === '') allLines.pop()
     const total = allLines.length
-    const offset = Math.max(1, argv.offset ?? 1)
-    const limit = argv.limit ?? DEFAULT_LIMIT
-    if (offset > total && total > 0) {
-      return errResult(`Read failed: offset ${offset} exceeds total lines ${total} in ${p} (file has ${raw.length} bytes). Use offset between 1 and ${total}.`)
+    const rawOffset = argv.offset ?? 1
+    if (total === 0) {
+      ctx.services.markRead(p, contentHash(fmt.rawText))
+      return { content: `[EMPTY] 0 lines (${raw.length} bytes): ${p}` }
     }
+    if (argv.char_offset !== undefined && rawOffset < 0) {
+      return errResult('Read failed: char_offset is only supported for forward reads (positive offset).')
+    }
+    let offset = rawOffset
+    let limit = argv.limit ?? DEFAULT_LIMIT
+    if (rawOffset < 0) {
+      const tailCount = Math.abs(rawOffset)
+      offset = Math.max(1, total - tailCount + 1)
+      if (argv.limit === undefined) limit = tailCount
+    }
+    limit = Math.max(1, limit)
+    if (offset > total) {
+      return errResult(`Read failed: offset ${rawOffset} exceeds total lines ${total} in ${p} (file has ${raw.length} bytes). Use offset between 1 and ${total} or negative tail offset.`)
+    }
+
     const outLines: string[] = []
     let chars = 0
     let shownEnd = offset - 1
-    let truncatedLine: { lineNo: number; blobRef: string; totalChars: number; shownChars: number } | null = null
+    let nextCharOffset: number | null = null
     const last = Math.min(total, offset - 1 + limit)
+    const firstCharOffset = argv.char_offset ?? 0
+
     for (let i = offset - 1; i < last; i++) {
-      const numbered = `${String(i + 1).padStart(6)}→${allLines[i]}`
-      if (chars + numbered.length + 1 > MAX_OUT_CHARS) {
-        if (outLines.length === 0) {
-          // 单行本身就超过模型单页上限：给出按字符的精确续读入口
-          const prefix = `${String(i + 1).padStart(6)}→`
-          const avail = Math.max(1000, MAX_OUT_CHARS - prefix.length)
-          const line = allLines[i]
-          const blobRef = await ctx.services.blobPut(line)
-          outLines.push(prefix + line.slice(0, avail))
-          chars = MAX_OUT_CHARS
-          shownEnd = i + 1
-          truncatedLine = { lineNo: i + 1, blobRef, totalChars: line.length, shownChars: avail }
-        }
-        break
+      const lineNo = i + 1
+      const fullText = renderLineForRead(allLines[i], fmt.lineEnding)
+      const charStart = i === offset - 1 ? Math.min(firstCharOffset, fullText.length) : 0
+      const piece = fullText.slice(charStart)
+      const prefix = `${String(lineNo).padStart(6)}→`
+      if (chars + prefix.length + piece.length + 1 <= MAX_OUT_CHARS) {
+        outLines.push(prefix + piece)
+        chars += prefix.length + piece.length + 1
+        shownEnd = i + 1
+        continue
       }
-      outLines.push(numbered)
-      chars += numbered.length + 1
-      shownEnd = i + 1
+      if (outLines.length === 0) {
+        const avail = Math.max(1000, MAX_OUT_CHARS - prefix.length - 400)
+        outLines.push(prefix + piece.slice(0, avail))
+        chars = MAX_OUT_CHARS - 400
+        shownEnd = i + 1
+        if (charStart + avail < fullText.length) nextCharOffset = charStart + avail
+      }
+      break
     }
+
+    const mixedNote = fmt.lineEnding === 'mixed' ? ' (mixed line endings: CR shown as literal \\r; use actual \\r escapes in Edit)' : ''
     let out = outLines.join('\n')
-    if (truncatedLine) {
-      out += `\n[LINE TRUNCATED] line ${truncatedLine.lineNo} has ${truncatedLine.totalChars} chars; showing first ${truncatedLine.shownChars}. Continue with expand({ref:"${truncatedLine.blobRef}", char_offset:${truncatedLine.shownChars}, char_limit:20000}).`
+    if (nextCharOffset !== null) {
+      out += `\n[LINE TRUNCATED] line ${offset} continues at char ${nextCharOffset}${mixedNote}. Next: Read offset=${offset}, char_offset=${nextCharOffset}, limit=1`
+    } else if (shownEnd < total) {
+      out += `\n[PARTIAL] showing lines ${offset}-${shownEnd} of ${total} (${raw.length} bytes)${mixedNote}. Next: Read offset=${shownEnd + 1}, limit=${limit}.`
     }
-    if (shownEnd < total) {
-      out += `\n[PARTIAL] showing lines ${offset}-${shownEnd} of ${total} (${raw.length} bytes). Next: Read offset=${shownEnd + 1}, limit=${limit}.`
-    }
-    ctx.services.markRead(p, contentHash(text))
+    ctx.services.markRead(p, contentHash(fmt.rawText))
     return { content: out }
   },
 }

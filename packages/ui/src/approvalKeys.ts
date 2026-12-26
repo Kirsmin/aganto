@@ -82,3 +82,13 @@ export function approvalKeyAction(i: ApprovalKeyInput): ApprovalKeyAction {
   if (i.key === 'Escape' && plain) return 'reject'
   return 'none'
 }
+
+export type PlanKeyAction = 'approve' | 'reject' | 'none'
+
+/** 计划卡片键盘映射：复用审批防误触规则；Ctrl/⌘+Enter 不触发「记住」语义（忽略） */
+export function planKeyAction(i: ApprovalKeyInput): PlanKeyAction {
+  const a = approvalKeyAction(i)
+  if (a === 'approve') return 'approve'
+  if (a === 'reject') return 'reject'
+  return 'none'
+}

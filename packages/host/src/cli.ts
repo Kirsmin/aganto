@@ -107,7 +107,7 @@ export async function runHeadless(opts: RunCliOptions): Promise<number> {
     prompt = String(prompt ?? '').trim()
     if (!prompt) { err('错误：缺少任务文本（使用 -p TEXT 或从 stdin 输入）'); return 2 }
 
-    host = new Host({ dataDir })
+    host = new Host({ dataDir, interactive: false })
     const projectPath = path.resolve(opts.project ?? process.cwd())
     if (!fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) {
       err(`错误：项目目录不存在：${projectPath}`); return 2
@@ -126,8 +126,8 @@ export async function runHeadless(opts: RunCliOptions): Promise<number> {
     const profiles = host.config.profiles
     const profile = opts.profileId ? host.config.profile(opts.profileId) : profiles[0]
     if (!profile) { err(`错误：未知工作模式 ${opts.profileId ?? '(默认)'}`); return 2 }
-    const provider = opts.providerId ? host.config.provider(opts.providerId) : host.config.providerForProfile(profile)
-    if (!provider) { err(`错误：未配置模型服务（providerId=${(opts.providerId ?? profile.providerId) || '(空)'}），请先在设置页配置`); return 2 }
+    const provider = host.config.resolveModelProvider(opts.providerId)
+    if (!provider) { err(`错误：未配置模型服务（providerId=${(opts.providerId ?? '') || '(默认首项)'}），请先在设置页配置`); return 2 }
 
     const session: SessionHeader = {
       id: newId('s'), projectId: project.id, cwd: project.path, parentSession: null, origin: 'user',

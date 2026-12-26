@@ -155,9 +155,6 @@ export const API_STYLE_OPTIONS = [
 export const PASSBACK_OPTIONS = [
   { id: 'always', label: '始终回传' }, { id: 'when-tools', label: '仅工具调用时' }, { id: 'never', label: '不回传' },
 ]
-export const CACHE_OPTIONS = [
-  { id: 'none', label: '自动识别' }, { id: 'deepseek', label: 'DeepSeek 格式' }, { id: 'openai', label: 'OpenAI 格式' },
-]
 export const TIMEOUT_OPTIONS = [
   { id: 'wait', label: '继续等待确认' }, { id: 'execute', label: '直接执行' }, { id: 'reviewer', label: '交由辅助模型审核' },
 ]
@@ -260,30 +257,33 @@ export function fmtRelative(ts: number | undefined | null, now = Date.now()): st
 
 // ---------- 工具说明（设置页工具开关用） ----------
 export const TOOL_HINTS: Record<string, string> = {
-  Read: '读取文件内容（可按行区间）',
-  Edit: '精确匹配替换文件内容',
+  Read: '读取文件内容（支持负行号读尾部与字符续读）',
+  Edit: '精确匹配替换文件内容（保留 CRLF/BOM）',
   MultiEdit: '一次原子写入多处替换',
   Write: '写入或覆盖文件',
   Glob: '按通配符查找文件',
   Grep: '按正则搜索文件内容',
-  Bash: '执行 shell 命令（项目内免审）',
+  Bash: '执行 shell 命令（只读命令免审；写操作按权限门与沙箱规则）',
   git: 'git 操作（status/diff/commit/push 等）',
   Delete: '删除文件（不可逆，需确认）',
   Move: '移动或重命名文件',
   TodoWrite: '维护任务清单',
   expand: '读取被截断的完整结果',
-  subagent: '派生子代理执行子任务',
-  send_message: '给子代理发送消息',
-  list_agents: '查看子代理列表',
+  subagent: '派生子代理执行子任务（可独立指定模型）',
+  send_message: '给子代理发送消息或新指令',
+  list_agents: '查看子代理列表、状态与最新活动',
+  agent_output: '查看子代理进度、工具活动与结果（可等待完成）',
+  agent_control: '中断子代理当前执行或退役子代理',
   job_output: '读取后台任务输出',
   job_kill: '终止后台任务',
   web_fetch: '抓取公开网页文本',
   skill: '按名称加载可用技能（SKILL.md）完整说明',
+  ask_user_question: '向用户发起结构化选项提问并等待回答（完全自动档自动禁用）',
 }
 
 export const TOOL_GROUPS: Array<{ label: string; tools: string[] }> = [
   { label: '文件', tools: ['Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Delete', 'Move'] },
   { label: '执行', tools: ['Bash', 'git', 'job_output', 'job_kill'] },
-  { label: '协作', tools: ['TodoWrite', 'subagent', 'send_message', 'list_agents'] },
+  { label: '协作', tools: ['TodoWrite', 'subagent', 'send_message', 'list_agents', 'agent_output', 'agent_control', 'ask_user_question'] },
   { label: '其他', tools: ['expand', 'web_fetch', 'skill'] },
 ]

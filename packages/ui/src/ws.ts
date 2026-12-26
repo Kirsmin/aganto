@@ -110,6 +110,19 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
       if (evs.some((e: any) => String(e?.t || '').startsWith('subagent/'))) {
         window.dispatchEvent(new Event('aganto:agents-changed'))
       }
+      for (const e of evs) {
+        if (e?.t !== 'session.config') continue
+        const p = e.payload || {}
+        const s = store.allSessions.find(x => x.id === e.sessionId)
+        if (s) {
+          if (typeof p.profileId === 'string') s.profileId = p.profileId
+          if (typeof p.cwd === 'string') s.cwd = p.cwd
+        }
+        if (store.session && store.session.id === e.sessionId) {
+          if (typeof p.profileId === 'string') store.session.profileId = p.profileId
+          if (typeof p.cwd === 'string') store.session.cwd = p.cwd
+        }
+      }
       if (evs.some((e: any) => e.t === 'run.finished' || e.t === 'run.started' || e.t === 'user.msg' || e.t === 'session.fork' || e.t === 'llm.response')) {
         window.dispatchEvent(new Event('aganto:sessions-changed'))
       }
@@ -162,10 +175,18 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
       if (s) {
         if (typeof msg.name === 'string') s.name = msg.name
         if (msg.retiredAt !== undefined) s.retiredAt = msg.retiredAt
+        if (typeof msg.profileId === 'string') s.profileId = msg.profileId
+        if (typeof msg.cwd === 'string') s.cwd = msg.cwd
+        if (typeof msg.modelProviderId === 'string') s.modelProviderId = msg.modelProviderId
+        if (typeof msg.modelName === 'string') s.modelName = msg.modelName
       }
       if (store.sessionId === sid && store.session) {
         if (typeof msg.name === 'string') store.session.name = msg.name
         if (msg.retiredAt !== undefined) store.session.retiredAt = msg.retiredAt
+        if (typeof msg.profileId === 'string') store.session.profileId = msg.profileId
+        if (typeof msg.cwd === 'string') store.session.cwd = msg.cwd
+        if (typeof msg.modelProviderId === 'string') store.session.modelProviderId = msg.modelProviderId
+        if (typeof msg.modelName === 'string') store.session.modelName = msg.modelName
       }
       window.dispatchEvent(new Event('aganto:sessions-changed'))
       break

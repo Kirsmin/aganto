@@ -3,8 +3,10 @@ import { sessionTitle } from './utils'
 import type { TimelineItem } from './turns'
 import { buildTurnsCached, invalidateTurnsCache } from './turnsCache'
 import { derivePendingApprovals, deriveReviewerFailures, type ApprovalView } from './approvals'
+import { derivePlanState, derivePendingQuestion, type PendingPlanItem, type PendingQuestionItem } from './planState'
 import { resolveAgentStatus } from './agentStatus'
 import type { ToolPair } from './toolsMeta'
+import type { ModelSelection } from './modelOptions'
 import type {
   Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
   QueueItem, PermissionMode, SessionHeader,
@@ -62,8 +64,17 @@ export const store = reactive({
   // usage
   projectUsage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, byModel: [] as any[] },
   ctxTokens: 0,
+  ctxWindow: 0,
   usageBase: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 } as UsageSum,
   usageSeq: 0,
+
+  // 计划模式 / 结构化提问（服务端全量投影基准 + 其后增量事件）
+  planModeBase: { enabled: false, seq: 0 } as { enabled: boolean; seq: number },
+  serverPendingPlan: null as PendingPlanItem | null,
+  serverPendingQuestion: null as PendingQuestionItem | null,
+  draftPlanMode: false,
+  modelSelectionBySession: {} as Record<string, ModelSelection>,
+  settingsTab: '',
 
   // streaming deltas
   delta: { text: '', reasoning: '', toolArgs: {}, active: false } as DeltaState,
@@ -199,6 +210,15 @@ export const pendingApproval = computed<ApprovalView | null>(() => pendingApprov
 export const approvalQueueTotal = computed<number>(() => pendingApprovals.value.length)
 // approvalId → 审核失败原因（后端 approval.reviewer_failed）
 export const approvalReviewFailures = computed<Map<string, string>>(() => deriveReviewerFailures(store.events))
+
+export const planDerived = computed(() => derivePlanState(store.events, {
+  planMode: store.planModeBase.enabled, pendingPlan: store.serverPendingPlan, baseSeq: store.planModeBase.seq,
+}))
+export const planModeActive = computed<boolean>(() => planDerived.value.planMode)
+export const pendingPlan = computed<PendingPlanItem | null>(() => planDerived.value.pendingPlan)
+export const pendingQuestion = computed<PendingQuestionItem | null>(() => derivePendingQuestion(store.events, {
+  pendingQuestion: store.serverPendingQuestion, baseSeq: store.planModeBase.seq,
+}))
 
 // ---------- 派生：会话用量（服务端全量基线 + 水位之后增量，避免 tail 分页漏算早期用量） ----------
 export const sessionUsage = computed<UsageSum>(() => {

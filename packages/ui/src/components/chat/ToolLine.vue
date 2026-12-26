@@ -10,6 +10,7 @@ import {
   diffRowsStats, toolResultText, toolImage, toolBlobRef, toolErrorText, type DiffRow,
 } from '../../toolsMeta'
 import Icon from '../Icon.vue'
+import Markdown from '../Markdown.vue'
 import Spinner from '../ui/Spinner.vue'
 import StatusDot from '../ui/StatusDot.vue'
 
@@ -34,6 +35,19 @@ const isBash = computed(() => name.value === 'Bash')
 const isTodo = computed(() => name.value === 'TodoWrite')
 const isRead = computed(() => name.value === 'Read')
 const isDiffTool = computed(() => canToolDiff(name.value))
+const isPresentPlan = computed(() => name.value === 'present_plan')
+const isAskQuestion = computed(() => name.value === 'ask_user_question')
+const bashDiffOpen = ref(false)
+const bashDiffRows = computed<DiffRow[]>(() => parseUnifiedDiff(diffs.value || '', { withFileHeaders: true }))
+const bashDiffStats = computed(() => bashDiffOpen.value ? diffRowsStats(bashDiffRows.value.filter(r => r.type !== 'meta')) : null)
+async function toggleBashDiff() {
+  bashDiffOpen.value = !bashDiffOpen.value
+  if (bashDiffOpen.value && diffs.value == null) {
+    const sid = store.sessionId
+    if (!sid) return
+    try { const r = await api.diff(sid, t.value.callId); diffs.value = r?.diff ?? '' } catch { diffs.value = '' }
+  }
+}
 const filePath = computed(() => filePathOf(argv.value))
 const fileName = computed(() => (filePath.value ? baseName(filePath.value) : ''))
 const command = computed(() => String(argv.value.command ?? '').trim())
@@ -72,7 +86,7 @@ const stats = computed(() => {
 
 const chips = computed(() => toolChips(name.value, t.value, stats.value, loadedBlob.value))
 const summary = computed(() => {
-  if (isBash.value || isDiffTool.value || isRead.value || isTodo.value) return ''
+  if (isBash.value || isDiffTool.value || isRead.value || isTodo.value || isPresentPlan.value || isAskQuestion.value) return ''
   return argSummary(name.value, argv.value)
 })
 const range = computed(() => (isRead.value ? readRange(argv.value) : ''))
@@ -97,7 +111,7 @@ const todoChip = computed(() => {
 
 // 通用工具的关键参数（避免大段 JSON）
 const genericFields = computed<Array<{ k: string; v: string }>>(() => {
-  if (isBash.value || isDiffTool.value || isRead.value || isTodo.value || name.value === 'Grep' || name.value === 'Glob') return []
+  if (isBash.value || isDiffTool.value || isRead.value || isTodo.value || isPresentPlan.value || isAskQuestion.value || name.value === 'Grep' || name.value === 'Glob') return []
   const a = argv.value
   if (!a || typeof a !== 'object' || Array.isArray(a)) return []
   const skip = new Set(['todos', 'edits', 'content', 'old_string', 'new_string'])
@@ -113,7 +127,9 @@ const genericFields = computed<Array<{ k: string; v: string }>>(() => {
 })
 
 const canExpand = computed(() => {
-  if (isBash.value) return !!command.value || !!resultText.value || isRunning.value || !!errorText.value
+  if (isPresentPlan.value) return !!String(argv.value.plan ?? '').trim() || !!resultText.value || !!errorText.value
+  if (isAskQuestion.value) return (Array.isArray(argv.value.questions) && argv.value.questions.length > 0) || !!resultText.value
+  if (isBash.value) return true
   if (isTodo.value) return todosList.value.length > 0
   if (isRead.value) return !!image.value || !!resultText.value || isRunning.value || !!errorText.value
   if (isDiffTool.value) return diffRows.value.length > 0 || !!resultText.value || isRunning.value || !!errorText.value
@@ -158,9 +174,12 @@ async function copyText(text: string) {
 
 const copyContent = computed(() => {
   if (isBash.value) return command.value
-  if (diffRows.value.length) return diffRows.value.map(r => (r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' ') + r.text).join('\n')
+  const nonMeta = diffRows.value.filter(r => r.type !== 'meta')
+  if (nonMeta.length) return nonMeta.map(r => (r.type === 'add' ? '+' : r.type === 'del' ? '-' : ' ') + r.text).join('\n')
   return resultText.value || JSON.stringify(argv.value, null, 2)
 })
+
+const questionItems = computed<any[]>(() => (isAskQuestion.value && Array.isArray(argv.value.questions)) ? argv.value.questions : [])
 
 const statusLabel = computed(() => {
   if (status.value === 'error') return t.value.finished?.payload?.outcome === 'indeterminate' ? '结果待确认' : '失败'
@@ -184,6 +203,9 @@ const statusLabel = computed(() => {
           </template>
           <template v-else-if="isTodo">
             <span class="tl-dim">{{ argSummary('TodoWrite', argv) }}</span>
+          </template>
+          <template v-else-if="isPresentPlan || isAskQuestion">
+            <span class="tl-dim" :title="argSummary(name, argv)">{{ argSummary(name, argv) }}</span>
           </template>
           <template v-else-if="(isRead || isDiffTool) && fileName">
             <span class="tl-file" :title="filePath">{{ fileName }}</span>
@@ -217,7 +239,7 @@ const statusLabel = computed(() => {
     <div v-if="canExpand" class="tl-body" :class="{ open }" :inert="!open">
       <div class="tl-body-inner">
         <div class="tl-body-content">
-          <!-- Bash：命令井 + 输出井 -->
+          <!-- Bash：命令井 + 输出井 + 可选文件变更 diff -->
           <div v-if="isBash" class="bash-boxes">
             <div v-if="command" class="tp flush compact">
               <div class="tp-head">
@@ -233,6 +255,43 @@ const statusLabel = computed(() => {
               <div v-else-if="isRunning" class="op-empty">等待输出…</div>
               <pre v-if="errorText" class="op op-err">{{ errorText }}</pre>
             </div>
+            <div class="bash-diff-wrap">
+              <button class="lnk bash-diff-btn" type="button" :aria-expanded="bashDiffOpen" @click.stop="toggleBashDiff">
+                {{ bashDiffOpen ? '收起文件变更' : '查看文件变更' }}
+              </button>
+              <span v-if="bashDiffStats && (bashDiffStats.added || bashDiffStats.removed)" class="bash-diff-stats">
+                <span class="tl-add">+{{ bashDiffStats.added }}</span>
+                <span class="tl-del">−{{ bashDiffStats.removed }}</span>
+              </span>
+            </div>
+            <div v-if="bashDiffOpen" class="tp flush bash-diff-box">
+              <div v-if="bashDiffRows.length" class="diff-view">
+                <div v-for="(r, i) in bashDiffRows" :key="i" class="diff-row" :class="[{ 'row-add': r.type === 'add', 'row-del': r.type === 'del', 'row-hunk': r.type === 'hunk' }, r.type === 'meta' ? 'row-meta' : '']">
+                  <span class="diff-sign">{{ r.type === 'meta' ? '' : r.type === 'add' ? '+' : r.type === 'del' ? '−' : ' ' }}</span>
+                  <span class="diff-text" :class="{ 'meta-file-text': r.type === 'meta' }">{{ r.type === 'meta' ? r.text.replace(/^diff --git /, '') : r.text }}</span>
+                </div>
+              </div>
+              <div v-else class="diff-empty">本次命令没有可展示的工作区文件变更</div>
+            </div>
+          </div>
+
+          <!-- present_plan：呈递的计划正文 -->
+          <div v-else-if="isPresentPlan" class="tp plan-well">
+            <Markdown :text="String(argv.plan ?? '')" />
+            <pre v-if="errorText" class="op op-err">{{ errorText }}</pre>
+            <pre v-else-if="resultText" class="op">{{ resultText }}</pre>
+          </div>
+
+          <!-- ask_user_question：问题与选项清单 -->
+          <div v-else-if="isAskQuestion" class="tp ask-well">
+            <div v-for="(q, qi) in questionItems" :key="qi" class="ask-q">
+              <div class="ask-q-title">{{ q.question }}</div>
+              <div class="ask-q-opts">
+                <span v-for="o in (q.options || [])" :key="o.label" class="tag">{{ o.label }}</span>
+              </div>
+            </div>
+            <pre v-if="resultText" class="op">{{ resultText }}</pre>
+            <pre v-if="errorText" class="op op-err">{{ errorText }}</pre>
           </div>
 
           <!-- TodoWrite：直接渲染清单 -->
@@ -262,9 +321,9 @@ const statusLabel = computed(() => {
               </button>
             </div>
             <div v-if="diffRows.length" class="diff-view">
-              <div v-for="(r, i) in diffRows" :key="i" class="diff-row" :class="{ 'row-add': r.type === 'add', 'row-del': r.type === 'del', 'row-hunk': r.type === 'hunk' }">
-                <span class="diff-sign">{{ r.type === 'add' ? '+' : r.type === 'del' ? '−' : ' ' }}</span>
-                <span class="diff-text">{{ r.text }}</span>
+              <div v-for="(r, i) in diffRows" :key="i" class="diff-row" :class="[{ 'row-add': r.type === 'add', 'row-del': r.type === 'del', 'row-hunk': r.type === 'hunk' }, r.type === 'meta' ? 'row-meta' : '']">
+                <span class="diff-sign">{{ r.type === 'meta' ? '' : r.type === 'add' ? '+' : r.type === 'del' ? '−' : ' ' }}</span>
+                <span class="diff-text" :class="{ 'meta-file-text': r.type === 'meta' }">{{ r.text }}</span>
               </div>
             </div>
             <div v-else-if="diffLoading" class="diff-empty">正在加载变更…</div>
@@ -375,6 +434,16 @@ const statusLabel = computed(() => {
 
 .bash-boxes { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .bash-cmd { padding: 0 var(--space-3) var(--space-2); max-height: calc(8 * 1.6em); color: var(--color-text); }
+.bash-diff-wrap { display: flex; align-items: center; gap: var(--space-3); }
+.bash-diff-btn { font-size: var(--text-xs); }
+.bash-diff-stats { display: inline-flex; gap: var(--space-1-5); font-family: var(--font-mono); font-size: var(--text-xs); }
+.row-meta { background: var(--color-surface-sunken); border-top: var(--p-hairline) solid var(--color-subtle); }
+.meta-file-text { font-weight: var(--weight-medium); color: var(--color-text-muted); font-size: var(--text-2xs); }
+.plan-well { gap: var(--space-2); font-size: var(--content-font-size); }
+.ask-well { gap: var(--space-2); }
+.ask-q { display: flex; flex-direction: column; gap: var(--space-1-5); }
+.ask-q-title { font-size: var(--text-sm); color: var(--color-text); font-weight: var(--weight-medium); }
+.ask-q-opts { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 
 .tp-body, .tp > .op { min-width: 0; }
 

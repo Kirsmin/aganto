@@ -3,7 +3,7 @@ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from
 import { store, sessionTree, findProfile, toast } from '../store'
 import {
   openSession, startNewSession, retireSession, restoreSession, deleteSession,
-  renameSession, selectProject, setProfile,
+  renameSession, selectProject, setProfile, openSettings,
 } from '../actions'
 import { api } from '../api'
 import { sessionTitle, fmtRelative } from '../utils'
@@ -500,7 +500,7 @@ onUnmounted(() => {
           </button>
           <div v-if="!store.profiles.length" class="menu-empty">暂无工作模式，请先在设置中创建</div>
           <div class="menu-sep"></div>
-          <button type="button" class="menu-item" @click="openPop = ''; store.modal = 'settings'">
+          <button type="button" class="menu-item" @click="openPop = ''; openSettings('profiles')">
             <Icon class="mi-icon" name="settings" size="sm" /><span>管理工作模式</span>
           </button>
         </div>

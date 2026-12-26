@@ -8,7 +8,7 @@ type Args = z.infer<typeof ToolParams.subagent>
 export const subagentTool: ToolDef = {
   name: 'subagent',
   description:
-    'Delegate a self-contained task to a subagent session (mode: spawn by default, or fork). Without run_in_background, waits until the child settles and returns its final text; with run_in_background, returns immediately with the child id/name and the settled notice is delivered automatically later. In git repositories the child defaults to isolation=worktree (own branch aganto/<childId> + worktree dir); pass isolation=shared to work in the same workspace (parallel edits may conflict). Optional profileId/providerId/cwd override the child session.',
+    'Delegate a self-contained task to a subagent session (mode: spawn by default, or fork). Without run_in_background, waits until the child settles and returns its final text; with run_in_background, returns immediately with the child id/name and the settled notice is delivered automatically later. In git repositories the child defaults to isolation=worktree (own branch aganto/<childId> + worktree dir); pass isolation=shared to work in the same workspace (parallel edits may conflict). Optional profileId/providerId/model/cwd override the child session (model alone matches a provider containing that model). Supervise background children with list_agents, agent_output (progress or wait=true), send_message (steer) and agent_control (interrupt/retire).',
   params: ToolParams.subagent,
   version: TOOL_VERSION,
   // 副作用（子会话内的工具调用）由子会话自己的权限门管理，本工具只读地委托
@@ -34,6 +34,7 @@ export const subagentTool: ToolDef = {
         background: argv.run_in_background ?? false,
         ...(argv.profileId ? { profileId: argv.profileId } : {}),
         ...(argv.providerId ? { providerId: argv.providerId } : {}),
+        ...(argv.model ? { model: argv.model } : {}),
         ...(argv.cwd ? { cwd: argv.cwd } : {}),
         ...(argv.isolation ? { isolation: argv.isolation } : {}),
       })
@@ -49,7 +50,7 @@ export const subagentTool: ToolDef = {
       return {
         content:
           `Started subagent ${child.name} (childId ${child.childId}) in background.\n` +
-          `You will automatically receive its settled notice when it finishes; continue with other work meanwhile.` + isoNote,
+          `You will automatically receive its settled notice when it finishes; continue with other work meanwhile. Use agent_output (wait=true to wait) to check progress, send_message to steer, or agent_control to interrupt/retire.` + isoNote,
       }
     }
     try {

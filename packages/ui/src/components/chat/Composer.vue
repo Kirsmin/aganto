@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
-import { store, toast, draftCache, draftAttachmentsCache } from '../../store'
-import { api } from '../../api'
-import { createSession, setPermission, startNewSession, retireSession, restoreSession, refreshContextEstimate } from '../../actions'
+import { store, toast, draftCache, draftAttachmentsCache, planModeActive, pendingPlan, pendingQuestion } from '../../store'
+import { api, type FsSuggestItem } from '../../api'
+import {
+  createSession, setPermission, startNewSession, retireSession, restoreSession, refreshContextEstimate,
+  setProfile, setSessionProfile, togglePlanMode, openSettings, forkLatestSession, undoLatestRun, setModelSelection,
+} from '../../actions'
 import { exportSessionById } from '../../sessionExport'
 import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, permissionLabel } from '../../utils'
 import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
-import type { UserAttachment } from '@aganto/schema'
+import { mentionTokenAt, insertMentionAt } from '../../mention'
+import { loadInputHistory, appendInputHistory, createHistoryBrowser } from '../../inputHistory'
+import { providerModels, type UserAttachment } from '@aganto/schema'
+import { listModelOptions, resolveEffectiveModelSelection } from '../../modelOptions'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
 import Spinner from '../ui/Spinner.vue'
@@ -17,11 +23,13 @@ const draft = ref('')
 const sending = ref(false)
 const mode = ref<'queue' | 'insert' | 'abort-insert'>(store.settings?.messaging?.defaultMode || 'queue')
 watch(() => store.settings?.messaging?.defaultMode, (m) => { if (m) mode.value = m })
-// 模型覆盖按会话记忆：切换会话（含草稿）时不沿用上一个项目的选择
-const overrideBySession = new Map<string, string>()
-const overrideProvider = ref('')
+const curModelSel = computed(() => resolveEffectiveModelSelection(
+  store.providers,
+  store.modelSelectionBySession[store.sessionId || ''] ?? null,
+  store.session ? { providerId: store.session.modelProviderId || '', model: store.session.modelName || '' } : null,
+))
+const modelOptions = computed(() => listModelOptions(store.providers))
 const awaitingApproval = computed(() => store.run?.status === 'waiting-approval')
-// waiting-approval 同样是“这一轮还没跑完”：停止按钮、发送模式、/stop 都必须可用
 const running = computed(() => store.run?.status === 'running' || awaitingApproval.value)
 const isRetired = computed(() => !!store.session?.retiredAt)
 
@@ -30,31 +38,60 @@ const composerEl = ref<HTMLElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 
 function focus() { phRef.value?.focus() }
+function insertText(text: string) {
+  const el = phRef.value
+  const s = el?.selectionStart ?? draft.value.length
+  const e = el?.selectionEnd ?? s
+  const before = draft.value.slice(0, s)
+  const after = draft.value.slice(e)
+  const preSep = before && !before.endsWith('\n') ? '\n' : ''
+  const postSep = after && !after.startsWith('\n') ? '\n' : ''
+  const piece = preSep + text + postSep
+  draft.value = before + piece + after
+  const cursor = (before + piece).length
+  nextTick(() => {
+    focus()
+    phRef.value?.setSelectionRange(cursor, cursor)
+    autosize()
+  })
+}
 const openArchExp = ref(false)
 function doArchive() {
   if (store.sessionId) void retireSession(store.sessionId)
 }
-defineExpose({ focus, askArchive: doArchive })
+defineExpose({ focus, askArchive: doArchive, insertText })
 
-const modelLabel = computed(() => {
-  if (overrideProvider.value) {
-    const p = store.providers.find(x => x.id === overrideProvider.value)
-    return p?.model || overrideProvider.value
-  }
-  const prof = store.profiles.find(p => p.id === (store.session?.profileId || store.profileId))
-  const p = store.providers.find(x => x.id === prof?.providerId)
-  return p?.model || '选择模型'
-})
-const followModelSub = computed(() => {
-  const prof = store.profiles.find(p => p.id === (store.session?.profileId || store.profileId))
-  const p = store.providers.find(x => x.id === prof?.providerId)
-  return prof ? `${prof.name} · ${p?.model || '未指定模型'}` : '使用当前工作模式配置的服务'
-})
+// ---------- 工作模式 pill（草稿态选默认，空闲会话切换当前会话） ----------
+const activeProfileId = computed(() => store.sessionId ? (store.session?.profileId || store.profileId) : store.profileId)
+const curProfile = computed(() => store.profiles.find(p => p.id === activeProfileId.value))
+const profileSwitchLocked = computed(() => running.value || isRetired.value)
+async function pickProfile(id: string) {
+  if (profileSwitchLocked.value) return
+  closeMenus()
+  if (store.sessionId) await setSessionProfile(id)
+  else setProfile(id)
+}
+const modelLabel = computed(() => curModelSel.value?.model || '选择模型')
+function pickModel(providerId: string, model: string) {
+  setModelSelection({ providerId, model })
+  closeMenus()
+}
 const permIcon = computed(() => store.permission === 'manual' ? 'shield' : store.permission === 'full' ? 'zap' : 'shield-check')
 const permissionLabelShort = computed(() => permissionLabel(store.permission))
+
+const planOn = computed(() => store.sessionId ? planModeActive.value : store.draftPlanMode)
+async function togglePlan() {
+  if (isRetired.value) return
+  await togglePlanMode()
+}
+
 const placeholder = computed(() => {
   if (isRetired.value) return '该会话已归档'
-  if (awaitingApproval.value) return '等待操作确认中，可继续输入（消息将排队）…'
+  if (awaitingApproval.value) {
+    if (pendingPlan.value) return '等待你确认计划（可点击卡片按钮同意或退回）…'
+    if (pendingQuestion.value) return '等待你回答问题…'
+    return '等待操作确认中，可继续输入（消息将排队）…'
+  }
   if (running.value) {
     if (mode.value === 'insert') return '运行中，消息将在当前步骤结束后插入…'
     if (mode.value === 'abort-insert') return '运行中，发送将中断当前任务…'
@@ -62,23 +99,25 @@ const placeholder = computed(() => {
   }
   return '输入消息，输入 / 查看命令'
 })
-
-type MenuKind = '' | 'add' | 'perm' | 'model' | 'stop'
+type MenuKind = '' | 'add' | 'perm' | 'model' | 'profile' | 'stop'
 const openMenu = ref<MenuKind>('')
 function toggleMenu(m: MenuKind) { openMenu.value = openMenu.value === m ? '' : m }
 function closeMenus() { openMenu.value = '' }
-function onDocClick() { closeMenus() }
+function onDocClick() { closeMenus(); closeMention() }
 function onWinKey(e: KeyboardEvent) {
-  if (e.key !== 'Escape' || !openMenu.value) return
+  if (e.key !== 'Escape') return
+  if (mentionOpen.value && e.defaultPrevented) return
+  if (!openMenu.value) return
   if (e.defaultPrevented) return
   e.preventDefault()
   closeMenus()
 }
 
+// ---------- 斜杠命令 ----------
 const slashQueryText = computed(() => slashQuery(draft.value))
 const slashDismissed = ref(false)
 watch(draft, () => { slashDismissed.value = false })
-const slashOpen = computed(() => slashQueryText.value !== null && !slashDismissed.value)
+const slashOpen = computed(() => slashQueryText.value !== null && !slashDismissed.value && !mentionOpen.value)
 const slashScope = computed(() => ({ session: !!store.sessionId, running: running.value }))
 const slashItems = computed<SlashCommand[]>(() => slashOpen.value
   ? matchCommands(slashQueryText.value || '', slashScope.value)
@@ -90,33 +129,187 @@ function moveSlash(d: number) {
   if (!n) return
   slashIdx.value = (slashIdx.value + d + n) % n
 }
-// /compact：调用 host 主动压缩接口（把较早历史折叠为摘要事件 ctx.compact）
-async function doCompact() {
+
+async function doCompact(instructions?: string) {
   if (!store.sessionId) return
   try {
-    const r = await api.compact(store.sessionId)
-    toast(r?.seq ? `已压缩早期上下文为摘要（覆盖 #${r.fromSeq}-#${r.toSeq}）` : '已压缩上下文')
+    await api.compact(store.sessionId, instructions)
+    toast('已触发上下文摘要压缩')
     refreshContextEstimate()
   } catch (e: any) { toast('压缩上下文失败：' + e.message, true) }
 }
+
+async function doExport(arg?: string): Promise<boolean> {
+  const a = (arg || '').trim().toLowerCase()
+  if (!store.sessionId) return false
+  const fmt = a === 'json' ? 'json' : 'markdown'
+  await exportSessionById(store.sessionId, fmt, { download: true })
+  return true
+}
+
 function runSlash(c: SlashCommand) {
+  const rawText = draft.value.trim()
+  const sp = rawText.indexOf(' ')
+  const rawArg = sp >= 0 ? rawText.slice(sp + 1).trim() : ''
   draft.value = ''
   slashIdx.value = 0
+  closeMention()
   nextTick(() => { autosize(); focus() })
   switch (c.id) {
-    case 'new': clearAttachments(); startNewSession(); break
+    case 'new': clearAttachments(); clearMentionRefs(); startNewSession(); break
     case 'stop': doInterrupt('hard'); break
+    case 'plan': void togglePlan(); break
     case 'usage': store.infoOpen = true; break
     case 'context': emit('openContext'); store.modal = 'context'; break
-    case 'compact': void doCompact(); break
+    case 'compact': void doCompact(rawArg || undefined); break
     case 'permission': openMenu.value = 'perm'; break
     case 'model': openMenu.value = 'model'; break
-    case 'settings': store.modal = 'settings'; break
+    case 'settings': openSettings(''); break
     case 'archive': doArchive(); break
+    case 'fork': void forkLatestSession(); break
+    case 'undo': void undoLatestRun(); break
+    case 'export': {
+      const a = rawArg.toLowerCase()
+      if (a && !['json', 'markdown', 'md'].includes(a)) {
+        draft.value = rawText
+        toast('用法：/export 或 /export json', true)
+        break
+      }
+      void doExport(rawArg || undefined)
+      break
+    }
     case 'clear': break
   }
 }
 
+// ---------- 输入历史（按会话维度，localStorage 持久化，上下键召回） ----------
+const historyMap = ref(loadInputHistory())
+const historyBrowser = createHistoryBrowser()
+const historyScopeKey = computed(() => store.sessionId ? `session:${store.sessionId}` : `proj:${store.projectId || ''}`)
+function recordHistory(text: string) {
+  if (!text.trim()) return
+  historyMap.value = appendInputHistory(historyMap.value, historyScopeKey.value, text)
+}
+function setCaretEnd() {
+  const el = phRef.value
+  if (el) el.setSelectionRange(el.value.length, el.value.length)
+}
+function recallHistory(dir: 'older' | 'newer'): boolean {
+  const list = historyMap.value[historyScopeKey.value] || []
+  const v = dir === 'older'
+    ? historyBrowser.recallOlder(list, historyScopeKey.value, draft.value)
+    : historyBrowser.recallNewer(list, historyScopeKey.value)
+  if (v === null) return historyBrowser.isBrowsing()
+  draft.value = v
+  nextTick(() => { autosize(); setCaretEnd(); focus() })
+  return true
+}
+
+// ---------- @ 文件/目录提及与引用 chips ----------
+interface MentionRefChip { path: string; absPath: string; name: string }
+const mentionRefs = ref<MentionRefChip[]>([])
+const mentionOpen = ref(false)
+const mentionItems = ref<FsSuggestItem[]>([])
+const mentionIdx = ref(0)
+const mentionLoading = ref(false)
+const mentionRange = ref<{ start: number; end: number } | null>(null)
+const mentionDismissedStart = ref<number | null>(null)
+let mentionTimer: ReturnType<typeof setTimeout> | null = null
+let mentionSeq = 0
+let mentionController: AbortController | null = null
+
+const mentionRoot = computed(() =>
+  store.session?.cwd || store.projects.find(p => p.id === store.projectId)?.path || '',
+)
+
+function closeMention() {
+  mentionOpen.value = false
+  mentionItems.value = []
+  mentionRange.value = null
+  mentionLoading.value = false
+  if (mentionTimer) { clearTimeout(mentionTimer); mentionTimer = null }
+  mentionSeq++
+  mentionController?.abort()
+  mentionController = null
+}
+
+function clearMentionRefs() { mentionRefs.value = [] }
+function removeMentionRef(absPath: string) {
+  mentionRefs.value = mentionRefs.value.filter(r => r.absPath !== absPath)
+}
+
+async function runMentionSearch(query: string) {
+  const root = mentionRoot.value
+  if (!root) { closeMention(); return }
+  const seq = ++mentionSeq
+  mentionController?.abort()
+  const ctrl = new AbortController()
+  mentionController = ctrl
+  mentionLoading.value = true
+  try {
+    const r = await api.fsSuggest({ root, q: query, kind: 'all', limit: 40 }, ctrl.signal)
+    if (seq !== mentionSeq || !mentionOpen.value) return
+    mentionItems.value = r?.items || []
+    if (mentionIdx.value >= mentionItems.value.length) mentionIdx.value = 0
+  } catch (e: any) {
+    if (seq === mentionSeq && e?.name !== 'AbortError') mentionItems.value = []
+  } finally {
+    if (seq === mentionSeq) mentionLoading.value = false
+  }
+}
+
+function scheduleMentionSearch(q: string) {
+  if (mentionTimer) clearTimeout(mentionTimer)
+  mentionController?.abort()
+  mentionLoading.value = true
+  mentionTimer = setTimeout(() => {
+    mentionTimer = null
+    void runMentionSearch(q)
+  }, q ? 70 : 0)
+}
+
+function updateMention() {
+  const el = phRef.value
+  const pos = el?.selectionStart ?? draft.value.length
+  if (mentionDismissedStart.value !== null) {
+    const mt0 = mentionTokenAt(draft.value, pos)
+    if (!mt0 || mt0.start !== mentionDismissedStart.value) mentionDismissedStart.value = null
+    else { closeMention(); return }
+  }
+  if (!mentionRoot.value || slashOpen.value) { closeMention(); return }
+  const mt = mentionTokenAt(draft.value, pos)
+  if (!mt) { closeMention(); return }
+  mentionRange.value = { start: mt.start, end: mt.end }
+  mentionOpen.value = true
+  mentionIdx.value = 0
+  scheduleMentionSearch(mt.query)
+}
+
+function onUserInput() {
+  historyBrowser.reset()
+  slashDismissed.value = false
+  updateMention()
+}
+
+function pickMention(item: FsSuggestItem) {
+  const r = mentionRange.value
+  if (!r) return
+  const cleanedPath = item.path.replace(/\/$/, '')
+  const { text, cursor } = insertMentionAt(draft.value, r, item.name, item.path)
+  draft.value = text
+  if (!mentionRefs.value.some(x => x.absPath === item.absPath)) {
+    if (mentionRefs.value.length >= 20) toast('最多添加 20 个文件引用', true)
+    else mentionRefs.value = [...mentionRefs.value, { path: cleanedPath, absPath: item.absPath, name: item.name }]
+  }
+  closeMention()
+  nextTick(() => {
+    autosize()
+    focus()
+    phRef.value?.setSelectionRange(cursor, cursor)
+  })
+}
+
+// ---------- 附件上传（图片/文档） ----------
 const MAX_ATTACHMENTS = 20
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 interface DraftAttachment {
@@ -126,12 +319,14 @@ interface DraftAttachment {
 const attachments = ref<DraftAttachment[]>([])
 const uploading = computed(() => attachments.value.some(a => a.uploading))
 const readyAttachments = computed(() => attachments.value.filter(a => !!a.blobRef && !a.uploading))
-const canSend = computed(() => !isRetired.value && !!store.projectId && !sending.value && !uploading.value && (!!draft.value.trim() || readyAttachments.value.length > 0))
+const canSend = computed(() => !isRetired.value && !!store.projectId && !sending.value && !uploading.value && (!!draft.value.trim() || readyAttachments.value.length > 0 || mentionRefs.value.length > 0))
 
 async function send(forceMode?: 'queue' | 'insert' | 'abort-insert') {
   const t = draft.value.trim()
   const atts = readyAttachments.value
-  if ((!t && !atts.length) || !store.projectId || sending.value || uploading.value || isRetired.value) return
+  const refs = mentionRefs.value.map(r => r.path)
+  if ((!t && !atts.length && !refs.length) || !store.projectId || sending.value || uploading.value || isRetired.value) return
+  const sel = curModelSel.value
   sending.value = true
   let createdId = ''
   const usedMode = forceMode || (running.value ? mode.value : 'queue')
@@ -146,13 +341,18 @@ async function send(forceMode?: 'queue' | 'insert' | 'abort-insert') {
     }))
     const r = await api.run({
       sessionId: store.sessionId, text: t, mode: usedMode,
-      providerIdOverride: overrideProvider.value || undefined,
+      ...(sel ? { providerIdOverride: sel.providerId, model: sel.model } : {}),
       ...(wireAtts.length ? { attachments: wireAtts } : {}),
+      ...(refs.length ? { contextRefs: refs } : {}),
     })
+    if (t) recordHistory(t)
     draft.value = ''
     draftCache.delete(store.sessionId || '')
     draftCache.delete(createdId)
     clearAttachments()
+    clearMentionRefs()
+    historyBrowser.reset()
+    closeMention()
     autosize()
     if (r?.queued && usedMode !== 'queue') toast(usedMode === 'insert' ? '将在当前步骤后插入' : '已加入队列')
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission()
@@ -168,12 +368,32 @@ async function send(forceMode?: 'queue' | 'insert' | 'abort-insert') {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.isComposing) return
+  if (e.isComposing || (e as any).keyCode === 229) return
+  if (e.key === 'Tab' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault()
+    void togglePlan()
+    return
+  }
+  if (mentionOpen.value) {
+    const n = mentionItems.value.length
+    if (e.key === 'ArrowDown' && n) { e.preventDefault(); mentionIdx.value = (mentionIdx.value + 1) % n; return }
+    if (e.key === 'ArrowUp' && n) { e.preventDefault(); mentionIdx.value = (mentionIdx.value - 1 + n) % n; return }
+    if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) && n > 0) {
+      e.preventDefault(); e.stopPropagation()
+      pickMention(mentionItems.value[mentionIdx.value])
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation()
+      mentionDismissedStart.value = mentionRange.value?.start ?? null
+      closeMention()
+      return
+    }
+  }
   if (slashOpen.value) {
     if (e.key === 'ArrowDown') { e.preventDefault(); moveSlash(1); return }
     if (e.key === 'ArrowUp') { e.preventDefault(); moveSlash(-1); return }
     if (e.key === 'Tab') {
-      // Tab 只做补全，不执行命令；补全后再按 Enter 才是“明确选择”
       const c = slashItems.value[slashIdx.value]
       if (c) { e.preventDefault(); draft.value = slashCompletion(c); nextTick(() => { autosize(); focus() }) }
       return
@@ -182,8 +402,10 @@ function onKeydown(e: KeyboardEvent) {
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
       const act = slashEnterAction(draft.value, slashScope.value)
       if (act.kind === 'run' && act.cmd) { e.preventDefault(); runSlash(act.cmd); return }
-      // 无匹配 / 只输入了前缀（如 `/u`）：不劫持，按普通消息发送
     }
+  }
+  if ((e.key === 'ArrowUp' && (draft.value.trim().length === 0 || historyBrowser.isBrowsing())) || (e.key === 'ArrowDown' && historyBrowser.isBrowsing())) {
+    if (recallHistory(e.key === 'ArrowUp' ? 'older' : 'newer')) { e.preventDefault(); return }
   }
   if (openMenu.value && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenus(); return }
   if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); send() }
@@ -203,11 +425,14 @@ watch(() => store.sessionId, (newId, oldId) => {
   draftCache.set(oldId || '', draft.value)
   draft.value = draftCache.get(newId || '') || ''
   draftCache.delete(newId || '')
-  // 模型覆盖按会话记忆（草稿态 → 新建会话时继承草稿的选择）
-  overrideBySession.set(oldId || '', overrideProvider.value)
-  const inherited = newId && !oldId ? overrideBySession.get('') : undefined
-  overrideProvider.value = newId ? (overrideBySession.get(newId) ?? inherited ?? '') : ''
+  if (newId && !oldId) {
+    const draftSel = store.modelSelectionBySession['']
+    if (draftSel && !store.modelSelectionBySession[newId]) setModelSelection(draftSel, newId)
+  }
   clearAttachments()
+  clearMentionRefs()
+  historyBrowser.reset()
+  closeMention()
   const seeded = newId ? draftAttachmentsCache.get(newId) : undefined
   if (seeded?.length) {
     attachments.value = seeded.map(a => ({
@@ -321,10 +546,28 @@ async function doInterrupt(level: 'soft' | 'hard') {
   } catch (e: any) { toast('停止失败：' + e.message, true) }
 }
 
+async function stopAndSendDraft() {
+  const t = draft.value.trim()
+  if (!t || !store.sessionId) return
+  try {
+    await api.interrupt({ sessionId: store.sessionId, level: 'hard', text: t })
+    draft.value = ''
+    clearAttachments()
+    clearMentionRefs()
+    closeMenus()
+    store.stopArmed = false
+    autosize()
+    toast('已停止并发送输入内容')
+  } catch (e: any) { toast('停止并发送失败：' + e.message, true) }
+}
+
 const ctxWindow = computed(() => {
-  const prof = store.profiles.find(p => p.id === (store.session?.profileId || store.profileId))
-  const pid = overrideProvider.value || prof?.providerId
-  return store.providers.find(x => x.id === pid)?.contextWindow || 0
+  if (store.ctxWindow) return store.ctxWindow
+  const sel = curModelSel.value
+  if (!sel) return 0
+  const prov = store.providers.find(x => x.id === sel.providerId)
+  if (!prov) return 0
+  return providerModels(prov).find(m => m.model === sel.model)?.contextWindow ?? prov.contextWindow ?? 0
 })
 const ctxWindowPct = computed(() => ctxWindow.value ? Math.min(100, store.ctxTokens / ctxWindow.value * 100) : 0)
 const ctxTitle = computed(() => {
@@ -339,7 +582,12 @@ async function exportArchived(fmt: 'json' | 'markdown') {
 }
 
 onMounted(() => { document.addEventListener('click', onDocClick); document.addEventListener('click', closeArchExp); window.addEventListener('keydown', onWinKey) })
-onUnmounted(() => { document.removeEventListener('click', onDocClick); document.removeEventListener('click', closeArchExp); window.removeEventListener('keydown', onWinKey) })
+onUnmounted(() => {
+  document.removeEventListener('click', onDocClick)
+  document.removeEventListener('click', closeArchExp)
+  window.removeEventListener('keydown', onWinKey)
+  closeMention()
+})
 </script>
 
 <template>
@@ -372,12 +620,18 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
     @drop.prevent="onDrop"
   >
     <div v-if="dragActive" class="drop-hint" aria-hidden="true">松开鼠标添加附件</div>
+    <div v-if="planOn" class="plan-active-note">
+      <Icon name="layers" size="sm" />
+      <span>计划模式已开启：AI 先只读调研并用 present_plan 呈递计划，经你同意后才会执行变更</span>
+      <span class="sp"></span>
+      <button class="lnk muted" type="button" @click="togglePlan">关闭</button>
+    </div>
     <div class="composer-card" :class="{ 'has-media': attachments.length }">
       <!-- 斜杠补全菜单（Kimi §8.3） -->
       <div v-if="slashOpen" class="slash-menu" role="listbox">
         <div class="slash-scroll">
           <button v-for="(c, i) in slashItems" :key="c.id" type="button" class="slash-item" :class="{ active: i === slashIdx }"
-                  role="option" :aria-selected="i === slashIdx" @mousedown.prevent="runSlash(c)" @mouseenter="slashIdx = i">
+                  role="option" :aria-selected="i === slashIdx" :data-cmd-id="c.id" @mousedown.prevent="runSlash(c)" @mouseenter="slashIdx = i">
             <span class="slash-icon"><Icon :name="c.icon" size="sm" /></span>
             <span class="slash-name">/{{ c.id }}</span>
             <span class="slash-desc">{{ c.title }} · {{ c.hint }}</span>
@@ -391,8 +645,28 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
         </div>
       </div>
 
-      <!-- 附件栏 -->
-      <div v-if="attachments.length" class="att-rail">
+      <!-- @ 提及菜单 -->
+      <div v-if="mentionOpen" class="mention-menu" role="listbox">
+        <div class="slash-scroll">
+          <button v-for="(it, i) in mentionItems" :key="it.absPath" type="button"
+                  class="mention-item" :class="{ active: i === mentionIdx }"
+                  :data-path="it.path" role="option" :aria-selected="i === mentionIdx"
+                  @mousedown.prevent="pickMention(it)" @mouseenter="mentionIdx = i">
+            <Icon :name="it.kind === 'directory' ? 'folder' : 'file-text'" size="sm" class="mi-ic" />
+            <span class="mi-name">{{ it.name }}</span>
+            <span class="mi-path mono">{{ it.path }}</span>
+          </button>
+          <div v-if="!mentionItems.length" class="slash-empty">{{ mentionLoading ? '搜索中…' : '无匹配文件或目录' }}</div>
+        </div>
+      </div>
+
+      <!-- 文件引用与附件栏 -->
+      <div v-if="mentionRefs.length || attachments.length" class="att-rail">
+        <div v-for="r in mentionRefs" :key="r.absPath" class="att-item ref-item" :data-ref-path="r.path" :title="r.absPath">
+          <Icon name="file-text" size="xs" class="att-doc-ic" />
+          <span class="att-name">{{ r.name }}</span>
+          <button class="att-rm-inline" type="button" title="移除引用" aria-label="移除文件引用" @click="removeMentionRef(r.absPath)"><Icon name="close" size="xs" /></button>
+        </div>
         <div v-for="a in attachments" :key="a.id" class="att-item" :class="{ 'att-img-item': a.kind === 'image' && a.preview, uploading: a.uploading }">
           <template v-if="a.kind === 'image' && a.preview">
             <img class="att-thumb-lg" :src="a.preview" :alt="a.name" />
@@ -417,7 +691,10 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
           :placeholder="placeholder"
           aria-label="输入消息"
           @keydown="onKeydown"
+          @input="onUserInput"
           @paste="onPaste"
+          @keyup="(e) => { if (!['Enter','Escape','ArrowUp','ArrowDown','Tab'].includes(e.key)) updateMention() }"
+          @click="updateMention"
         ></textarea>
       </div>
 
@@ -459,23 +736,68 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
               </button>
             </div>
           </div>
+
+          <div class="pop-pos profile-wrap">
+            <button
+              class="profile-pill" :class="{ open: openMenu === 'profile' }" type="button"
+              :data-current-profile="activeProfileId" :data-profile-name="curProfile?.name || ''"
+              title="工作模式（草稿默认模式 / 空闲会话模式）" @click="toggleMenu('profile')"
+            >
+              <span class="pf-label">{{ curProfile?.name || '工作模式' }}</span>
+              <Icon class="cv" name="chevron-down" size="sm" />
+            </button>
+            <div v-if="openMenu === 'profile'" class="menu up left prof-menu" @click.stop>
+              <div class="menu-title">{{ store.sessionId ? '当前会话工作模式（空闲时切换）' : '新会话工作模式' }}</div>
+              <button
+                v-for="p in store.profiles" :key="p.id" type="button" class="menu-item"
+                :class="{ sel: activeProfileId === p.id }" :data-profile-id="p.id"
+                :disabled="profileSwitchLocked" @click="pickProfile(p.id)"
+              >
+                <Icon class="mi-check" name="check" size="sm" />
+                <span class="mi-main">
+                  <span class="mi-name">{{ p.name }}</span>
+                  <span class="mi-sub">{{ p.tools.length }} 个工具</span>
+                </span>
+              </button>
+              <div v-if="profileSwitchLocked" class="menu-empty">运行中或待确认时不可切换工作模式</div>
+              <div class="menu-sep"></div>
+              <button type="button" class="menu-item" @click="closeMenus(); openSettings('profiles')">
+                <Icon class="mi-icon" name="settings" size="sm" /><span>管理工作模式</span>
+              </button>
+            </div>
+          </div>
+
+          <button
+            class="plan-pill" :class="{ on: planOn }" type="button" data-testid="plan-mode-toggle"
+            :aria-pressed="planOn" :disabled="isRetired"
+            title="计划模式：先只读调研并调用 present_plan 呈递计划，经你同意后执行（快捷键 Shift+Tab）"
+            @click="togglePlan"
+          >
+            <Icon name="layers" size="sm" class="pl-ic" />
+            <span>计划</span>
+          </button>
         </div>
 
         <div class="toolbar-right">
-          <button class="model-pill" :class="{ open: openMenu === 'model' }" type="button" title="本次发送使用的模型服务" @click="toggleMenu('model')">
+          <button class="model-pill" :class="{ open: openMenu === 'model' }" type="button" title="本次发送使用的模型" data-testid="model-select-pill" @click="toggleMenu('model')">
             <span class="mp-name">{{ modelLabel }}</span>
             <Icon class="cv" name="chevron-down" size="sm" />
           </button>
-          <div v-if="openMenu === 'model'" class="menu up right" style="width:270px" @click.stop>
-            <div class="menu-title">本次发送使用的模型服务</div>
-            <button type="button" class="menu-item" :class="{ sel: !overrideProvider }" @click="overrideProvider = ''; closeMenus()">
-              <Icon class="mi-check" name="check" size="sm" />
-              <span class="mi-main"><span class="mi-name">跟随工作模式</span><span class="mi-sub">{{ followModelSub }}</span></span>
-            </button>
+          <div v-if="openMenu === 'model'" class="menu up right model-menu" style="width:270px" @click.stop>
+            <div class="menu-title">本次发送使用的模型</div>
+            <div class="model-menu-scroll">
+              <button v-for="opt in modelOptions" :key="opt.key" type="button" class="menu-item"
+                :class="{ sel: curModelSel?.providerId === opt.providerId && curModelSel?.model === opt.model }"
+                :data-provider-id="opt.providerId" :data-model="opt.model"
+                @click="pickModel(opt.providerId, opt.model)">
+                <Icon class="mi-check" name="check" size="sm" />
+                <span class="mi-main"><span class="mi-name">{{ opt.model }}</span><span class="mi-sub">{{ opt.providerId }}</span></span>
+              </button>
+              <div v-if="!modelOptions.length" class="menu-empty">暂无可用模型，请先在设置中添加模型服务</div>
+            </div>
             <div class="menu-sep"></div>
-            <button v-for="p in store.providers" :key="p.id" type="button" class="menu-item" :class="{ sel: overrideProvider === p.id }" @click="overrideProvider = p.id; closeMenus()">
-              <Icon class="mi-check" name="check" size="sm" />
-              <span class="mi-main"><span class="mi-name">{{ p.model }}</span><span class="mi-sub">{{ p.id }}</span></span>
+            <button type="button" class="menu-item" @click="closeMenus(); openSettings('providers')">
+              <Icon class="mi-icon" name="settings" size="sm" /><span>管理模型服务</span>
             </button>
           </div>
 
@@ -491,7 +813,7 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
             <button class="stop-caret" type="button" title="更多停止方式" @click="toggleMenu('stop')">
               <Icon name="chevron-up" size="xs" />
             </button>
-            <div v-if="openMenu === 'stop'" class="menu up right" style="width:250px" @click.stop>
+            <div v-if="openMenu === 'stop'" class="menu up right stop-menu" style="width:260px" @click.stop>
               <button class="menu-item" type="button" @click="doInterrupt('soft')">
                 <span class="mi-icon"><Icon name="clock" size="sm" /></span>
                 <span class="mi-main"><span class="mi-name">完成后停止</span><span class="mi-sub">等待当前工具调用完成后停止</span></span>
@@ -499,6 +821,10 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
               <button class="menu-item" type="button" @click="doInterrupt('hard')">
                 <span class="mi-icon"><Icon name="power" size="sm" /></span>
                 <span class="mi-main"><span class="mi-name">立即停止</span><span class="mi-sub">立即中止请求并结束进程</span></span>
+              </button>
+              <button v-if="draft.trim()" class="menu-item stop-send-draft" type="button" @click="stopAndSendDraft">
+                <span class="mi-icon"><Icon name="send" size="sm" /></span>
+                <span class="mi-main"><span class="mi-name">停止并发送输入内容</span><span class="mi-sub">中止当前任务，接着发送输入框中的文字</span></span>
               </button>
             </div>
           </div>
@@ -516,6 +842,14 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
 <style scoped>
 .composer { position: relative; width: 100%; }
 .composer.drag-over { background: transparent; }
+
+.plan-active-note {
+  display: flex; align-items: center; gap: var(--space-2);
+  margin: 0 0 var(--space-2); padding: 5px 12px; border-radius: var(--radius-lg);
+  background: var(--color-accent-soft); color: var(--color-text-muted); font-size: var(--text-xs);
+}
+.plan-active-note :deep(.kw-icon) { color: var(--color-accent); flex: none; }
+.plan-active-note .sp { flex: 1; }
 
 .composer-card {
   --composer-control-size: 32px;
@@ -562,6 +896,12 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
   border: var(--p-hairline) solid var(--color-subtle); border-radius: var(--radius-md);
   background: var(--color-fill-1); font-size: var(--text-xs); color: var(--color-text);
 }
+.att-item.ref-item { padding-right: 22px; background: var(--color-accent-soft); border-color: var(--color-accent-bd); }
+.att-rm-inline {
+  position: absolute; top: 50%; right: 4px; transform: translateY(-50%);
+  border: none; background: transparent; color: var(--color-text-faint); cursor: pointer; padding: 2px; display: inline-flex;
+}
+.att-rm-inline:hover { color: var(--color-danger); }
 .att-item.att-img-item { padding: 0; border: none; background: transparent; width: 60px; height: 60px; }
 .att-thumb-lg { width: 60px; height: 60px; object-fit: cover; border-radius: var(--radius-md); border: var(--p-hairline) solid var(--color-line); }
 .att-up-mask { position: absolute; inset: 0; border-radius: var(--radius-md); background: rgba(0,0,0,0.35); display: flex; align-items: center; justify-content: center; }
@@ -576,33 +916,43 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
 }
 .att-remove:hover { color: var(--color-danger); }
 
-.toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 4px var(--space-2) var(--space-2); position: relative; }
-.toolbar-left { display: flex; align-items: center; gap: var(--space-1); flex: none; min-width: 0; }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); padding: 4px var(--space-2) var(--space-2); position: relative; }
+.toolbar-left { display: flex; align-items: center; gap: 4px; flex: none; min-width: 0; }
 .toolbar-right { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-1); flex: 1 1 auto; min-width: 0; }
 
-.perm-pill, .model-pill {
-  position: relative; display: inline-flex; align-items: center; gap: var(--space-1);
-  height: var(--composer-control-size); padding: 0 var(--space-2-5, 10px);
+.perm-pill, .model-pill, .profile-pill, .plan-pill {
+  position: relative; display: inline-flex; align-items: center; gap: 4px;
+  height: var(--composer-control-size, 32px); padding: 0 9px;
   border: var(--p-hairline) solid transparent; border-radius: var(--radius-full);
   background: transparent; color: var(--color-text); font-family: var(--font-ui);
-  font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 1;
+  font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 1;
   white-space: nowrap; cursor: pointer; user-select: none;
   transition: background var(--duration-base) var(--ease-out), color var(--duration-base) var(--ease-out);
 }
-.perm-pill:hover, .model-pill:hover { background: var(--color-hover); }
-.perm-pill.open, .model-pill.open { background: var(--color-accent-soft); }
+.perm-pill:hover, .model-pill:hover, .profile-pill:hover, .plan-pill:hover { background: var(--color-hover); }
+.perm-pill.open, .model-pill.open, .profile-pill.open { background: var(--color-accent-soft); }
 .perm-pill.perm-manual { color: var(--color-text-muted); }
 .perm-pill.perm-auto { color: var(--color-warning); }
 .perm-pill.perm-full { color: var(--color-danger); }
 .perm-ic { flex: none; }
 
-.model-pill { max-width: 220px; }
+.profile-pill { max-width: 120px; }
+.pf-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-pill .cv, .model-pill .cv { color: var(--color-text-faint); flex: none; }
+.prof-menu { width: 270px; max-width: calc(100vw - 32px); }
+
+.plan-pill { color: var(--color-text-muted); }
+.plan-pill .pl-ic { color: var(--color-text-faint); flex: none; }
+.plan-pill.on { background: var(--color-accent-soft); color: var(--color-accent); }
+.plan-pill.on .pl-ic { color: var(--color-accent); }
+.plan-pill:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.model-pill { max-width: 180px; }
 .mp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model-pill .cv { color: var(--color-text-faint); flex: none; }
 
 .ctx-btn {
   display: inline-flex; align-items: center; justify-content: center;
-  width: var(--composer-control-size); height: var(--composer-control-size);
+  width: 32px; height: 32px;
   border: none; border-radius: var(--radius-full); background: transparent; cursor: pointer; flex: none;
   transition: background var(--duration-base) var(--ease-out);
 }
@@ -610,25 +960,25 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
 
 .stop-wrap { position: relative; display: flex; align-items: center; margin-right: 2px; }
 .stop {
-  width: var(--composer-control-size); height: var(--composer-control-size);
+  width: 32px; height: 32px;
   border-radius: var(--radius-full); background: var(--color-subtle); color: var(--color-stop-glyph);
   border: none; box-shadow: var(--shadow-xs); padding: 0;
   display: flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
   transition: background var(--duration-base) var(--ease-out), color var(--duration-base) var(--ease-out), transform var(--duration-fast) var(--ease-out);
 }
-.stop:hover { background: var(--color-danger); color: #ffffff; }
+.stop:hover { background: var(--color-danger); color: var(--color-text-on-accent); }
 .stop.is-armed, .stop.is-armed:hover { background: var(--color-danger-soft); color: var(--color-danger); }
 .stop:active { transform: scale(0.92); }
 .stop-esc { font-size: 10px; font-weight: 700; letter-spacing: 0.02em; transform: scale(0.88); }
 .stop-caret {
-  width: 14px; height: var(--composer-control-size); border: none; background: transparent;
+  width: 14px; height: 32px; border: none; background: transparent;
   color: var(--color-text-faint); cursor: pointer; display: flex; align-items: center; justify-content: center;
   border-radius: var(--radius-sm); padding: 0;
 }
 .stop-caret:hover { color: var(--color-text); }
 
 .send {
-  width: var(--composer-control-size); height: var(--composer-control-size);
+  width: 32px; height: 32px;
   border-radius: var(--radius-full); background: var(--color-send-bg); color: var(--color-send-icon);
   border: none; box-shadow: var(--shadow-send); padding: 0;
   display: flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; position: relative;
@@ -639,8 +989,7 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
 .send :deep(svg) { width: 18px; height: 18px; stroke-width: 2.2; }
 .send:disabled { cursor: not-allowed; background: var(--color-send-bg-disabled); color: var(--color-send-icon-disabled); box-shadow: none; }
 
-/* 斜杠菜单 */
-.slash-menu {
+.slash-menu, .mention-menu {
   position: absolute; bottom: calc(100% + var(--space-2)); left: 0; right: 0; z-index: var(--z-dropdown);
   padding: var(--space-1-5) var(--space-3);
   background: var(--color-menu-bg-frost);
@@ -663,13 +1012,25 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
 .slash-name { flex: none; max-width: 50%; color: var(--color-text); font-weight: var(--weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .slash-desc { flex: 1; min-width: 0; color: var(--color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .slash-empty { padding: var(--space-3); color: var(--color-text-muted); font-size: var(--text-xs); }
+
+.mention-item {
+  display: flex; align-items: center; gap: var(--space-2); width: 100%;
+  padding: 5px 10px; border: none; border-radius: var(--radius-sm);
+  background: transparent; cursor: pointer; text-align: left; font-family: var(--font-ui); font-size: var(--text-xs);
+}
+.mention-item + .mention-item { margin-top: 1px; }
+.mention-item:hover, .mention-item.active { background: var(--color-selected); }
+.mi-ic { color: var(--color-text-faint); flex: none; }
+.mi-name { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text); font-weight: var(--weight-medium); }
+.mi-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-faint); font-size: var(--text-2xs); }
+
 .composer-menu-hints {
   display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3);
   margin: var(--space-1-5) calc(-1 * var(--space-3)) 0; padding: var(--space-1-5) var(--space-3) 0;
   border-top: var(--p-hairline) solid var(--color-line); color: var(--color-text-faint); font-size: var(--text-xs);
 }
 .cmh-hint { display: inline-flex; align-items: center; gap: 4px; }
-.cmh-hint .kbd { height: 16px; min-width: 16px; font-size: 11px; padding: 0 3px; }
+.cmh-hint .kbd { height: 16px; min-width: 16px; font-size: 10px; padding: 0 3px; }
 
 .archived-bar {
   position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2);
@@ -680,9 +1041,14 @@ onUnmounted(() => { document.removeEventListener('click', onDocClick); document.
 .ab-exp { display: inline-flex; align-items: center; gap: 4px; }
 .ab-exp-menu { width: 140px; min-width: 140px; z-index: var(--z-dropdown); }
 
-@media (max-width: 720px) {
+@media (max-width: 760px) {
   .composer-card, .composer-card::after { border-radius: var(--radius-xl); }
   .perm-pill { padding: 0 var(--space-2); }
-  .model-pill { max-width: 120px; }
+  .perm-pill > span { display: none; }
+  .model-pill { max-width: 110px; }
+  .profile-pill { max-width: 84px; }
 }
+</style>
+<style scoped>
+.model-menu-scroll { max-height: 300px; overflow-y: auto; }
 </style>
