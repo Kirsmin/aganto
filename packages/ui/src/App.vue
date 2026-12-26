@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { store, runToastAction } from './store'
-import { bootstrap, createProject, startNewSession } from './actions'
+import { bootstrap, startNewSession } from './actions'
 import { initScheme } from './theme'
+import { initFontPrefs } from './fontPrefs'
 import { tip } from './utils'
 import Sidebar from './components/Sidebar.vue'
+import AddProjectDialog from './components/AddProjectDialog.vue'
 import Chat from './views/Chat.vue'
 import Context from './views/Context.vue'
 import Settings from './views/Settings.vue'
 import Archived from './views/Archived.vue'
-import Dialog from './components/ui/Dialog.vue'
 import Icon from './components/Icon.vue'
 
 const sideCollapsed = ref(localStorage.getItem('aganto.sideCollapsed') === '1' || window.innerWidth <= 900)
@@ -19,22 +20,6 @@ function setSideCollapsed(v: boolean) {
   try { localStorage.setItem('aganto.sideCollapsed', v ? '1' : '0') } catch { /* ignore */ }
 }
 function toggleSide() { setSideCollapsed(!sideCollapsed.value) }
-
-// 添加项目目录弹窗
-const newProjectPath = ref('')
-const addingProject = ref(false)
-async function submitProject() {
-  const p = newProjectPath.value.trim()
-  if (!p || addingProject.value) return
-  addingProject.value = true
-  const ok = await createProject(p)
-  addingProject.value = false
-  if (ok) {
-    newProjectPath.value = ''
-    store.modal = ''
-    nextTick(() => window.dispatchEvent(new Event('aganto:focus-composer')))
-  }
-}
 
 function onNewChatShortcut() {
   if (!store.projectId) { store.modal = 'project'; return }
@@ -94,6 +79,7 @@ function onResize() {
 
 onMounted(() => {
   initScheme()
+  initFontPrefs()
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onResize)
   bootstrap()
@@ -123,23 +109,7 @@ onUnmounted(() => {
     <Context v-if="store.modal === 'context'" @close="store.modal = ''" />
     <Archived v-if="store.modal === 'archived'" @close="store.modal = ''" />
 
-    <Dialog
-      v-if="store.modal === 'project'"
-      title="添加项目目录"
-      desc="输入本地项目文件夹的绝对路径，会话将在该目录下工作。"
-      size="md"
-      @close="store.modal = ''"
-    >
-      <input
-        v-model="newProjectPath" type="text" class="proj-path-input mono"
-        placeholder="例如 /home/user/repo" autofocus
-        @keyup.enter="submitProject"
-      />
-      <template #footer>
-        <button class="btn sec" type="button" @click="store.modal = ''">取消</button>
-        <button class="btn pri" type="button" :disabled="!newProjectPath.trim() || addingProject" @click="submitProject">{{ addingProject ? '添加中…' : '添加' }}</button>
-      </template>
-    </Dialog>
+    <AddProjectDialog v-if="store.modal === 'project'" @close="store.modal = ''" />
   </div>
 
   <div id="tip" v-show="tip.show" :style="{ left: tip.x + 'px', top: tip.y + 'px' }">{{ tip.text }}</div>
@@ -164,8 +134,6 @@ onUnmounted(() => {
 .auth-title { font-size: var(--text-xl); font-weight: var(--weight-medium); color: var(--color-text); }
 .auth-desc { color: var(--color-text-muted); max-width: 460px; font-size: var(--text-sm); line-height: var(--leading-normal); }
 .auth-desc code { font-family: var(--font-mono); background: var(--color-inline-code-bg); padding: 2px 6px; border-radius: var(--radius-xs); font-size: var(--text-xs); color: var(--color-text); }
-.proj-path-input { width: 100%; }
-
 #toast { display: flex; align-items: center; gap: 12px; }
 #toast.has-act { pointer-events: auto; }
 .toast-msg { min-width: 0; overflow-wrap: anywhere; }

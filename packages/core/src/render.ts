@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { isImageResult, type Event, type ToolResult, type ToolImageResult } from '@aganto/schema'
-import { lintMessages, stripInternal, SYNTHETIC_RESULT, type OpenAIMessage, type LintCapability, type ContentPart } from './linter.js'
+import { lintMessages, stripInternal, SYNTHETIC_RESULT, TOOL_IMAGE_NOTE, type OpenAIMessage, type LintCapability, type ContentPart } from './linter.js'
 
 // 图片占位 URL：事件/日志中只存 blob 引用，发送前由 host 解析为 data URL
 export function blobImageUrl(ref: string, mediaType: string): string {
@@ -22,31 +22,39 @@ export interface RenderOptions {
   budgetTokens?: number
 }
 
-export function toolResultText(result: ToolResult | undefined, outcome: string, error?: string): string {
+export function toolResultText(
+  result: ToolResult | undefined, outcome: string, error?: string, expandAvailable = true,
+): string {
   if (outcome === 'error') return error ?? '[error]'
-  if (outcome === 'aborted') return `[aborted] ${error ?? '执行被中断'}` 
+  if (outcome === 'aborted') return `[aborted] ${error ?? '执行被中断'}`
   if (outcome === 'indeterminate') return `[indeterminate] ${error ?? '结果未知（进程崩溃或超时），请对账后重试。'}`
   if (result === undefined) return ''
   if (typeof result === 'string') return result
   if (isImageResult(result)) {
     return `[image] ${result.path ?? ''} (${result.mediaType}, ${result.size} bytes, ref=${result.blobRef})`
   }
-  const shown = result.preview.length
-  return `${result.preview}\n…[truncated: showing chars 1-${shown} of ${result.size}; ref=${result.blobRef}; continue with expand({ref:"${result.blobRef}", char_offset:${shown}, char_limit:20000})]`
+  const next = expandAvailable
+    ? `continue with expand({ref:"${result.blobRef}", char_offset:0, char_limit:20000})`
+    : 'use Read with offset/limit on source files or Bash to slice output (expand is not enabled in this session)'
+  return `${result.preview}\n…[truncated: partial preview of ${result.size} chars; ref=${result.blobRef}; ${next}]`
 }
 
-interface Anchored extends OpenAIMessage { _seq: number }
+export interface Anchored extends OpenAIMessage { _seq: number }
+
+function escapeXml(s: string): string {
+  return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+}
 
 /** user.msg 附件 → 上下文内容：图片走多模态占位 URL，文档以内联文本/说明进入正文 */
 export function userMessageContent(text: string, attachments?: Array<{
   blobRef: string; name: string; mediaType: string; size: number
   kind: 'image' | 'document'; text?: string
-}>): string | ContentPart[] {
-  if (!attachments?.length) return text
+}>, contextRefs?: string[]): string | ContentPart[] {
+  if (!attachments?.length && !contextRefs?.length) return text
   const texts: string[] = []
   const images: ContentPart[] = []
   if (text) texts.push(text)
-  for (const a of attachments) {
+  for (const a of attachments ?? []) {
     if (a.kind === 'image') {
       images.push({ type: 'image_url', image_url: { url: blobImageUrl(a.blobRef, a.mediaType) } })
     } else if (a.text) {
@@ -55,24 +63,37 @@ export function userMessageContent(text: string, attachments?: Array<{
       texts.push(`[文档附件：${a.name}（${a.mediaType}，${a.size} bytes）无法解析为文本]`)
     }
   }
+  if (contextRefs?.length) {
+    texts.push([
+      '<context-files>',
+      '用户通过 @ 引用的文件/目录（按需用 Read 读取文件，目录用 ls 或 Glob 查看）：',
+      ...contextRefs.map((p) => `- <path>${escapeXml(p)}</path>`),
+      '</context-files>',
+    ].join('\n'))
+  }
   if (!images.length) return texts.join('\n\n')
   return [{ type: 'text', text: texts.join('\n\n') || '[图片附件]' }, ...images]
 }
 
 /** 从事件流构建基础消息（历史），锚点 = 来源事件 seq */
-export function baseMessages(events: Event[]): Anchored[] {
+export function baseMessages(events: Event[], opts?: { expandAvailable?: boolean }): Anchored[] {
   const out: Anchored[] = []
+  const expandAvailable = opts?.expandAvailable !== false
   for (const e of events) {
     if (e.t === 'user.msg') {
       const atts = e.payload.attachments
-      // 子代理/系统注入必须带明确来源，不能伪装成人类用户消息
-      const src = e.payload.source && e.payload.source !== 'user'
-        ? `[${e.payload.source}${e.payload.from ? ` from ${e.payload.from}` : ''}] `
+      const refs = e.payload.contextRefs
+      const kind = e.payload.source
+      const isReminder = kind === 'system-reminder'
+      const src = kind && kind !== 'user' && !isReminder
+        ? `[${kind}${e.payload.from ? ` from ${e.payload.from}` : ''}] `
         : ''
-      const text = src ? src + e.payload.text : e.payload.text
+      const rawText = isReminder
+        ? `<system-reminder>\n${e.payload.text}\n</system-reminder>`
+        : (src ? src + e.payload.text : e.payload.text)
       out.push({
         role: 'user',
-        content: atts?.length ? userMessageContent(text, atts) : text,
+        content: atts?.length || refs?.length ? userMessageContent(rawText, atts, refs) : rawText,
         _seq: e.seq,
       })
     } else if (e.t === 'llm.response') {
@@ -86,7 +107,7 @@ export function baseMessages(events: Event[]): Anchored[] {
         _seq: e.seq,
       })
     } else if (e.t === 'tool.finished') {
-      const text = toolResultText(e.payload.result, e.payload.outcome, e.payload.error)
+      const text = toolResultText(e.payload.result, e.payload.outcome, e.payload.error, expandAvailable)
       const img: ToolImageResult | null = e.payload.outcome === 'ok' && isImageResult(e.payload.result) ? e.payload.result : null
       const content: string | ContentPart[] = img
         ? [{ type: 'text', text }, { type: 'image_url', image_url: { url: blobImageUrl(img.blobRef, img.mediaType) } }]
@@ -157,8 +178,7 @@ export function applyCompactions(msgs: Anchored[], compacts: Extract<Event, { t:
   return cur
 }
 
-/** 粗估 token：ASCII /4，非 ASCII 每字 1。host 用 usage 实测校准系数。 */
-export function estimateTokens(msgs: OpenAIMessage[]): number {
+function estimateOne(m: OpenAIMessage): number {
   let n = 0
   const text = (s: string | null | undefined) => {
     if (!s) return
@@ -172,12 +192,18 @@ export function estimateTokens(msgs: OpenAIMessage[]): number {
       }
     } else text(c)
   }
-  for (const m of msgs) {
-    n += 4 // 消息开销
-    content(m.content)
-    text(m.reasoning_content)
-    if (m.tool_calls) for (const tc of m.tool_calls) { text(tc.function.name); text(tc.function.arguments) }
-  }
+  n += 4 // 消息开销
+  content(m.content)
+  text(m.reasoning_content)
+  if (m.tool_calls) for (const tc of m.tool_calls) { text(tc.function.name); text(tc.function.arguments) }
+  if (m.responses_items?.length) n += JSON.stringify(m.responses_items).length * 0.25
+  return n
+}
+
+/** 粗估 token：ASCII /4，非 ASCII 每字 1。host 用 usage 实测校准系数。 */
+export function estimateTokens(msgs: OpenAIMessage[]): number {
+  let n = 0
+  for (const m of msgs) n += estimateOne(m)
   return Math.ceil(n)
 }
 
@@ -188,10 +214,16 @@ export interface RenderedContext {
   estimateTokens: number
 }
 
+function isToolImageCarrier(m: OpenAIMessage): boolean {
+  if (m.role !== 'user' || !Array.isArray(m.content)) return false
+  return m.content.some((p) => p.type === 'image_url') && m.content.some((p) => p.type === 'text' && p.text === TOOL_IMAGE_NOTE)
+}
+
 /** 纯函数投影：每次 LLM 请求前重算。历史 ≠ 上下文。 */
 export function renderContext(events: Event[], opts: RenderOptions): RenderedContext {
+  const expandAvailable = Object.prototype.hasOwnProperty.call(opts.toolVersions, 'expand')
   const edits = events.filter((e): e is Extract<Event, { t: 'ctx.edit' }> => e.t === 'ctx.edit')
-  const base = baseMessages(events)
+  const base = baseMessages(events, { expandAvailable })
   const originalToolIds = new Set(base.filter((m) => m.role === 'tool' && m.tool_call_id).map((m) => m.tool_call_id!))
   const editedByUser = applyCtxEdits(base, edits)
   // 顺序定义：先应用用户 ctx.edit，再应用 ctx.compact 摘要折叠
@@ -204,22 +236,42 @@ export function renderContext(events: Event[], opts: RenderOptions): RenderedCon
     ...edited,
   ]
   msgs = lintMessages(msgs, opts.capability)
-  // 上下文预算：确定性地优先裁剪旧工具结果/旧助手消息，最后才动旧用户消息；保留 system 与最后一条用户消息，
-  // 并插入显式 `[context-budget]` 说明（绝不静默丢消息）。
-  let removed = 0
+  // 上下文预算：按完整工具调用组（assistant.tool_calls + 对应 tool 结果）原子裁剪，避免拆出孤儿调用或假 synthetic；
+  // 保留 system、最新用户请求及其之后当前轮内容，插入显式 `[context-budget]` 说明（绝不静默丢消息）。
   if (opts.budgetTokens) {
-    const lastUserIdx = () => { for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'user') return i; return -1 }
-    while (msgs.length > 2 && estimateTokens(msgs) > opts.budgetTokens) {
-      const lu = lastUserIdx()
-      let pick = msgs.findIndex((m, i) => i > 0 && m.role === 'tool')
-      if (pick < 0) pick = msgs.findIndex((m, i) => i > 0 && m.role === 'assistant')
-      if (pick < 0) pick = msgs.findIndex((m, i) => i > 0 && m.role === 'user' && i !== lu)
-      if (pick < 0) break
-      msgs.splice(pick, 1)
-      removed++
-      msgs = lintMessages(msgs, opts.capability)
+    const groups: number[][] = []
+    for (let i = 1; i < msgs.length;) {
+      const start = i
+      i++
+      if (msgs[start].role === 'assistant' && msgs[start].tool_calls?.length) {
+        while (i < msgs.length && (msgs[i].role === 'tool' || isToolImageCarrier(msgs[i]))) i++
+      }
+      groups.push(Array.from({ length: i - start }, (_, k) => start + k))
     }
-    if (removed > 0) {
+    let lastUserGroup = -1
+    for (let g = 0; g < groups.length; g++) {
+      if (groups[g].some((idx) => msgs[idx].role === 'user' && !isToolImageCarrier(msgs[idx]))) lastUserGroup = g
+    }
+    const boundary = lastUserGroup >= 0 ? lastUserGroup : groups.length
+    const hasTool = (g: number[]) => g.some((idx) => msgs[idx].role === 'tool')
+    const hasAsst = (g: number[]) => g.some((idx) => msgs[idx].role === 'assistant')
+    const candidates: number[] = []
+    for (const pred of [hasTool, (g: number[]) => !hasTool(g) && hasAsst(g), (g: number[]) => !hasTool(g) && !hasAsst(g)]) {
+      for (let gi = 0; gi < boundary; gi++) if (pred(groups[gi])) candidates.push(gi)
+    }
+    const groupCosts = groups.map((g) => g.reduce((s, idx) => s + estimateOne(msgs[idx]), 0))
+    let remaining = groups.reduce((s, _, gi) => s + groupCosts[gi], 0) + estimateOne(msgs[0])
+    let dropSet: Set<number> | null = null
+    let removed = 0
+    for (const gi of candidates) {
+      if (Math.ceil(remaining) <= opts.budgetTokens) break
+      if (!dropSet) dropSet = new Set()
+      for (const idx of groups[gi]) { dropSet.add(idx); removed++ }
+      remaining -= groupCosts[gi]
+    }
+    if (dropSet && removed > 0) {
+      msgs = msgs.filter((_, idx) => !dropSet.has(idx))
+      msgs = lintMessages(msgs, opts.capability)
       msgs.splice(1, 0, { role: 'user', content: `[context-budget] 已自动省略 ${removed} 条较早消息以适配上下文窗口；当前用户请求与最近消息已保留。`, _seq: 0 })
     }
   }

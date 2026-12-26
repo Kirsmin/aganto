@@ -1,5 +1,5 @@
 import type {
-  Event, PlanItem, PermissionMode, Usage, ToolResult, ToolIntent,
+  Event, PlanItem, PermissionMode, Usage, ToolResult, ToolIntent, QuestionItem,
 } from '@aganto/schema'
 
 export interface ToolCallView {
@@ -58,6 +58,9 @@ export interface PendingApproval {
 
 export interface InboxItem { messageId: string; from: string; text: string; seq: number }
 
+export interface PendingPlanView { planId: string; callId: string; plan: string; seq: number }
+export interface PendingQuestionView { questionId: string; callId: string; questions: QuestionItem[]; seq: number }
+
 export interface SessionProjection {
   events: Event[]
   runs: RunView[]
@@ -67,6 +70,9 @@ export interface SessionProjection {
   agents: Map<string, AgentRow>
   plans: Map<string, PlanItem[]>
   pendingApprovals: PendingApproval[]
+  planMode: boolean
+  pendingPlan: PendingPlanView | null
+  pendingQuestion: PendingQuestionView | null
   permission: PermissionMode | null
   inboxPending: InboxItem[]
   ctxEdits: Extract<Event, { t: 'ctx.edit' }>[]
@@ -81,7 +87,8 @@ export interface SessionProjection {
 export function emptyProjection(): SessionProjection {
   return {
     events: [], runs: [], steps: [], toolCalls: new Map(), todos: [], agents: new Map(),
-    plans: new Map(), pendingApprovals: [], permission: null, inboxPending: [], ctxEdits: [], compactions: [],
+    plans: new Map(), pendingApprovals: [], planMode: false, pendingPlan: null, pendingQuestion: null,
+    permission: null, inboxPending: [], ctxEdits: [], compactions: [],
     lastCompletedRunSeq: 0, reads: new Set(),
     usage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 },
     paused: false, forks: [],
@@ -174,6 +181,19 @@ export class Folder {
           }
           break
         case 'permission.change': p.permission = e.payload.to; break
+        case 'session.plan_mode': p.planMode = e.payload.enabled; break
+        case 'plan.presented':
+          p.pendingPlan = { planId: e.payload.planId, callId: e.payload.callId, plan: e.payload.plan, seq: e.seq }
+          break
+        case 'plan.decided':
+          if (p.pendingPlan?.planId === e.payload.planId) p.pendingPlan = null
+          break
+        case 'question.presented':
+          p.pendingQuestion = { questionId: e.payload.questionId, callId: e.payload.callId, questions: e.payload.questions, seq: e.seq }
+          break
+        case 'question.decided':
+          if (p.pendingQuestion?.questionId === e.payload.questionId) p.pendingQuestion = null
+          break
         case 'tool.started': {
           ensureRun()
           const tc: ToolCallView = {
@@ -228,6 +248,8 @@ export class Folder {
     }
     p.pendingApprovals = p.pendingApprovals.filter((a) => !this.decided.has(a.approvalId))
     p.inboxPending = p.inboxPending.filter((m) => !this.consumedMsgs.has(m.messageId))
+    if (p.pendingPlan && p.toolCalls.get(p.pendingPlan.callId)?.finishedSeq !== undefined) p.pendingPlan = null
+    if (p.pendingQuestion && p.toolCalls.get(p.pendingQuestion.callId)?.finishedSeq !== undefined) p.pendingQuestion = null
     return p
   }
 }

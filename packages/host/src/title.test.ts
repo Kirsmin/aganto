@@ -98,11 +98,21 @@ describe('自动生成标题', () => {
 
   test('未配置可用模型时保留兜底标题，不会停留在空名', async () => {
     const { host } = setup('', () => ({ content: 'unused' }))
-    host.config.saveProfiles([{
-      id: 'default', name: '默认', systemPrompt: 'x', tools: [], providerId: 'missing', injectAgentsMd: true, params: {},
-    }])
+    host.config.saveProviders([])
     host.titleGen.maybeGenerate('s1', '写一个很长的任务描述'.repeat(4))
     expect(host.store.getSession('s1')?.name).toBe(fallbackTitle('写一个很长的任务描述'.repeat(4)))
+  })
+
+  test('标题模型跟随会话当前模型选择而非工作模式 providerId', async () => {
+    const { host, mock } = setup('', (body) => body.stream === false ? { content: '会话模型标题' } : { content: 'ok' })
+    host.config.saveProviders([
+      { id: 'p0', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'unused-first', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'default', ignoredParams: [], vision: false, apiStyle: 'chat' },
+      { id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'default', ignoredParams: [], vision: false, apiStyle: 'chat' },
+    ])
+    host.setSessionModelSelection('s1', 'mock', 'mock-model')
+    host.titleGen.maybeGenerate('s1', '写一个很长的任务描述'.repeat(4))
+    await waitFor(() => mock.requests.some((r: any) => r.stream === false))
+    expect(mock.requests.find((r: any) => r.stream === false).model).toBe('mock-model')
   })
 
   test('已有标题的会话不覆盖；父会话改名不影响子会话命名', async () => {

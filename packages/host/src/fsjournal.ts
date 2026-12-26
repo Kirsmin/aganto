@@ -5,7 +5,7 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import type { Store } from '@aganto/store'
 import type { JournalEntry } from '@aganto/schema'
 import { newId } from '@aganto/schema'
-import type { FileOpMeta, FsJournalService } from '@aganto/tools'
+import type { FileOpMeta, FsJournalService, WriteEncoding } from '@aganto/tools'
 
 export function hashBytes(buf: Uint8Array | string): string {
   return bytesToHex(blake3(typeof buf === 'string' ? new TextEncoder().encode(buf) : buf))
@@ -32,10 +32,20 @@ function fsyncDir(dir: string) {
   } catch { /* Windows 目录 fsync 不支持时忽略 */ }
 }
 
+function encodeContent(content: string, encoding: WriteEncoding = 'utf8'): Buffer {
+  if (encoding === 'utf16le') return Buffer.from(content, 'utf16le')
+  if (encoding === 'utf16be') {
+    const b = Buffer.from(content, 'utf16le')
+    for (let i = 0; i + 1 < b.length; i += 2) { const t = b[i]; b[i] = b[i + 1]; b[i + 1] = t }
+    return b
+  }
+  return Buffer.from(content, 'utf8')
+}
+
 /** 原子写六步：preHash → 同目录 temp → fsync → chmod → rename → fsync 目录 */
 export function makeFsService(store: Store): FsJournalService {
   return {
-    async writeFile(p: string, content: string): Promise<FileOpMeta> {
+    async writeFile(p: string, content: string, opts?: { encoding?: WriteEncoding }): Promise<FileOpMeta> {
       p = realTarget(path.resolve(p))
       const existed = fs.existsSync(p)
       let preHash: string | null = null, preBlobRef: string | null = null
@@ -48,17 +58,18 @@ export function makeFsService(store: Store): FsJournalService {
       } else {
         fs.mkdirSync(path.dirname(p), { recursive: true })
       }
+      const bytes = encodeContent(content, opts?.encoding)
       const tmp = path.join(path.dirname(p), `.aganto-tmp-${newId()}`)
       const fd = fs.openSync(tmp, 'w')
       try {
-        fs.writeFileSync(fd, content)
+        fs.writeFileSync(fd, bytes)
         fs.fsyncSync(fd)
       } finally { fs.closeSync(fd) }
       if (preMode !== undefined) fs.chmodSync(tmp, preMode & 0o7777)
       fs.renameSync(tmp, p)
       fsyncDir(path.dirname(p))
       const st = statMeta(p)!
-      return { path: p, existed, preHash, postHash: hashBytes(content), preBlobRef, ...st }
+      return { path: p, existed, preHash, postHash: hashBytes(bytes), preBlobRef, ...st }
     },
 
     async deleteFile(p: string): Promise<FileOpMeta> {

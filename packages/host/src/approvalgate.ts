@@ -54,8 +54,8 @@ export class ApprovalGate {
     })
   }
 
-  /** API 入口：人/记忆/超时/审核 决策。先落盘再 resolve。 */
-  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user'): { ok: boolean; error?: string } {
+  /** API 入口：人/记忆/超时/审核 决策。 */
+  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user', feedback?: string): { ok: boolean; error?: string } {
     const host = this.host
     // 找到拥有该待审的 session
     for (const [sessionId, rt] of host.runtimes) {
@@ -77,7 +77,7 @@ export class ApprovalGate {
         const s = host.config.settings.approvalMemory
         rememberPlan(host.store, rt.header.projectId, pa.items, s.ttlSec, s.maxUses)
       }
-      waiter({ decision, modifiedPlan, by })
+      waiter({ decision, modifiedPlan, by, ...(feedback?.trim() ? { feedback: feedback.trim() } : {}) })
       return { ok: true }
     }
     return { ok: false, error: '无此待审' }

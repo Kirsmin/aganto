@@ -302,7 +302,7 @@ function ok(name, cond) {
   ok('probe ok', await page.locator('.tag.ok', { hasText: '连接正常' }).count() >= 1)
   ok('save bar hidden when clean', await page.locator('.save-bar').count() === 0)
 
-  await page.locator('.prov-edit input[placeholder="例如 deepseek-chat"]').first().fill('mock-model-2')
+  await page.locator('.prov-edit .pm-row .pm-name').first().fill('mock-model-2')
   await page.waitForTimeout(150)
   ok('save bar appears when dirty', await page.locator('.save-bar').isVisible())
   await page.locator('.save-bar .btn.pri').click()
@@ -310,7 +310,7 @@ function ok(name, cond) {
   ok('saved → save bar hidden', await page.locator('.save-bar').count() === 0)
 
   // 脏状态关闭守卫
-  await page.locator('.prov-edit input[placeholder="例如 deepseek-chat"]').first().fill('mock-model-dirty')
+  await page.locator('.prov-edit .pm-row .pm-name').first().fill('mock-model-dirty')
   await page.waitForTimeout(150)
   await page.locator('.region-header .icon-btn[title="关闭设置"]').click()
   await page.waitForTimeout(200)

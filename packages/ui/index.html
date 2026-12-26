@@ -13,6 +13,28 @@
         document.documentElement.dataset.colorSchemePref = s || 'system'
         var fs = localStorage.getItem('aganto.fontScale')
         document.documentElement.dataset.fontScale = (fs === 'small' || fs === 'medium' || fs === 'large') ? fs : 'medium'
+        var fp = JSON.parse(localStorage.getItem('aganto.fontPrefs') || 'null')
+        if (fp && typeof fp === 'object') {
+          var applyF = function(key, cssVar, fb) {
+            var p = fp[key]
+            if (!p || p.mode !== 'custom' || !Array.isArray(p.families) || !p.families.length) return
+            var out = [], seen = {}
+            for (var i = 0; i < p.families.length; i++) {
+              var f = String(p.families[i] || '').trim()
+              if (!f || /[;\r\n{}]/.test(f)) continue
+              var lk = f.toLowerCase()
+              if (seen[lk]) continue
+              seen[lk] = 1
+              out.push(/^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace|math|emoji|fangsong|-apple-system|blinkmacsystemfont)$/.test(lk) ? f : '"' + f.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"')
+            }
+            if (out.length) {
+              if (!seen[fb]) out.push(fb)
+              document.documentElement.style.setProperty(cssVar, out.join(', '))
+            }
+          }
+          applyF('ui', '--font-ui', 'sans-serif')
+          applyF('mono', '--font-mono', 'monospace')
+        }
       } catch (e) {}
     </script>
   </head>

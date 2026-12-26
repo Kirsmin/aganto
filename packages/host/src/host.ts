@@ -6,11 +6,12 @@ import { createHash } from 'node:crypto'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   NewEvent, JournalEntry, SessionHeader, SessionWorktree, QueueItem, PlanItem,
-  PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, newId, isUntitledSessionName, type Event, type UserAttachment,
+  PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, EventSchemas, newId, isUntitledSessionName, resolveProviderModel, type ProviderProfile,
+  type Event, type UserAttachment, type QuestionItem,
 } from '@aganto/schema'
 import { Store, type JobRecord } from '@aganto/store'
 import { Folder, emptyProjection, seedEvents, renderContext, type SessionProjection } from '@aganto/core'
-import { createBuiltinTools, type ToolDef, type ToolContext, type FileOpMeta } from '@aganto/tools'
+import { createBuiltinTools, decodeTextBytes, type ToolDef, type ToolContext, type FileOpMeta } from '@aganto/tools'
 import { Config } from './settings.js'
 import { makeFsService, hashBytes } from './fsjournal.js'
 import { buildRequestBody, providerEndpoint, providerHeaders, type ChatTool } from './llm.js'
@@ -25,6 +26,7 @@ import { createWorktree, removeWorktree } from './worktree.js'
 import { summarizeMessages } from './compact.js'
 import { hookMatches, parsePreHookDecision, runHook } from './hooks.js'
 import { McpManager } from './mcp.js'
+import type { CachedStamp } from './wssnapshot.js'
 
 export interface ActiveRun {
   runId: string
@@ -33,11 +35,13 @@ export interface ActiveRun {
   stopIntent: 'none' | 'soft' | 'hard' | 'shutdown'
   status: 'running' | 'waiting-approval'
   providerId?: string
+  model?: string
+  provider?: ProviderProfile
   done: Promise<void>
   resolveDone: () => void
 }
 
-export interface Injection { text: string; source: 'user' | 'agent-message' | 'subagent-settled'; causationId?: string; from?: string }
+export interface Injection { text: string; source: 'user' | 'agent-message' | 'subagent-settled' | 'system-reminder'; causationId?: string; from?: string }
 
 export interface Job {
   jobId?: string
@@ -63,6 +67,12 @@ export interface Runtime {
   activeRun: ActiveRun | null
   injections: Injection[]
   approvalWaiters: Map<string, (d: ApprovalDecisionInternal) => void>
+  planWaiters: Map<string, (r: { decision: 'approve' | 'reject'; feedback?: string }) => void>
+  questionWaiters: Map<string, (r: { outcome: 'answered' | 'dismissed'; answers?: Record<string, string> }) => void>
+  wsSnapCache: Map<string, CachedStamp>
+  agentsMdKnown: Map<string, string>
+  agentsMdSeeded: boolean
+  lastProvider?: ProviderProfile
   reads: Set<string>
   readHashes: Map<string, string>
   contextCache: Event[] | null
@@ -80,6 +90,7 @@ export interface ApprovalDecisionInternal {
   decision: 'approve' | 'reject'
   modifiedPlan?: PlanItem[]
   by: 'user' | 'reviewer' | 'memory' | 'timeout'
+  feedback?: string
 }
 
 export interface HostTool {
@@ -99,12 +110,14 @@ export interface HostOptions {
   reviewer?: (providerId: string, prompt: string) => Promise<string> // 测试注入
   runtimeLimit?: number // 内存 runtime 上限（LRU 淘汰）
   runtimeIdleMs?: number // 空闲 runtime 淘汰阈值
+  interactive?: boolean // 缺省 true；无头 CLI 传 false，禁用需要用户界面点击的交互工具
 }
 
 export class Host {
   store: Store
   config: Config
   dataDir: string
+  interactive: boolean
   supervisor: PluginSupervisor
   mcp: McpManager
   runtimes = new Map<string, Runtime>()
@@ -129,6 +142,7 @@ export class Host {
 
   constructor(opts: HostOptions) {
     this.dataDir = opts.dataDir
+    this.interactive = opts.interactive !== false
     this.store = new Store(opts.dataDir)
     this.config = new Config(this.store)
     this.retryDelays = opts.retryDelays ?? [2000, 5000, 15000, 30000, 60000]
@@ -150,7 +164,7 @@ export class Host {
       this.commit([{ t: 'plugin.crash', projectId: header.projectId, sessionId: header.id, runId: null, payload: { pluginId, error, restarts } }])
     }
     this.reviewerFn = opts.reviewer ?? (async (providerId, prompt) => {
-      const provider = this.config.provider(providerId)
+      const provider = this.config.resolveModelProvider(providerId)
       if (!provider) throw new Error('未配置审核模型')
       const body = buildRequestBody(provider, [{ role: 'user', content: prompt }], undefined, { maxTokens: 2000 }, false)
       const ctrl = new AbortController()
@@ -332,7 +346,9 @@ export class Host {
     if (this.closed) return []
     const alive = this.deletedSessions.size ? events.filter((e) => !this.deletedSessions.has(e.sessionId)) : events
     if (!alive.length) return []
-    const { events: committed } = this.store.commit(alive, journal, opts)
+    const schemas = EventSchemas as Record<string, { parse(v: unknown): any }>
+    const validated = alive.map((ne) => ({ ...ne, payload: schemas[ne.t].parse(ne.payload) })) as NewEvent[]
+    const { events: committed } = this.store.commit(validated, journal, opts)
     const bySession = new Map<string, Event[]>()
     for (const e of committed) {
       const list = bySession.get(e.sessionId) ?? []
@@ -356,7 +372,10 @@ export class Host {
       const header = this.store.getSession(sessionId)
       if (!header) throw new Error(`未知 session ${sessionId}`)
       rt = {
-        header, activeRun: null, injections: [], approvalWaiters: new Map(), reads: new Set(), readHashes: new Map(), contextCache: null,
+        header, activeRun: null, injections: [], approvalWaiters: new Map(),
+        planWaiters: new Map(), questionWaiters: new Map(), wsSnapCache: new Map(),
+        agentsMdKnown: new Map(), agentsMdSeeded: false,
+        reads: new Set(), readHashes: new Map(), contextCache: null,
         folder: null, projCache: null, pinnedTools: null, pendingInsert: null, queueHold: false, lastEnv: '',
         fixedPermission: header.parentSession ? this.store.kvGet(`fixedPerm:${sessionId}`, null) : null,
         lastAccess: Date.now(),
@@ -374,7 +393,7 @@ export class Host {
 
   /** 不可淘汰的 runtime：有活跃 run / 待审 / 队列暂停 / 未消费注入 / 挂起插入 */
   private runtimePinned(rt: Runtime): boolean {
-    return !!rt.activeRun || rt.approvalWaiters.size > 0 || rt.queueHold || rt.injections.length > 0 || !!rt.pendingInsert || !!rt.pinnedTools
+    return !!rt.activeRun || rt.approvalWaiters.size > 0 || rt.planWaiters.size > 0 || rt.questionWaiters.size > 0 || rt.queueHold || rt.injections.length > 0 || !!rt.pendingInsert || !!rt.pinnedTools
   }
 
   /** LRU 淘汰：超出上限时从最久未访问开始删，跳过不可淘汰会话；下次 runtime() 从 store 重建 */
@@ -424,6 +443,217 @@ export class Host {
     return this.config.profile(rt.header.profileId) ?? DEFAULT_PROFILE
   }
 
+  /** 解析会话当前应使用的模型（Provider + 模型条目覆盖）：显式参数 > 会话已记录模型 > 最近 run 模型 > 首个 Provider 默认模型 */
+  resolveSessionProvider(sessionId: string, opts: { providerIdOverride?: string; modelOverride?: string } = {}): ProviderProfile | null {
+    const rt = this.runtime(sessionId)
+    const header = this.store.getSession(sessionId) ?? rt.header
+    const explicitPid = String(opts.providerIdOverride ?? '').trim()
+    if (explicitPid && !this.config.provider(explicitPid)) throw new Error(`未知模型服务 ${explicitPid}`)
+    const pid = explicitPid || header.modelProviderId || rt.lastProvider?.id || ''
+    const base = (pid ? this.config.provider(pid) : null) ?? this.config.providers[0] ?? null
+    if (!base) return null
+    const explicitModel = String(opts.modelOverride ?? '').trim()
+    const modelName = explicitModel
+      || (header.modelProviderId === base.id ? header.modelName : undefined)
+      || (rt.lastProvider?.id === base.id ? rt.lastProvider.model : undefined)
+      || undefined
+    return resolveProviderModel(base, modelName)
+  }
+
+  /** 记录会话最近一次解析出的模型（写会话头并广播元信息，供跨轮/重开/子代理继承保持一致） */
+  recordSessionModel(sessionId: string, providerId: string, modelName: string) {
+    const h = this.store.getSession(sessionId)
+    if (!h) return
+    if (h.modelProviderId === providerId && h.modelName === modelName) return
+    h.modelProviderId = providerId
+    h.modelName = modelName
+    this.store.putSession(h)
+    const rt = this.runtimes.get(sessionId)
+    if (rt) rt.header = h
+    this.broadcast({ type: 'session', sessionId, modelProviderId: providerId, modelName })
+  }
+
+  setSessionModelSelection(sessionId: string, providerId: string, modelName?: string): SessionHeader {
+    const base = this.config.provider(providerId)
+    if (!base) throw new Error(`未知模型服务 ${providerId}`)
+    const resolved = resolveProviderModel(base, modelName)
+    this.recordSessionModel(sessionId, resolved.id, resolved.model)
+    const rt = this.runtime(sessionId)
+    rt.lastProvider = resolved
+    rt.header = this.store.getSession(sessionId) ?? rt.header
+    return rt.header
+  }
+
+  // ---------- 计划模式与结构化提问（事件溯源 + 内存 waiter） ----------
+  planModeEffective(sessionId: string): boolean {
+    if (!this.interactive) return false
+    const header = this.store.getSession(sessionId)
+    if (!header || header.parentSession) return false
+    return this.projection(sessionId).planMode
+  }
+
+  private planHostTool(): HostTool {
+    const def = this.builtin.get('present_plan')!
+    return {
+      name: def.name, description: def.description,
+      jsonSchema: zodToJsonSchema(def.params as any, { target: 'openApi3' }),
+      readonly: def.readonly, version: def.version, def,
+    }
+  }
+
+  setPlanMode(sessionId: string, enabled: boolean, reason: 'user' | 'approved' | 'slash' = 'user'): { ok: true; planMode: boolean } {
+    const header = this.store.getSession(sessionId)
+    if (!header) throw new Error('未知 session')
+    if (enabled) {
+      if (!this.interactive) throw new Error('非交互模式不支持计划模式')
+      if (header.parentSession) throw new Error('子会话不支持计划模式')
+      if (header.retiredAt) throw new Error('会话已归档，请先恢复会话')
+    }
+    const rt = this.runtime(sessionId)
+    const proj = this.projection(sessionId)
+    const events: NewEvent[] = []
+    let cancelPlanId: string | null = null
+    if (!enabled && proj.pendingPlan && rt.planWaiters.has(proj.pendingPlan.planId)) {
+      cancelPlanId = proj.pendingPlan.planId
+      events.push({
+        t: 'plan.decided', projectId: header.projectId, sessionId, runId: rt.activeRun?.runId ?? null,
+        payload: { planId: cancelPlanId, decision: 'reject', feedback: '用户手动关闭了计划模式', by: 'user' },
+      })
+    }
+    if (proj.planMode !== enabled || events.length) {
+      events.push({ t: 'session.plan_mode', projectId: header.projectId, sessionId, runId: null, payload: { enabled, reason } })
+      this.commit(events)
+    }
+    if (cancelPlanId) {
+      const w = rt.planWaiters.get(cancelPlanId)
+      rt.planWaiters.delete(cancelPlanId)
+      try { w?.({ decision: 'reject', feedback: '用户手动关闭了计划模式' }) } catch { /* ignore */ }
+      if (rt.activeRun && rt.planWaiters.size === 0 && rt.approvalWaiters.size === 0) {
+        rt.activeRun.status = 'running'
+        this.broadcast({ type: 'run', sessionId, runId: rt.activeRun.runId, status: 'running' })
+      }
+    }
+    return { ok: true, planMode: enabled }
+  }
+
+  presentPlanInteractive(sessionId: string, callId: string, plan: string, signal: AbortSignal): Promise<{ decision: 'approve' | 'reject'; feedback?: string }> {
+    if (!this.planModeEffective(sessionId)) throw new Error('计划模式未开启，present_plan 不可用；请直接输出文本计划或先确认工作模式')
+    const rt = this.runtime(sessionId)
+    const active = rt.activeRun
+    const planId = newId('pp')
+    this.commit([{ t: 'plan.presented', projectId: rt.header.projectId, sessionId, runId: active?.runId ?? null, payload: { planId, callId, plan } }])
+    if (active) {
+      active.status = 'waiting-approval'
+      this.broadcast({ type: 'run', sessionId, runId: active.runId, status: 'waiting-approval' })
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (r: { decision: 'approve' | 'reject'; feedback?: string }) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        rt.planWaiters.delete(planId)
+        if (active && !active.abort.signal.aborted && rt.planWaiters.size === 0 && rt.approvalWaiters.size === 0) {
+          active.status = 'running'
+          this.broadcast({ type: 'run', sessionId, runId: active.runId, status: 'running' })
+        }
+        resolve(r)
+      }
+      const onAbort = () => finish({ decision: 'reject', feedback: '运行被中断，本次计划呈递未获批准' })
+      rt.planWaiters.set(planId, finish)
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+  }
+
+  decidePlan(planId: string, decision: 'approve' | 'reject', feedback?: string): { ok: boolean; error?: string; planMode?: boolean } {
+    for (const [sessionId, rt] of this.runtimes) {
+      const proj = this.projection(sessionId)
+      if (proj.pendingPlan?.planId !== planId) continue
+      const waiter = rt.planWaiters.get(planId)
+      const fb = feedback?.trim() || undefined
+      if (!waiter) {
+        this.commit([{
+          t: 'plan.decided', projectId: rt.header.projectId, sessionId, runId: rt.activeRun?.runId ?? null,
+          payload: { planId, decision: 'reject', feedback: '计划呈递已失效', by: 'user' },
+        }])
+        return { ok: false, error: '该计划呈递已失效，未执行' }
+      }
+      const evs: NewEvent[] = [{
+        t: 'plan.decided', projectId: rt.header.projectId, sessionId, runId: rt.activeRun?.runId ?? null,
+        payload: { planId, decision, ...(fb ? { feedback: fb } : {}), by: 'user' },
+      }]
+      if (decision === 'approve') {
+        evs.push({
+          t: 'session.plan_mode', projectId: rt.header.projectId, sessionId, runId: rt.activeRun?.runId ?? null,
+          payload: { enabled: false, reason: 'approved' },
+        })
+      }
+      // 先落盘并更新增量投影，再唤醒工具执行，保证同轮下一次工具调用立即看到新 planMode
+      this.commit(evs)
+      rt.planWaiters.delete(planId)
+      waiter({ decision, ...(fb ? { feedback: fb } : {}) })
+      return { ok: true, planMode: this.planModeEffective(sessionId) }
+    }
+    return { ok: false, error: '无此待审计划' }
+  }
+
+  askQuestionInteractive(sessionId: string, callId: string, questions: QuestionItem[], signal: AbortSignal): Promise<{ outcome: 'answered' | 'dismissed'; answers?: Record<string, string> }> {
+    if (!this.interactive) throw new Error('非交互模式不支持 ask_user_question，请自行决策并继续')
+    const rt = this.runtime(sessionId)
+    if (rt.header.parentSession) throw new Error('子会话不支持 ask_user_question，请自行决策并在最终文本中汇报')
+    const questionId = newId('qst')
+    this.commit([{ t: 'question.presented', projectId: rt.header.projectId, sessionId, runId: rt.activeRun?.runId ?? null, payload: { questionId, callId, questions } }])
+    if (rt.activeRun) {
+      rt.activeRun.status = 'waiting-approval'
+      this.broadcast({ type: 'run', sessionId, runId: rt.activeRun.runId, status: 'waiting-approval' })
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (r: { outcome: 'answered' | 'dismissed'; answers?: Record<string, string> }) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        rt.questionWaiters.delete(questionId)
+        if (rt.activeRun && !rt.activeRun.abort.signal.aborted && rt.planWaiters.size === 0 && rt.questionWaiters.size === 0 && rt.approvalWaiters.size === 0) {
+          rt.activeRun.status = 'running'
+          this.broadcast({ type: 'run', sessionId, runId: rt.activeRun.runId, status: 'running' })
+        }
+        resolve(r)
+      }
+      const onAbort = () => finish({ outcome: 'dismissed', answers: {} })
+      rt.questionWaiters.set(questionId, finish)
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+  }
+
+  decideQuestion(questionId: string, outcome: 'answered' | 'dismissed', answers?: Record<string, string>): { ok: boolean; error?: string } {
+    for (const [sessionId, rt] of this.runtimes) {
+      const proj = this.projection(sessionId)
+      if (proj.pendingQuestion?.questionId !== questionId) continue
+      const waiter = rt.questionWaiters.get(questionId)
+      if (!waiter) return { ok: false, error: '该提问已失效' }
+      this.commit([{
+        t: 'question.decided', projectId: rt.header.projectId, sessionId, runId: rt.activeRun?.runId ?? null,
+        payload: { questionId, outcome, ...(answers ? { answers } : {}), by: 'user' },
+      }])
+      rt.questionWaiters.delete(questionId)
+      waiter({ outcome, ...(answers ? { answers } : {}) })
+      return { ok: true }
+    }
+    return { ok: false, error: '无此待答问题' }
+  }
+
+  private cancelPendingInteractions(rt: Runtime) {
+    const planEntries = [...rt.planWaiters.entries()]
+    rt.planWaiters.clear()
+    for (const [, w] of planEntries) { try { w({ decision: 'reject', feedback: '运行已中断或会话已关闭' }) } catch { /* ignore */ } }
+    const qEntries = [...rt.questionWaiters.entries()]
+    rt.questionWaiters.clear()
+    for (const [, w] of qEntries) { try { w({ outcome: 'dismissed', answers: {} }) } catch { /* ignore */ } }
+  }
+
   /**
    * 会话工作区边界：worktree 隔离会话只允许自己的 worktree 路径（主工作区视为外部，
    * 防止子代理/分叉绕过隔离直接改主仓库）；普通会话 = 项目根（缺省 cwd）。
@@ -437,8 +667,11 @@ export class Host {
   // ---------- 工具注册 ----------
   buildToolList(sessionId: string): HostTool[] {
     const profile = this.profileFor(sessionId)
+    const rt = this.runtime(sessionId)
     const out: HostTool[] = []
     for (const name of profile.tools) {
+      if (name === 'present_plan') continue // present_plan 仅由计划模式动态注入
+      if (name === 'ask_user_question' && (!this.interactive || rt.header.parentSession)) continue
       const def = this.builtin.get(name)
       if (!def) continue
       out.push({
@@ -481,14 +714,19 @@ export class Host {
         mcp: { serverId, tool: tool.name, destructive },
       })
     }
+    if (this.planModeEffective(sessionId) && !out.some((t) => t.name === 'present_plan')) out.push(this.planHostTool())
     return out
   }
 
   hostTools(sessionId: string): HostTool[] {
     const rt = this.runtime(sessionId)
-    // run 期间钉住工具集（插件被 idle-kill 不再导致工具漂移；调用时懒重启）
-    if (rt.activeRun && rt.pinnedTools) return rt.pinnedTools
-    return this.buildToolList(sessionId)
+    // run 期间钉住静态工具集；present_plan 按实时计划模式动态增删（批准后同轮退出计划模式立即撤下）
+    const base = (rt.activeRun && rt.pinnedTools) ? rt.pinnedTools : this.buildToolList(sessionId)
+    const wantPlan = this.planModeEffective(sessionId)
+    const hasPlan = base.some((t) => t.name === 'present_plan')
+    if (wantPlan === hasPlan) return base
+    if (!wantPlan) return base.filter((t) => t.name !== 'present_plan')
+    return [...base, this.planHostTool()]
   }
 
   chatTools(sessionId: string): ChatTool[] {
@@ -498,7 +736,7 @@ export class Host {
   }
 
   // ---------- 模块委托（公开 API 保持不变） ----------
-  makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[], opts: { sandbox?: boolean } = {}): ToolContext {
+  makeToolContext(sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[], opts: Parameters<ToolExecutor['makeToolContext']>[4] = {}): ToolContext {
     return this.toolExecutor.makeToolContext(sessionId, signal, deadlineMs, metaSink, opts)
   }
   executeToolCalls(sessionId: string, runId: string, toolCalls: any[], active: ActiveRun) {
@@ -513,10 +751,10 @@ export class Host {
   waitApproval(sessionId: string, approvalId: string, items: PlanItem[], reasons: string[], active: ActiveRun): Promise<ApprovalDecisionInternal> {
     return this.approvalGate.waitApproval(sessionId, approvalId, items, reasons, active)
   }
-  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user'): { ok: boolean; error?: string } {
-    return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by)
+  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user', feedback?: string): { ok: boolean; error?: string } {
+    return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by, feedback)
   }
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; attachments?: UserAttachment[]; queueDeleteIds?: string[] } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
     return this.runLoop.startRun(sessionId, text, opts)
   }
 
@@ -542,7 +780,7 @@ export class Host {
   treeSessions(rootId: string): SessionHeader[] { return this.agentTree.treeSessions(rootId) }
   subagentCreate(parentId: string, req: {
     description: string; prompt: string; name?: string; mode: 'fork' | 'spawn'; background: boolean
-    profileId?: string; providerId?: string; cwd?: string; isolation?: 'shared' | 'worktree'
+    profileId?: string; providerId?: string; model?: string; cwd?: string; isolation?: 'shared' | 'worktree'
   }): Promise<{ childId: string; name: string; isolation: 'shared' | 'worktree'; cwd: string; worktree?: SessionWorktree }> {
     return this.agentTree.subagentCreate(parentId, req)
   }
@@ -558,8 +796,31 @@ export class Host {
     return this.agentTree.agentSend(fromSessionId, toNameOrId, text)
   }
   agentList(sessionId: string, scope: 'children' | 'descendants') { return this.agentTree.agentList(sessionId, scope) }
+  agentInspect(fromSessionId: string, agentKey: string, limit?: number) { return this.agentTree.agentInspect(fromSessionId, agentKey, limit) }
+  agentWait(fromSessionId: string, agentKey: string, timeoutMs: number, signal: AbortSignal) { return this.agentTree.agentWait(fromSessionId, agentKey, timeoutMs, signal) }
+  agentInterrupt(fromSessionId: string, agentKey: string, level: 'soft' | 'hard', message?: string) { return this.agentTree.agentInterrupt(fromSessionId, agentKey, level, message) }
+  agentRetire(fromSessionId: string, agentKey: string, reason?: string) { return this.agentTree.agentRetire(fromSessionId, agentKey, reason) }
   isDescendant(s: SessionHeader, ancestorId: string): boolean { return this.agentTree.isDescendant(s, ancestorId) }
   retire(sessionId: string, reason: string) { this.agentTree.retire(sessionId, reason) }
+
+  /** 更新会话工作模式（仅空闲非归档会话；下一次 run 生效） */
+  updateSessionProfile(sessionId: string, profileId: string): SessionHeader {
+    const profile = this.config.profile(profileId)
+    if (!profile) throw new Error(`未知工作模式 ${profileId}`)
+    const rt = this.runtime(sessionId)
+    if (rt.activeRun) throw new Error('运行中无法切换工作模式')
+    const header = this.store.getSession(sessionId)
+    if (!header) throw new Error('未知 session')
+    if (header.retiredAt) throw new Error('会话已归档，请先恢复会话')
+    header.profileId = profileId
+    this.store.putSession(header)
+    rt.header = header
+    rt.pinnedTools = null
+    rt.lastEnv = ''
+    this.commit([{ t: 'session.config', projectId: header.projectId, sessionId, runId: null, payload: { profileId } }])
+    this.broadcast({ type: 'session', sessionId, name: header.name, profileId })
+    return header
+  }
 
   /** 更新会话工作目录（monorepo 子包等场景；运行中禁止修改） */
   updateSessionCwd(sessionId: string, cwd: string): SessionHeader {
@@ -570,10 +831,13 @@ export class Host {
     if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`目录不存在: ${abs}`)
     const header = this.store.getSession(sessionId)
     if (!header) throw new Error('未知 session')
+    if (header.retiredAt) throw new Error('会话已归档，请先恢复会话')
     header.cwd = abs
     this.store.putSession(header)
     rt.header = header
     rt.lastEnv = ''
+    this.commit([{ t: 'session.config', projectId: header.projectId, sessionId, runId: null, payload: { cwd: abs } }])
+    this.broadcast({ type: 'session', sessionId, name: header.name, cwd: abs })
     return header
   }
 
@@ -626,6 +890,7 @@ export class Host {
       const rt = this.runtimes.get(id)
       if (rt?.activeRun) {
         try { rt.activeRun.abort.abort() } catch {}
+        this.cancelPendingInteractions(rt)
         rt.activeRun = null
       }
       const waiters = this.settleWaiters.get(id)
@@ -646,34 +911,51 @@ export class Host {
   }
 
   // ---------- 队列与运行入口 ----------
-  enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string, attachmentsIn?: UserAttachment[]): { runId?: string; queued?: QueueItem } {
+  enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string, attachmentsIn?: UserAttachment[], contextRefs?: string[], modelOverride?: string): { runId?: string; queued?: QueueItem } {
     const rt = this.runtime(sessionId)
     if (rt.header.retiredAt || this.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
     const attachments = this.runLoop.prepareAttachments(attachmentsIn)
+    const cleanRefs = contextRefs?.length ? contextRefs.slice(0, 20) : undefined
+    // 显式指定模型时立即校验并记忆到会话，空闲后续轮次/投递/子代理沿用同一选择
+    if (providerIdOverride || modelOverride) {
+      const resolved = this.resolveSessionProvider(sessionId, { providerIdOverride, modelOverride })
+      if (resolved) {
+        this.recordSessionModel(sessionId, resolved.id, resolved.model)
+        rt.header = this.store.getSession(sessionId) ?? rt.header
+      }
+    }
+    const modelFields = {
+      ...(providerIdOverride ? { providerIdOverride } : {}),
+      ...(modelOverride ? { modelOverride } : {}),
+    }
     if (mode === 'abort-insert' && rt.activeRun) {
       // 持久化为 abort-insert 队列项，再中断当前 run；run 结束后由 drainQueue 最高优先消费
       const item: QueueItem = {
         id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: 'abort-insert', createdAt: Date.now(),
         ...(attachments?.length ? { attachments } : {}),
-        ...(providerIdOverride ? { providerIdOverride } : {}),
+        ...modelFields,
+        ...(cleanRefs ? { contextRefs: cleanRefs } : {}),
       }
       this.store.queuePush(item)
       this.broadcastQueue(rt.header.projectId)
       this.interrupt(sessionId, 'hard', { tree: false })
+      // 中断并发送语义是 hard + 注入 + 继续：不进入 queueHold 暂停，确保 run 收尾后 drainQueue 消费该项
+      rt.queueHold = false
       return { queued: item }
     }
     if (rt.activeRun) {
       const item: QueueItem = {
         id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: mode === 'insert' ? 'insert' : 'queue', createdAt: Date.now(),
         ...(attachments?.length ? { attachments } : {}),
-        ...(providerIdOverride ? { providerIdOverride } : {}),
+        ...modelFields,
+        ...(cleanRefs ? { contextRefs: cleanRefs } : {}),
       }
       this.store.queuePush(item)
       this.broadcast({ type: 'queue', projectId: rt.header.projectId, items: this.store.queueList(rt.header.projectId) })
       return { queued: item }
     }
     rt.queueHold = false
-    const runId = this.startRun(sessionId, text, { providerIdOverride, attachments })
+    const runId = this.startRun(sessionId, text, { providerIdOverride, modelOverride, attachments, contextRefs: cleanRefs })
     return { runId }
   }
 
@@ -694,7 +976,9 @@ export class Host {
     rt.queueHold = false
     const runId = this.startRun(item.sessionId, item.text, {
       providerIdOverride: item.providerIdOverride,
+      modelOverride: item.modelOverride,
       attachments: item.attachments,
+      contextRefs: item.contextRefs,
       queueDeleteIds: [id],
     })
     this.broadcastQueue(item.projectId)
@@ -720,7 +1004,9 @@ export class Host {
       try {
         this.startRun(sessionId, abortInsert.text, {
           providerIdOverride: abortInsert.providerIdOverride,
+          modelOverride: abortInsert.modelOverride,
           attachments: abortInsert.attachments,
+          contextRefs: abortInsert.contextRefs,
           queueDeleteIds: [abortInsert.id],
         })
         this.broadcastQueue(rt.header.projectId)
@@ -741,7 +1027,9 @@ export class Host {
       try {
         this.startRun(sessionId, next.text, {
           providerIdOverride: next.providerIdOverride,
+          modelOverride: next.modelOverride,
           attachments: next.attachments,
+          contextRefs: next.contextRefs,
           queueDeleteIds: [next.id],
         })
         this.broadcastQueue(rt.header.projectId)
@@ -763,13 +1051,15 @@ export class Host {
       if (level === 'soft') {
         active.stopIntent = 'soft'
         active.soft = true
-        // 待审立即结束（按拒绝处理，由 toolexecutor 标记“软中断未执行”）
+        // 待审与交互提问立即结束（按拒绝处理，由 toolexecutor 标记未执行）
         for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
+        this.cancelPendingInteractions(rt)
       } else {
         active.stopIntent = 'hard'
         rt.queueHold = true
         active.abort.abort()
         for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
+        this.cancelPendingInteractions(rt)
       }
     }
     return { ok: true }
@@ -843,11 +1133,11 @@ export class Host {
 
   /** 摘要式上下文压缩：把最后一条用户消息之前的旧历史折叠为 ctx.compact 事件（自动/手动共用） */
   async compactSession(sessionId: string, opts: {
-    trigger?: 'auto' | 'manual'; runId?: string | null; messages?: any[]; provider?: any; signal?: AbortSignal
+    trigger?: 'auto' | 'manual'; runId?: string | null; messages?: any[]; provider?: any; signal?: AbortSignal; instructions?: string
   } = {}): Promise<{ ok: true; seq: number; summary: string; fromSeq: number; toSeq: number; model: string; usage: any }> {
     const rt = this.runtime(sessionId)
     const profile = this.profileFor(sessionId)
-    const provider = opts.provider ?? this.config.providerForProfile(profile)
+    const provider = opts.provider ?? rt.activeRun?.provider ?? rt.lastProvider ?? this.resolveSessionProvider(sessionId)
     if (!provider) throw new Error('未配置 provider：无法生成上下文摘要')
     let msgs = opts.messages
     if (!msgs) {
@@ -872,7 +1162,7 @@ export class Host {
     old = old.filter((m: any) => typeof m?._seq === 'number' && m._seq > 0)
     if (!old.length) throw new Error('没有可压缩的早期历史')
     if (old.length === 1 && String(old[0].content ?? '').startsWith('[上下文摘要')) throw new Error('没有可压缩的早期历史（已只剩摘要）')
-    const res = await summarizeMessages(this, provider, old, { signal: opts.signal })
+    const res = await summarizeMessages(this, provider, old, { signal: opts.signal, instructions: opts.instructions })
     const fromSeq = Math.min(...old.map((m: any) => m._seq))
     const toSeq = Math.max(...old.map((m: any) => m._seq))
     const committed = this.commit([{
@@ -887,16 +1177,29 @@ export class Host {
     const entries = this.store.journalForCall(callId).filter((j) => j.sessionId === sessionId)
     const intents = entries.filter((j) => j.kind === 'intent')
     const results = entries.filter((j) => j.kind === 'result')
-    if (!intents.length && !results.length) return null
-    const readPre = (e: any): string => (e?.preBlobRef ? this.store.blobGet(e.preBlobRef) : '')
+    // 无 result 表示写入未实际产生 meta（如工具执行失败）→ 不伪造整文件删除 diff
+    if (!intents.length || !results.length) return null
+    const decodeBlob = (ref: string | null | undefined): string => {
+      if (!ref || !this.store.blobExists(ref)) return ''
+      const bytes = this.store.blobGetBytes(ref)
+      const dec = decodeTextBytes(bytes)
+      return dec.ok ? dec.fmt.viewText : Buffer.from(bytes).toString('utf8')
+    }
+    const readPre = (e: any): string => decodeBlob(e?.preBlobRef)
     const readPost = (e: any, p: string): string => {
-      if (e?.postBlobRef && this.store.blobExists(e.postBlobRef)) return this.store.blobGet(e.postBlobRef)
+      if (e?.postBlobRef && this.store.blobExists(e.postBlobRef)) return decodeBlob(e.postBlobRef)
       if (e?.postHash) {
-        try { const cur = fs.readFileSync(p, 'utf8'); if (hashBytes(cur) === e.postHash) return cur } catch {}
+        try {
+          const bytes = fs.readFileSync(p)
+          if (hashBytes(bytes) === e.postHash) {
+            const dec = decodeTextBytes(bytes)
+            return dec.ok ? dec.fmt.viewText : bytes.toString('utf8')
+          }
+        } catch {}
       }
       return ''
     }
-    // 多路径（Move：source + destination；各自有独立 journal intent/result）→ 合并 diff；单路径保持旧行为
+    // 多路径（Move / Bash 多文件变更）→ 合并带路径分隔头的 diff；单路径保持原行为
     const paths = [...new Set([...intents.map((i) => i.path), ...results.map((r) => r.path)])]
     if (paths.length > 1) {
       const blocks: string[] = []
@@ -905,11 +1208,10 @@ export class Host {
         const intent = intents.find((i) => i.path === p)
         const result = results.find((r) => r.path === p)
         const a = readPre(intent)
-        // Move 源路径没有 result 条目 = 已移走（后像为空）
         const b = result ? readPost(result, p) : ''
         if (!pre && a) pre = a
         if (b) post = b
-        blocks.push(diffText(a, b, p))
+        blocks.push(`diff --git a/${p} b/${p}\n` + diffText(a, b, p))
       }
       return { path: paths.join(' → '), diff: blocks.join('\n'), pre, post }
     }
@@ -921,7 +1223,7 @@ export class Host {
     return { path: intent.path, diff: diffText(pre, post, intent.path), pre, post }
   }
 
-  // ---------- 回合级撤销（Checkpoints：基于 journal pre/post blob；仅 Write/Edit/MultiEdit/Delete/Move） ----------
+  // ---------- 回合级文件撤销（Checkpoints：基于 journal pre/post blob；文件工具及有 journal 记录的 Bash/git） ----------
   undoRun(sessionId: string, opts: { runId?: string } = {}): {
     ok: boolean; restored: number; skipped: string[]; error?: string; conflicts?: string[]
   } {
@@ -936,10 +1238,17 @@ export class Host {
       if (e.t === 'tool.started' && e.runId === run.runId && !callIds.includes(e.payload.callId)) callIds.push(e.payload.callId)
     }
     const undoable = new Set(['Write', 'Edit', 'MultiEdit', 'Delete', 'Move'])
-    const calls = callIds.map((id) => proj.toolCalls.get(id)).filter((tc): tc is NonNullable<typeof tc> => !!tc && undoable.has(tc.tool) && tc.outcome === 'ok')
+    const calls = callIds.map((id) => proj.toolCalls.get(id)).filter((tc): tc is NonNullable<typeof tc> => {
+      if (!tc) return false
+      if (undoable.has(tc.tool)) return tc.outcome === 'ok'
+      if (tc.tool === 'Bash' || tc.tool === 'git') {
+        return this.store.journalForCall(tc.callId).some((j) => j.sessionId === sessionId)
+      }
+      return false
+    })
     if (!calls.length) return { ok: false, restored: 0, skipped: [], error: '该回合没有可撤销的文件修改' }
 
-    interface Action { path: string; exists: boolean; restore: string | null } // restore=null → 删除
+    interface Action { path: string; exists: boolean; restore: Uint8Array | null; mode?: number } // restore=null → 删除
     const actions: Action[] = []
     const conflicts: string[] = []
     const seen = new Set<string>()
@@ -967,11 +1276,11 @@ export class Host {
           conflicts.push(`${p}（当前内容与该回合写入后的 hash 不一致）`)
           continue
         }
-        // 还原到 intent 前像：有 preBlobRef → 写回；existed=false 或 deleted → 删除
-        const pre = intent?.preBlobRef ? this.store.blobGet(intent.preBlobRef) : null
+        // 还原到 intent 前像：有 preBlobRef → 按原始字节写回；existed=false 或 deleted → 删除
+        const pre = intent?.preBlobRef ? this.store.blobGetBytes(intent.preBlobRef) : null
         const expectedPreExists = intent ? (intent.existed === true || !!intent.preBlobRef) : false
-        const restore = expectedPreExists ? (pre ?? '') : null
-        actions.push({ path: p, exists: curExists, restore })
+        const restore = expectedPreExists ? (pre ?? new Uint8Array()) : null
+        actions.push({ path: p, exists: curExists, restore, mode: intent?.mode })
       }
     }
     if (conflicts.length) return { ok: false, restored: 0, skipped: [], error: '冲突：文件已变化，拒绝撤销', conflicts }
@@ -985,6 +1294,7 @@ export class Host {
           fs.mkdirSync(path.dirname(a.path), { recursive: true })
           const tmp = `${a.path}.aganto-undo-${process.pid}-${Date.now()}`
           fs.writeFileSync(tmp, a.restore)
+          if (a.mode !== undefined) { try { fs.chmodSync(tmp, a.mode & 0o7777) } catch {} }
           fs.renameSync(tmp, a.path)
         }
         restored++
@@ -1115,6 +1425,7 @@ export class Host {
       rt.queueHold = true
       try { active.abort.abort() } catch {}
       for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
+      this.cancelPendingInteractions(rt)
       waits.push(active.done)
     }
     if (waits.length) {
@@ -1130,7 +1441,10 @@ export class Host {
 
   close() {
     this.closed = true
-    for (const rt of this.runtimes.values()) rt.activeRun?.abort.abort()
+    for (const rt of this.runtimes.values()) {
+      rt.activeRun?.abort.abort()
+      this.cancelPendingInteractions(rt)
+    }
     for (const [, job] of this.jobs) {
       if (job.timer) clearTimeout(job.timer)
       if (!job.done) {
@@ -1149,6 +1463,7 @@ export class Host {
 // ---------- helpers ----------
 /** 简易 unified diff：公共前后缀裁剪 */
 export function diffText(a: string, b: string, label: string): string {
+  if (a.includes('\u0000') || b.includes('\u0000')) return `Binary files differ: ${label}`
   const al = a.split('\n'), bl = b.split('\n')
   let start = 0
   while (start < al.length && start < bl.length && al[start] === bl[start]) start++

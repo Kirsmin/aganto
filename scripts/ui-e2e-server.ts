@@ -54,6 +54,15 @@ const mock = mockProvider((body) => {
   for (let i = body.messages.length - 1; i >= 0; i--) if (body.messages[i].role === 'user') { lastUserIdx = i; break }
   const toolCount = body.messages.slice(lastUserIdx + 1).filter((m: any) => m.role === 'tool').length
   const step: ScriptStep = { chunkDelayMs: 30, chunks: 8 }
+  if (u.includes('E2E_PLAN_FLOW')) {
+    const fast = { chunkDelayMs: 1, chunks: 1 }
+    if (toolCount === 0) return { ...fast, toolCalls: [{ id: 'e2e-p-bash', name: 'Bash', args: { command: 'echo canary > e2e-canary-should-not-exist.txt' } }] }
+    if (toolCount === 1) return { ...fast, toolCalls: [{ id: 'e2e-p-wr', name: 'Write', args: { file_path: 'e2e-forbidden-plan.txt', content: 'should-not-land' } }] }
+    if (toolCount === 2) return { ...fast, toolCalls: [{ id: 'e2e-p-pp1', name: 'present_plan', args: { plan: 'E2E_PLAN_V1\n\n1. 创建输出文件' } }] }
+    if (toolCount === 3) return { ...fast, toolCalls: [{ id: 'e2e-p-pp2', name: 'present_plan', args: { plan: 'E2E_PLAN_V2_REVISED\n\n1. 加入校验后创建输出文件' } }] }
+    if (toolCount === 4) return { ...fast, toolCalls: [{ id: 'e2e-p-wok', name: 'Write', args: { file_path: 'e2e-plan-output.txt', content: 'PLAN_APPROVED_DISK_OK' } }] }
+    return { ...fast, content: 'E2E_PLAN_DONE' }
+  }
   if (u.includes('改文件') || u.includes('编辑')) {
     if (toolCount === 0) return { ...step, reasoning: '用户想修改文件，我先读取内容确认。', toolCalls: [{ id: cid(), name: 'Read', args: { file_path: 'hello.txt' } }] }
     if (toolCount === 1) return { ...step, toolCalls: [{ id: cid(), name: 'Edit', args: { file_path: 'hello.txt', old_string: 'hello', new_string: '你好' } }] }
@@ -88,13 +97,15 @@ const host = new Host({ dataDir })
 host.config.saveProviders([{
   id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model',
   thinking: 'off', reasoningPassback: 'always', supportsTools: true,
-  cacheUsageFields: 'none', ignoredParams: [],
+  cacheUsageFields: 'none', ignoredParams: [], contextWindow: 128000,
 } as any])
+mock.models.splice(0, mock.models.length, 'mock-model', 'mock-fast', 'mock-think')
 host.config.saveProfiles([{
   id: 'default', name: '默认模式', systemPrompt: '你是 Aganto 测试助手',
   tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash', 'git', 'Delete', 'Move', 'TodoWrite', 'expand', 'subagent', 'send_message', 'list_agents'],
   providerId: 'mock', params: {},
 } as any])
+host.config.ensureBuiltinProfiles()
 
 if (!host.store.getProject?.('p1')) {
   const project: Project = { id: 'p1', path: workspace, name: path.basename(workspace), permission: 'auto', createdAt: Date.now() }

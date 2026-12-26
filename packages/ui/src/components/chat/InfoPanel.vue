@@ -3,24 +3,56 @@ import { ref, computed, watch } from 'vue'
 import { store, sessionUsage, todos, toast } from '../../store'
 import { todoSummaryOf } from '../../todoSummary'
 import { api } from '../../api'
-import { retireSession, restoreSession, deleteSession } from '../../actions'
+import { retireSession, restoreSession, deleteSession, setSessionCwdLocal, refreshContextEstimate } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
 import { fmtTok, permissionLabel, fmtDate } from '../../utils'
+import { resolveEffectiveModelSelection } from '../../modelOptions'
+import { providerModels } from '@aganto/schema'
 import { copyTextSafe } from '../../clipboard'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
+import Dialog from '../ui/Dialog.vue'
+import FolderPicker from '../FolderPicker.vue'
 import Spinner from '../ui/Spinner.vue'
 
 const emit = defineEmits<{ close: [] }>()
 
 const prof = computed(() => store.profiles.find(p => p.id === (store.session?.profileId || store.profileId)))
-const provider = computed(() => {
-  const pid = prof.value?.providerId
-  return store.providers.find(x => x.id === pid)
+const curModelSel = computed(() => resolveEffectiveModelSelection(
+  store.providers,
+  store.modelSelectionBySession[store.sessionId || ''] ?? null,
+  store.session ? { providerId: store.session.modelProviderId || '', model: store.session.modelName || '' } : null,
+))
+const modelContextWindow = computed(() => {
+  const sel = curModelSel.value
+  if (!sel) return 0
+  const prov = store.providers.find(x => x.id === sel.providerId)
+  if (!prov) return 0
+  return providerModels(prov).find(m => m.model === sel.model)?.contextWindow ?? prov.contextWindow ?? 0
 })
-const ctxWindow = computed(() => provider.value?.contextWindow || 128000)
+const ctxWindow = computed(() => store.ctxWindow || modelContextWindow.value || 0)
 const ctxPct = computed(() => ctxWindow.value ? Math.min(100, Math.max(0, store.ctxTokens / ctxWindow.value * 100)) : 0)
+
+const cwdPickOpen = ref(false)
+const cwdPickerCreating = ref(false)
+const cwdBusy = ref(false)
+const sessionBusy = computed(() => store.run?.status === 'running' || store.run?.status === 'waiting-approval')
+async function applyCwd(paths: string[]) {
+  const p = paths[0]
+  if (!p || !store.sessionId || cwdBusy.value) return
+  cwdBusy.value = true
+  try {
+    const r = await api.setSessionCwd(store.sessionId, p)
+    if (r?.cwd) {
+      setSessionCwdLocal(store.sessionId, r.cwd)
+      void refreshContextEstimate()
+      cwdPickOpen.value = false
+      toast('已更新工作目录')
+    }
+  } catch (e: any) { toast('修改工作目录失败：' + e.message, true) }
+  finally { cwdBusy.value = false }
+}
 const ctxPctText = computed(() => ctxPct.value.toFixed(1) + '%')
 const cachePctText = computed(() => {
   if (!sessionUsage.value.inputTokens) return '0%'
@@ -96,12 +128,13 @@ async function confirmDelete() {
         <h3 class="sec-title">上下文占用</h3>
         <div class="ctx-usage-box">
           <div class="ctx-pct-line">
-            <span class="ctx-pct">{{ ctxPctText }}</span>
-            <span class="ctx-sub">≈{{ fmtTok(store.ctxTokens) }} / {{ fmtTok(ctxWindow) }} Token</span>
+            <span v-if="ctxWindow" class="ctx-pct">{{ ctxPctText }}</span>
+            <span v-else class="ctx-pct" style="font-size:20px">≈{{ fmtTok(store.ctxTokens) }} Token</span>
+            <span class="ctx-sub"><template v-if="ctxWindow">≈{{ fmtTok(store.ctxTokens) }} / {{ fmtTok(ctxWindow) }} Token</template><template v-else>未设置窗口上限</template></span>
           </div>
           <div class="ctx-ring-line">
             <ContextRing :pct="ctxPct" :size="32" :stroke="2.8" class="ctx-panel-ring" />
-            <span class="ctx-ring-label">已占用 {{ ctxPctText }}<template v-if="ctxWindow"> · 剩余约 {{ fmtTok(Math.max(0, ctxWindow - store.ctxTokens)) }} Token</template></span>
+            <span class="ctx-ring-label"><template v-if="ctxWindow">已占用 {{ ctxPctText }} · 剩余约 {{ fmtTok(Math.max(0, ctxWindow - store.ctxTokens)) }} Token</template><template v-else>可在模型服务高级设置中配置上下文窗口</template></span>
           </div>
         </div>
       </section>
@@ -142,8 +175,12 @@ async function confirmDelete() {
         <h3 class="sec-title">会话</h3>
         <div class="settings-group">
           <div class="sg-row compact"><span class="rlabel">工作模式</span><span class="v">{{ profileName }}</span></div>
-          <div class="sg-row compact"><span class="rlabel">模型服务</span><span class="v mono">{{ provider?.model || '—' }}</span></div>
+          <div class="sg-row compact"><span class="rlabel">当前模型</span><span class="v mono" :title="curModelSel ? curModelSel.providerId + ' / ' + curModelSel.model : ''">{{ curModelSel?.model || '—' }}</span></div>
           <div class="sg-row compact"><span class="rlabel">确认方式</span><span class="v">{{ permissionLabel(store.permission) }}</span></div>
+          <div class="sg-row compact cwd-row">
+            <span class="rlabel">工作目录<span class="v-sub block-sub" :title="store.session?.cwd">{{ store.session?.cwd || '—' }}</span></span>
+            <button class="btn xs outline" type="button" :disabled="sessionBusy || isRetired || cwdBusy" :title="sessionBusy ? '运行中不可修改工作目录' : '浏览并更换会话工作目录'" @click="cwdPickOpen = true">更改</button>
+          </div>
           <button class="sg-row compact sg-btn" type="button" title="点击复制会话 ID" @click="copySessionId">
             <span class="rlabel">会话 ID</span>
             <span class="v mono ellip">{{ store.sessionId || '—' }}</span>
@@ -197,6 +234,24 @@ async function confirmDelete() {
         </div>
       </section>
     </div>
+
+    <Dialog
+      v-if="cwdPickOpen"
+      title="选择会话工作目录"
+      :desc="`当前项目：${store.projects.find(p => p.id === store.projectId)?.name || ''}`"
+      size="lg"
+      :close-on-esc="!cwdPickerCreating"
+      :close-on-overlay="!cwdPickerCreating"
+      @close="cwdPickOpen = false"
+    >
+      <FolderPicker
+        :default-path="store.session?.cwd || ''"
+        primary-label="使用此文件夹"
+        @select="applyCwd"
+        @cancel="cwdPickOpen = false"
+        @creating-change="cwdPickerCreating = $event"
+      />
+    </Dialog>
 
     <ConfirmDialog
       v-if="deleteDlg"
@@ -259,6 +314,8 @@ async function confirmDelete() {
 .v { font-size: var(--text-xs); color: var(--color-text); }
 .v-sub { color: var(--color-text-faint); margin-left: 2px; }
 .ellip { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.block-sub { display: block; margin-left: 0; margin-top: 2px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+.cwd-row { justify-content: space-between; }
 .sg-btn { width: 100%; text-align: left; background: transparent; transition: background var(--duration-fast); }
 .sg-btn:hover { background: var(--color-hover); }
 .row-label { flex-direction: row; align-items: center; gap: var(--space-2); color: var(--color-text); font-size: var(--text-sm); font-weight: var(--weight-regular); }

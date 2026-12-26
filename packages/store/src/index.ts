@@ -253,7 +253,11 @@ export class Store {
 
   private insertQueueRow(item: QueueItem) {
     const ord = (this.db.query('SELECT COALESCE(MAX(ord),0)+1 AS o FROM queue').get() as any).o
-    const meta = item.providerIdOverride ? JSON.stringify({ providerIdOverride: item.providerIdOverride }) : null
+    const metaObj: Record<string, unknown> = {}
+    if (item.providerIdOverride) metaObj.providerIdOverride = item.providerIdOverride
+    if (item.modelOverride) metaObj.modelOverride = item.modelOverride
+    if (item.contextRefs?.length) metaObj.contextRefs = item.contextRefs
+    const meta = Object.keys(metaObj).length ? JSON.stringify(metaObj) : null
     this.db.query('INSERT INTO queue(id,project_id,session_id,text,mode,created_at,ord,attachments,meta) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(item.id, item.projectId, item.sessionId, item.text, item.mode, item.createdAt, ord,
         item.attachments?.length ? JSON.stringify(item.attachments) : null, meta)
@@ -464,6 +468,10 @@ export class Store {
       try {
         const meta = JSON.parse(r.meta)
         if (typeof meta?.providerIdOverride === 'string') item.providerIdOverride = meta.providerIdOverride
+        if (typeof meta?.modelOverride === 'string') item.modelOverride = meta.modelOverride
+        if (Array.isArray(meta?.contextRefs) && meta.contextRefs.every((x: unknown) => typeof x === 'string')) {
+          item.contextRefs = meta.contextRefs
+        }
       } catch { /* 忽略损坏的 meta 列 */ }
     }
     return item
@@ -473,7 +481,12 @@ export class Store {
   }
   queueSetMode(id: string, mode: QueueItem['mode'], providerIdOverride?: string) {
     if (providerIdOverride !== undefined) {
-      this.db.query('UPDATE queue SET mode=?, meta=? WHERE id=?').run(mode, JSON.stringify({ providerIdOverride }), id)
+      const prev = this.queueGet(id)
+      const metaObj: Record<string, unknown> = {}
+      if (providerIdOverride) metaObj.providerIdOverride = providerIdOverride
+      if (prev?.modelOverride) metaObj.modelOverride = prev.modelOverride
+      if (prev?.contextRefs?.length) metaObj.contextRefs = prev.contextRefs
+      this.db.query('UPDATE queue SET mode=?, meta=? WHERE id=?').run(mode, Object.keys(metaObj).length ? JSON.stringify(metaObj) : null, id)
     } else {
       this.db.query('UPDATE queue SET mode=? WHERE id=?').run(mode, id)
     }

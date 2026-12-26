@@ -42,7 +42,7 @@ const messages = computed<any[]>(() => ctx.value?.messages || [])
 const filteredItems = computed(() => filterByRole(items.value, roleFilter.value))
 const filteredMessages = computed(() => filterByRole(messages.value, roleFilter.value))
 const roleCounts = computed(() => countByRole(items.value))
-const selectedSeqs = computed<number[]>(() => items.value.filter(h => sel[h.seq]).map(h => h.seq))
+const selectedSeqs = computed<number[]>(() => items.value.filter(h => sel[h.seq] && !h.isCompaction).map(h => h.seq))
 
 async function load() {
   const sid = store.sessionId
@@ -53,6 +53,7 @@ async function load() {
     if (store.sessionId !== sid) return
     ctx.value = r
     if (typeof r?.estimateTokens === 'number') store.ctxTokens = r.estimateTokens
+    if (typeof r?.contextWindow === 'number') store.ctxWindow = r.contextWindow
     const alive = new Set<number>((r?.items || []).map((h: any) => h.seq))
     for (const k of Object.keys(sel)) {
       if (!alive.has(Number(k))) delete sel[Number(k)]
@@ -63,18 +64,26 @@ async function load() {
 }
 
 function setFilter(f: RoleFilter) { roleFilter.value = f }
-function toggleSel(seq: number) { sel[seq] = !sel[seq] }
+function toggleSel(seq: number) {
+  const item = items.value.find(h => h.seq === seq)
+  if (item?.isCompaction) return
+  sel[seq] = !sel[seq]
+}
 
-const allVisibleSelected = computed(() => filteredItems.value.length > 0 && filteredItems.value.every(h => sel[h.seq]))
+const selectableItems = computed(() => items.value.filter(h => !h.isCompaction))
+const allVisibleSelected = computed(() => filteredItems.value.some(h => !h.isCompaction) && filteredItems.value.filter(h => !h.isCompaction).every(h => sel[h.seq]))
 function selAll() {
+  const visible = filteredItems.value.filter(h => !h.isCompaction)
+  if (!visible.length) return
   const next = !allVisibleSelected.value
-  for (const h of filteredItems.value) sel[h.seq] = next
+  for (const h of visible) sel[h.seq] = next
 }
 
 function anchor(): number | null {
   const s = selectedSeqs.value
   if (s.length) return s[s.length - 1]
-  if (items.value.length) return items.value[items.value.length - 1].seq
+  const real = selectableItems.value
+  if (real.length) return real[real.length - 1].seq
   return 0
 }
 
@@ -315,14 +324,15 @@ onUnmounted(() => clearTimeout(quoteTimer))
           <div class="ctx-list">
             <div
               v-for="h in filteredItems" :key="h.seq"
-              class="ctx-row" :class="{ sel: sel[h.seq] }"
-              :data-seq="h.seq" :data-role="h.role"
+              class="ctx-row" :class="{ sel: sel[h.seq] && !h.isCompaction, 'ctx-row-compact': !!h.isCompaction }"
+              :data-seq="h.seq" :data-role="h.role" :data-compaction="h.isCompaction ? '1' : undefined"
               @click="toggleSel(h.seq)"
             >
               <div class="ctx-row-head">
-                <input type="checkbox" :checked="!!sel[h.seq]" aria-label="选择该条上下文" @click.stop="toggleSel(h.seq)" />
+                <input type="checkbox" :checked="!!sel[h.seq]" :disabled="!!h.isCompaction" aria-label="选择该条上下文" @click.stop="toggleSel(h.seq)" />
                 <span class="seq mono">#{{ h.seq }}</span>
-                <span class="role-tag" :class="roleTagClass(h.role)">{{ roleLabel(h.role) }}</span>
+                <span class="role-tag" :class="h.isCompaction ? 'rt-compact' : roleTagClass(h.role)">{{ h.isCompaction ? '压缩摘要' : roleLabel(h.role) }}</span>
+                <span v-if="h.isCompaction" class="tag warn">不可单独移除</span>
                 <template v-if="h.role === 'tool'">
                   <span class="tool-name">{{ h.toolName || '工具' }}</span>
                   <span v-if="h.toolOutcome" :class="outcomeTagClass(h.toolOutcome)">{{ TOOL_OUTCOME_LABELS[h.toolOutcome] || h.toolOutcome }}</span>
@@ -503,6 +513,8 @@ onUnmounted(() => clearTimeout(quoteTimer))
 .rt-user { background: var(--color-accent-soft); color: var(--color-link); }
 .rt-assistant { background: color-mix(in srgb, var(--color-context-assistant) 14%, transparent); color: var(--color-context-assistant); }
 .rt-tool { background: color-mix(in srgb, var(--color-orange) 14%, transparent); color: var(--color-orange); }
+.rt-compact { background: color-mix(in srgb, var(--color-context-compaction) 14%, transparent); color: var(--color-context-compaction); }
+.ctx-row-compact { opacity: 0.85; }
 .rt-system, .rt-other { background: var(--color-fill-2); color: var(--color-text-muted); }
 .tool-name { font-size: var(--text-xs); font-weight: var(--weight-medium); color: var(--color-text); }
 .h-meta { font-size: var(--text-2xs); color: var(--color-text-faint); font-variant-numeric: tabular-nums; }

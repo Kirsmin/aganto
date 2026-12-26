@@ -3,9 +3,9 @@ import * as fs from 'node:fs'
 import type { PlanItem, SensitiveRule, PermissionMode } from '@aganto/schema'
 import type { Store } from '@aganto/store'
 
-// 免审白名单：只保留无文件系统/网络/子代理副作用的纯展示类工具。
+// 免审白名单：无文件系统副作用的纯展示/交互工具（present_plan / ask_user_question 自身负责等待用户，不能再弹普通审批）。
 // 注意：readonly 不等于免审——敏感路径读取、出站网络、子代理副作用都要过规则。
-export const APPROVAL_WHITELIST = new Set(['TodoWrite', 'expand', 'list_agents', 'job_output'])
+export const APPROVAL_WHITELIST = new Set(['TodoWrite', 'expand', 'list_agents', 'job_output', 'present_plan', 'ask_user_question'])
 // 静态声明 readonly 但实际会产生副作用（发起 LLM 运行/杀进程）的工具
 export const SIDE_EFFECT_READONLY = new Set(['subagent', 'send_message', 'job_kill'])
 
@@ -72,7 +72,7 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
     if (APPROVAL_WHITELIST.has(item.tool)) continue
 
     const sideEffectReadonly = SIDE_EFFECT_READONLY.has(item.tool)
-    const pureReadonly = item.readonly && !sideEffectReadonly
+    const pureReadonly = (item.readonly && !sideEffectReadonly) || item.readOnlyCmd === true
     const hits: string[] = []
 
     // 所有绝对路径资源键同时检查词法路径与真实路径（防 symlink 逃逸）
@@ -112,7 +112,7 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
     }
     if (rulesByKind('network').length) {
       const cmd = item.tool === 'Bash' ? String(item.argv?.command ?? '') : ''
-      if (item.intent?.kind === 'network' || item.tool === 'web_fetch' || (item.tool === 'Bash' && NETWORK_RE.test(cmd))) {
+      if (item.intent?.kind === 'network' || item.tool === 'web_fetch' || (item.tool === 'Bash' && !item.readOnlyCmd && NETWORK_RE.test(cmd))) {
         hits.push('出站网络')
       }
     }
@@ -121,7 +121,7 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
     if (input.mode === 'manual' && !pureReadonly) {
       hits.push('人工档位：写操作/副作用需人审')
     }
-    if (input.mode === 'auto' && item.tool === 'Bash' && !input.sandboxAvailable) {
+    if (input.mode === 'auto' && item.tool === 'Bash' && !input.sandboxAvailable && !item.readOnlyCmd) {
       hits.push('未启用命令沙箱（bwrap/sandbox-exec），Bash 需人审')
     }
 

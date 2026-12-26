@@ -1,7 +1,7 @@
 // Aganto 工具契约类型（docs/CONTRACT.md 第 1 节）
 // 共享类型从 @aganto/schema 导入，禁止手写重复类型。
-// Undo 机制已移除：以 readonly/destructive 表达审批语义。
-import type { ToolIntent, ToolImageResult } from '@aganto/schema'
+// 以 readonly/destructive 表达审批语义；文件回滚由 host checkpoint/undo 基于 journal 提供。
+import type { ToolIntent, ToolImageResult, QuestionItem } from '@aganto/schema'
 import type { ZodType } from 'zod'
 
 export type { ToolIntent }
@@ -23,11 +23,41 @@ export interface FileOpMeta {
   inode?: number
 }
 
+export type WriteEncoding = 'utf8' | 'utf16le' | 'utf16be'
+
 export interface FsJournalService {
   // 原子写：读前像 hash → 同目录 temp → fsync → chmod → rename → fsync 目录
-  writeFile(path: string, content: string): Promise<FileOpMeta>
+  writeFile(path: string, content: string, opts?: { encoding?: WriteEncoding }): Promise<FileOpMeta>
   deleteFile(path: string): Promise<FileOpMeta> // 前像落 blob（diff/对账用）
   moveFile(src: string, dst: string): Promise<FileOpMeta>
+}
+
+export interface AgentListRow {
+  id: string
+  name: string
+  label: string
+  status: 'running' | 'waiting-approval' | 'idle' | 'retired'
+  mode: string
+  model?: string
+  providerId?: string
+  lastActivity?: string
+  pendingApprovals?: number
+  stopReason?: string
+  depth?: number
+  cwd?: string
+  isolation?: string
+}
+
+export interface AgentInspectResult extends AgentListRow {
+  finalText: string
+  error?: string
+  recent: string[]
+  usage: { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }
+  createdAt: number
+  lastEventTs: number
+  worktreePath?: string
+  worktreeBranch?: string
+  waitTimedOut?: boolean
 }
 
 export interface SubagentService {
@@ -39,6 +69,7 @@ export interface SubagentService {
     background: boolean
     profileId?: string
     providerId?: string
+    model?: string
     cwd?: string
     isolation?: 'shared' | 'worktree'
   }): Promise<{
@@ -49,13 +80,11 @@ export interface SubagentService {
   }>
   awaitSettled(childId: string, signal: AbortSignal): Promise<{ stopReason: string; finalText: string }>
   send(toNameOrId: string, text: string): Promise<{ messageId: string }> // 相对当前 session 解析相邻血缘
-  list(scope: 'children' | 'descendants'): Array<{
-    id: string
-    name: string
-    label: string
-    status: 'running' | 'idle' | 'retired'
-    mode: string
-  }>
+  list(scope: 'children' | 'descendants'): AgentListRow[]
+  inspect?(agentKey: string, limit?: number): AgentInspectResult
+  wait?(agentKey: string, timeoutMs: number, signal: AbortSignal): Promise<AgentInspectResult>
+  interrupt?(agentKey: string, level: 'soft' | 'hard', message?: string): Promise<{ id: string; name: string; wasRunning: boolean }>
+  retire?(agentKey: string, reason?: string): { id: string; name: string; alreadyRetired?: boolean }
 }
 
 export interface JobInfo { jobId: string; command: string; done: boolean; exitCode: number | null }
@@ -67,8 +96,14 @@ export interface JobService {
   list(): JobInfo[]
 }
 
+export interface InteractionService {
+  presentPlan(plan: string, signal: AbortSignal): Promise<{ decision: 'approve' | 'reject'; feedback?: string }>
+  askQuestion(questions: QuestionItem[], signal: AbortSignal): Promise<{ outcome: 'answered' | 'dismissed'; answers?: Record<string, string> }>
+}
+
 export interface ToolContext {
   sessionId: string
+  callId?: string
   projectId: string
   cwd: string // session 工作目录（绝对）
   workspaceRoot: string // project 根（绝对）
@@ -76,6 +111,10 @@ export interface ToolContext {
   deadlineMs: number // 默认 120_000
   /** 在 OS 沙箱中执行（auto 档免审 Bash）；缺省 false */
   sandbox?: boolean
+  /** 在只读 OS 沙箱中执行 Bash（workspace 只读挂载）；优先于 sandbox */
+  sandboxReadonly?: boolean
+  /** 当前会话实际可用工具名，用于工具错误/续读提示不引导不存在的工具 */
+  enabledTools?: string[]
   services: {
     fs: FsJournalService
     blobPut(data: string | Uint8Array): Promise<string>
@@ -84,6 +123,7 @@ export interface ToolContext {
     hasRead(filePath: string, hash?: string): boolean // Edit 前检查（session 内；带 hash 时校验文件未被外部改动）
     subagents: SubagentService
     jobs: JobService
+    interaction: InteractionService
   }
 }
 

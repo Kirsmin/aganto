@@ -17,7 +17,9 @@ export const TOOL_LABELS: Record<string, string> = {
   Read: '读取', Edit: '编辑', MultiEdit: '编辑', Write: '写入', Delete: '删除', Move: '移动',
   Glob: '查找', Grep: '搜索', Bash: '运行', git: 'Git', TodoWrite: '待办',
   expand: '展开', subagent: '子代理', send_message: '发消息', list_agents: '代理列表',
+  agent_output: '代理进度', agent_control: '代理控制',
   job_output: '任务输出', job_kill: '终止任务', web_fetch: '抓取', skill: '技能',
+  present_plan: '呈递计划', ask_user_question: '提问',
 }
 
 export function toolLabel(tool: string): string {
@@ -40,9 +42,13 @@ export function toolIcon(tool: string): string {
     case 'subagent': return 'sparkles'
     case 'send_message': return 'message'
     case 'list_agents': return 'users'
+    case 'agent_output': return 'activity'
+    case 'agent_control': return 'sliders'
     case 'job_kill': return 'power'
     case 'web_fetch': return 'globe'
     case 'skill': return 'file-text'
+    case 'present_plan': return 'layers'
+    case 'ask_user_question': return 'message'
     default: return 'tool'
   }
 }
@@ -121,10 +127,17 @@ export function argSummary(tool: string, argv: any): string {
     case 'subagent': return oneLine(a.description ?? a.prompt ?? '', 60)
     case 'send_message': return `→ ${a.agent_id ?? a.to ?? ''}：${oneLine(a.message ?? a.text ?? '', 40)}`
     case 'list_agents': return a.scope ?? 'children'
+    case 'agent_output': return `${a.agent_id ?? ''}${a.wait ? ' · 等待完成' : ''}`
+    case 'agent_control': return `${a.action === 'retire' ? '退役' : '中断'} ${a.agent_id ?? ''}`
     case 'MultiEdit': return `${filePathOf(a)} · ${a.edits?.length ?? 0} 处`
     case 'job_output': return String(a.job_id ?? '') + (a.offset != null ? ` @${a.offset}` : '')
     case 'job_kill': return String(a.job_id ?? '')
     case 'skill': return String(a.name ?? '')
+    case 'present_plan': return oneLine(a.plan ?? '', 100)
+    case 'ask_user_question': {
+      const qs = Array.isArray(a.questions) ? a.questions : []
+      return qs.length ? oneLine(qs[0]?.question || `${qs.length} 个问题`, 80) : ''
+    }
     case 'web_fetch': {
       const u = String(a.url ?? '')
       try { const url = new URL(u); return url.host + (url.pathname !== '/' ? url.pathname : '') } catch { return oneLine(u, 60) }
@@ -232,11 +245,15 @@ export function localDiffRows(oldText: string, newText: string, context = 3): Di
   return out
 }
 
-export function parseUnifiedDiff(text: string): DiffRow[] {
+export function parseUnifiedDiff(text: string, opts?: { withFileHeaders?: boolean }): DiffRow[] {
   const out: DiffRow[] = []
   for (const raw of String(text || '').split('\n')) {
     if (!raw) continue
-    if (raw.startsWith('diff --git') || raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ ') || raw.startsWith('new file') || raw.startsWith('deleted file') || raw.startsWith('rename ') || raw.startsWith('similarity ') || raw.startsWith('Binary ')) continue
+    if (raw.startsWith('diff --git')) {
+      if (opts?.withFileHeaders) out.push({ type: 'meta', text: raw })
+      continue
+    }
+    if (raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ ') || raw.startsWith('new file') || raw.startsWith('deleted file') || raw.startsWith('rename ') || raw.startsWith('similarity ') || raw.startsWith('Binary ')) continue
     if (raw.startsWith('@@')) out.push({ type: 'hunk', text: raw })
     else if (raw.startsWith('+')) out.push({ type: 'add', text: raw.slice(1) })
     else if (raw.startsWith('-')) out.push({ type: 'del', text: raw.slice(1) })
@@ -317,6 +334,11 @@ export function toolChips(tool: string, t: ToolPair, diffStats?: { added: number
     if (!res || res === 'no matches' || /^no matches/i.test(res.trim())) return [{ text: '无匹配', tone: 'faint' }]
     const n = res.split('\n').filter(l => l.trim() && !l.startsWith('[')).length
     return n ? [{ text: `${n} 个结果`, tone: 'faint' }] : []
+  }
+  if (tool === 'ask_user_question' || tool === 'present_plan') {
+    if (tool === 'present_plan') return [{ text: '计划', tone: 'faint' }]
+    const qs = Array.isArray(a.questions) ? a.questions.length : 0
+    return qs ? [{ text: `${qs} 问`, tone: 'faint' }] : []
   }
   if (tool === 'Glob') {
     if (!res || /^No files matched/i.test(res.trim())) return [{ text: '无文件', tone: 'faint' }]

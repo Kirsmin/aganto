@@ -1,10 +1,11 @@
 import { z } from 'zod'
+import { QuestionListSchema } from './tools.js'
 
 export const SCHEMA_VERSION = 1
 
 // ---------- 共享子结构 ----------
-// Undo 机制已整体移除：PlanItem/tool.started 以 readonly/destructive 表达审批语义。
-// 旧事件中的 undo 字段由 zod 剥离（非 strict），保证历史日志可读。
+// 审批语义由 PlanItem/tool.started 的 readonly/destructive 表达；legacy undo.started/finished 仅保留读历史兼容，
+// 现行文件回滚走 POST /api/checkpoint/undo（基于 journal pre/post 与 hash 冲突校验，不回写对话上下文）。
 
 export const Usage = z.object({
   inputTokens: z.number().default(0),
@@ -27,6 +28,7 @@ export const PlanItem = z.object({
   argv: z.any(),
   resourceKeys: z.array(z.string()),
   readonly: z.boolean().default(false),
+  readOnlyCmd: z.boolean().optional(), // Bash 经保守分析判定为只读命令；readonly 仍为 false 以保持独占执行
   destructive: z.boolean().default(false), // 不可逆（删除/git restore/未声明插件写操作）
   intent: ToolIntent,
   preview: z.string().optional(), // diff 预览（journal pre/post 副产品）
@@ -79,9 +81,10 @@ export type UserAttachment = z.infer<typeof UserAttachment>
 const P = {
   'user.msg': z.object({
     text: z.string(),
-    source: z.enum(['user', 'agent-message', 'subagent-settled']),
+    source: z.enum(['user', 'agent-message', 'subagent-settled', 'system-reminder']),
     from: z.string().optional(),
     attachments: z.array(UserAttachment).optional(),
+    contextRefs: z.array(z.string()).optional(),
   }),
   'run.started': z.object({ profileId: z.string(), model: z.string(), providerId: z.string() }),
   'run.finished': z.object({ stopReason: StopReason, finalText: z.string().optional(), error: z.string().optional() }),
@@ -114,7 +117,24 @@ const P = {
     decision: z.enum(['approve', 'reject']),
     modifiedPlan: z.array(PlanItem).optional(),
     by: z.enum(['user', 'reviewer', 'memory', 'timeout']),
+    feedback: z.string().optional(),
   }),
+  // 计划模式（与权限批 plan.proposed 区分）：开关、present_plan 呈递与用户决策
+  'session.plan_mode': z.object({
+    enabled: z.boolean(),
+    reason: z.enum(['user', 'approved', 'slash']).optional(),
+  }),
+  'plan.presented': z.object({ planId: z.string(), callId: z.string(), plan: z.string() }),
+  'plan.decided': z.object({
+    planId: z.string(), decision: z.enum(['approve', 'reject']),
+    feedback: z.string().optional(), by: z.literal('user'),
+  }),
+  'question.presented': z.object({ questionId: z.string(), callId: z.string(), questions: QuestionListSchema }),
+  'question.decided': z.object({
+    questionId: z.string(), outcome: z.enum(['answered', 'dismissed']),
+    answers: z.record(z.string(), z.string()).optional(), by: z.enum(['user', 'abort']),
+  }),
+  'session.config': z.object({ profileId: z.string().optional(), cwd: z.string().optional() }),
   'approval.reviewer_failed': z.object({ approvalId: z.string(), error: z.string() }),
   'permission.change': z.object({ from: PermissionMode, to: PermissionMode, by: z.literal('user') }),
   'tool.started': z.object({
@@ -128,7 +148,7 @@ const P = {
     callId: z.string(), outcome: ToolOutcome,
     result: ToolResult.optional(), error: z.string().optional(), durationMs: z.number().optional(),
   }),
-  // legacy：Undo 机制已移除，仅保留 schema 以读取历史日志
+  // legacy：早期逐工具 undo 事件，仅保留 schema 以读取历史日志（现行回合回滚见 checkpoint/undo）
   'undo.started': z.object({ undoId: z.string(), callIds: z.array(z.string()) }),
   'undo.finished': z.object({
     undoId: z.string(),
@@ -198,7 +218,7 @@ export const EventSchemas = P
 export { envelope as EventEnvelope }
 
 // ---------- Journal ----------
-// journal 保留：diff 展示 + 崩溃对账（Undo 已移除，不再用于回滚）
+// journal：记录文件前像/后像 hash 与 blob ref，用于 diff 展示、崩溃对账与 checkpoint 回合文件回滚
 export const JournalEntry = z.object({
   callId: z.string(),
   txId: z.string(),
@@ -244,6 +264,9 @@ export const SessionHeader = z.object({
   // 文件隔离：worktree 子代理/分叉使用独立 worktree 目录与 aganto/<sessionId> 分支
   isolation: z.enum(['shared', 'worktree']).optional(),
   worktree: SessionWorktree.optional(),
+  // 会话当前使用的模型选择（与工作模式解耦；子代理可独立指定并跨轮保持）
+  modelProviderId: z.string().optional(),
+  modelName: z.string().optional(),
 })
 export type SessionHeader = z.infer<typeof SessionHeader>
 
@@ -271,5 +294,7 @@ export const QueueItem = z.object({
   createdAt: z.number(),
   attachments: z.array(UserAttachment).optional(),
   providerIdOverride: z.string().optional(),
+  modelOverride: z.string().optional(),
+  contextRefs: z.array(z.string()).optional(),
 })
 export type QueueItem = z.infer<typeof QueueItem>

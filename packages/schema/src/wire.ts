@@ -31,6 +31,8 @@ export const WsServer = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('session'), sessionId: z.string(),
     name: z.string().optional(), retiredAt: z.number().nullable().optional(), deleted: z.boolean().optional(),
+    profileId: z.string().optional(), cwd: z.string().optional(),
+    modelProviderId: z.string().optional(), modelName: z.string().optional(),
   }),
   z.object({ type: z.literal('permission'), projectId: z.string(), mode: z.enum(['manual', 'auto', 'full']) }),
   z.object({ type: z.literal('revoked') }),
@@ -44,7 +46,9 @@ export const RunRequest = z.object({
   text: z.string(),
   mode: z.enum(['queue', 'insert', 'abort-insert']).default('queue'),
   providerIdOverride: z.string().optional(),
+  model: z.string().optional(),
   attachments: z.array(UserAttachment).max(20).optional(),
+  contextRefs: z.array(z.string().min(1).max(1024)).max(20).optional(),
 })
 export const InterruptRequest = z.object({
   sessionId: z.string(),
@@ -57,6 +61,18 @@ export const ApprovalDecision = z.object({
   approvalId: z.string(),
   decision: z.enum(['approve', 'reject']),
   remember: z.boolean().optional(), // 写入审批记忆
+  feedback: z.string().max(4000).optional(),
+})
+export const PlanModeRequest = z.object({ enabled: z.boolean() })
+export const PlanDecision = z.object({
+  planId: z.string(),
+  decision: z.enum(['approve', 'reject']),
+  feedback: z.string().max(4000).optional(),
+})
+export const QuestionDecision = z.object({
+  questionId: z.string(),
+  outcome: z.enum(['answered', 'dismissed']),
+  answers: z.record(z.string(), z.string()).optional(),
 })
 export const CtxEditRequest = z.object({
   sessionId: z.string(),

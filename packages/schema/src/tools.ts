@@ -1,22 +1,52 @@
 import { z } from 'zod'
 
-// 18 内置工具参数（snake_case，命名对齐 Claude Code）
+export const QuestionOptionSchema = z.object({
+  label: z.string().min(1),
+  description: z.string().default(''),
+})
+export type QuestionOption = z.infer<typeof QuestionOptionSchema>
+
+export const QuestionItemSchema = z.object({
+  question: z.string().min(1),
+  header: z.string().max(12).default(''),
+  options: z.array(QuestionOptionSchema).min(2).max(4),
+  multi_select: z.boolean().default(false),
+})
+export type QuestionItem = z.infer<typeof QuestionItemSchema>
+
+export const QuestionListSchema = z.array(QuestionItemSchema).min(1).max(4)
+
+export function questionUniquenessError(questions: QuestionItem[]): string | null {
+  const qs = new Set<string>()
+  for (const q of questions) {
+    if (qs.has(q.question)) return `duplicate question text: ${q.question}`
+    qs.add(q.question)
+    const labels = new Set<string>()
+    for (const o of q.options) {
+      if (labels.has(o.label)) return `duplicate option label ${o.label} in question ${q.question}`
+      labels.add(o.label)
+    }
+  }
+  return null
+}
+
 export const ToolParams = {
   Read: z.object({
     file_path: z.string(),
-    offset: z.number().int().min(1).optional(),
+    offset: z.number().int().refine((n) => n !== 0).optional(),
     limit: z.number().int().min(1).optional(),
+    char_offset: z.number().int().min(0).optional(),
   }),
   Edit: z.object({
     file_path: z.string(),
-    old_string: z.string(),
+    old_string: z.string().min(1),
     new_string: z.string(),
     replace_all: z.boolean().optional(),
   }),
   MultiEdit: z.object({
     file_path: z.string(),
     edits: z.array(z.object({
-      old_string: z.string(),
+      old_string: z.string().min(1),
       new_string: z.string(),
       replace_all: z.boolean().optional(),
     })).min(1),
@@ -32,7 +62,8 @@ export const ToolParams = {
   }),
   Bash: z.object({
     command: z.string(),
-    timeout: z.number().optional(),
+    cwd: z.string().optional(),
+    timeout: z.number().int().positive().optional(),
     description: z.string().optional(),
     run_in_background: z.boolean().optional(),
   }),
@@ -73,12 +104,26 @@ export const ToolParams = {
     run_in_background: z.boolean().optional(),
     mode: z.enum(['fork', 'spawn']).optional(),
     profileId: z.string().optional(), // 子代理使用的工作模式（缺省继承父会话）
-    providerId: z.string().optional(), // 子代理使用的模型服务（缺省继承父 run 覆盖）
+    providerId: z.string().optional(), // 子代理使用的模型服务 id（缺省用子代理默认模型设置或父会话模型）
+    model: z.string().optional(), // 子代理使用的模型名（providerId 省略时自动匹配包含该模型的服务）
     cwd: z.string().optional(), // 子代理工作目录（相对父 cwd 或绝对路径）
     isolation: z.enum(['shared', 'worktree']).optional(), // 文件隔离：git 仓库缺省 worktree，非 git 降级 shared
   }),
   send_message: z.object({ agent_id: z.string(), message: z.string() }),
   list_agents: z.object({ scope: z.enum(['children', 'descendants']).default('children') }),
+  agent_output: z.object({
+    agent_id: z.string(), // 子代理 id、完整名或局部名（须为当前会话的后代代理）
+    wait: z.boolean().optional(), // 等待当前 run 结算后返回（超时返回当前进度，不中断子代理）
+    timeout_ms: z.number().int().min(100).max(120_000).optional(), // wait=true 时的最长等待毫秒数，默认 30000
+    limit: z.number().int().min(1).max(50).optional(), // 最近活动摘要条数，默认 12
+  }),
+  agent_control: z.object({
+    agent_id: z.string(), // 子代理 id、完整名或局部名（须为当前会话的后代代理）
+    action: z.enum(['interrupt', 'retire']), // interrupt 中止当前执行；retire 归档并终止该子代理及后代
+    level: z.enum(['soft', 'hard']).optional(), // interrupt 强度：soft 当前步骤后停，hard 立即中止（默认 hard）
+    message: z.string().optional(), // interrupt 后可选立即下发的新指令（子代理将以该指令开启新一轮执行）
+    reason: z.string().optional(), // retire 原因
+  }),
   job_output: z.object({
     job_id: z.string(),
     offset: z.number().int().min(0).optional(), // 字符偏移，增量读取
@@ -87,6 +132,12 @@ export const ToolParams = {
   web_fetch: z.object({
     url: z.string(),
     max_chars: z.number().int().min(100).optional(),
+  }),
+  present_plan: z.object({
+    plan: z.string().min(1),
+  }),
+  ask_user_question: z.object({
+    questions: QuestionListSchema,
   }),
 } as const
 

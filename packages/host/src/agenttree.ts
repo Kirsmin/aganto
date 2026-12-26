@@ -1,10 +1,30 @@
 // AgentTree：子代理创建/结算/消息/退役。从 host.ts 拆出，行为不变。
 import * as path from 'node:path'
 import * as fs from 'node:fs'
-import { newId, isUntitledSessionName, type SessionHeader, type NewEvent, type SessionWorktree } from '@aganto/schema'
+import { newId, isUntitledSessionName, providerModels, type SessionHeader, type NewEvent, type SessionWorktree } from '@aganto/schema'
 import { seedEvents } from '@aganto/core'
+import type { AgentInspectResult, AgentListRow } from '@aganto/tools'
 import type { Host } from './host.js'
 import { createWorktree } from './worktree.js'
+import { sleepAbortable } from './llm.js'
+
+function fromNameSafe(host: Host, sessionId: string): string {
+  return host.store.getSession(sessionId)?.name || sessionId
+}
+
+function clip(s: unknown, max: number): string {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim()
+  return t.length > max ? t.slice(0, max) + '…' : t
+}
+
+function resultSnippet(r: any): string {
+  if (typeof r === 'string') return clip(r, 240)
+  if (r && typeof r === 'object') {
+    if (typeof r.preview === 'string') return clip(r.preview, 240)
+    if (r.kind === 'image') return '[图片结果]'
+  }
+  return ''
+}
 
 export class AgentTree {
   constructor(private host: Host) {}
@@ -28,7 +48,7 @@ export class AgentTree {
 
   async subagentCreate(parentId: string, req: {
     description: string; prompt: string; name?: string; mode: 'fork' | 'spawn'; background: boolean
-    profileId?: string; providerId?: string; cwd?: string; isolation?: 'shared' | 'worktree'
+    profileId?: string; providerId?: string; model?: string; cwd?: string; isolation?: 'shared' | 'worktree'
   }): Promise<{ childId: string; name: string; isolation: 'shared' | 'worktree'; cwd: string; worktree?: SessionWorktree }> {
     const host = this.host
     const parent = host.runtime(parentId)
@@ -79,12 +99,38 @@ export class AgentTree {
       }
       // 未指定且非 git / 无提交：默认降级 shared（catalog/环境上下文明确标注共享工作区）
     }
+    // 子代理模型优先级：工具显式参数 > 设置中的子代理默认模型 > 父会话当前模型
+    const findProviderForModel = (modelName: string, preferredId?: string): string => {
+      const all = host.config.providers
+      const ordered = preferredId ? [...all.filter((p) => p.id === preferredId), ...all.filter((p) => p.id !== preferredId)] : all
+      return ordered.find((p) => providerModels(p).some((m) => m.model === modelName))?.id ?? ''
+    }
+    const parentModelProv = parent.activeRun?.provider ?? parent.lastProvider
+      ?? host.resolveSessionProvider(parentId) ?? undefined
+    let childProviderId = ''
+    let childModelName: string | undefined
+    if (req.providerId || req.model) {
+      childModelName = req.model?.trim() || undefined
+      childProviderId = req.providerId
+        || (childModelName ? findProviderForModel(childModelName, parentModelProv?.id ?? parent.header.modelProviderId) : '')
+        || parentModelProv?.id || parent.header.modelProviderId || ''
+    } else if (settings.providerId || settings.model) {
+      childModelName = settings.model?.trim() || undefined
+      childProviderId = (settings.providerId && host.config.provider(settings.providerId) ? settings.providerId : '')
+        || (childModelName ? findProviderForModel(childModelName) : '')
+        || parentModelProv?.id || parent.header.modelProviderId || ''
+    } else {
+      childProviderId = parentModelProv?.id ?? parent.header.modelProviderId ?? ''
+      childModelName = parentModelProv?.model ?? parent.header.modelName ?? undefined
+    }
+    const childProvider = childProviderId ? host.config.resolveModelProvider(childProviderId, childModelName) : null
     const header: SessionHeader = {
       id: childId, projectId: parent.header.projectId, cwd: childCwd,
       parentSession: parentId, origin: mode, delegationDepth: runtimeDepth + 1,
       isSeeded: mode === 'fork', profileId: req.profileId ?? parent.header.profileId, name: fullName,
       branchId: 'main', createdAt: Date.now(), isolation,
       ...(worktree ? { worktree } : {}),
+      ...(childProvider ? { modelProviderId: childProvider.id, modelName: childProvider.model } : {}),
     }
     host.store.putSession(header)
     // 权限不写死：子会话跟随项目档位（人类可随时调整整棵树的确认方式，代理自身无权修改）
@@ -102,8 +148,11 @@ export class AgentTree {
       { t: 'subagent/catalog', projectId: header.projectId, sessionId: parentId, payload: { childId, mode, name: fullName, label: req.description, isolation, cwd: childCwd, ...(worktree ? { worktree } : {}) } },
       { t: 'subagent/descriptor', projectId: header.projectId, sessionId: parentId, payload: { childId, descriptor: { description: req.description, prompt: req.prompt, isolation, cwd: childCwd, ...(worktree ? { worktree } : {}) } } },
     ])
-    // 子会话继承父 run 的 provider 选择（可用 providerId 显式覆盖）
-    host.startRun(childId, req.prompt, { providerIdOverride: req.providerId ?? parent.activeRun?.providerId })
+    // 子会话按解析出的子代理模型启动，并记录在子会话头供后续轮次/消息沿用
+    host.startRun(childId, req.prompt, {
+      providerIdOverride: childProvider?.id ?? req.providerId ?? parent.activeRun?.providerId,
+      modelOverride: childProvider?.model ?? childModelName,
+    })
     return { childId, name: fullName, isolation, cwd: childCwd, ...(worktree ? { worktree } : {}) }
   }
 
@@ -178,39 +227,183 @@ export class AgentTree {
     return adjacent.find((s) => s.id === nameOrId || s.name === nameOrId || s.name.split('/').pop() === short) ?? null
   }
 
-  async agentSend(fromSessionId: string, toNameOrId: string, text: string): Promise<{ messageId: string }> {
+  private deliverAgentMessage(target: SessionHeader, text: string, fromName: string): { messageId: string } {
     const host = this.host
-    const target = this.resolveAgent(fromSessionId, toNameOrId)
-    if (!target) throw new Error(`相邻血缘中无 ${toNameOrId}（只能父↔子）`)
-    if (target.retiredAt) throw new Error(`${target.name} 已退役`)
-    const from = host.store.getSession(fromSessionId)!
     const messageId = newId('msg')
     // inbox 即日志：先落盘再返回 messageId（from 用稳定 id，渲染时带来源）
     host.commit([{
       t: 'message.accepted', projectId: target.projectId, sessionId: target.id,
-      payload: { messageId, from: from.name, to: target.id, text },
+      payload: { messageId, from: fromName, to: target.id, text },
     }])
-    host.deliver(target.id, text, 'agent-message', from.name, messageId)
+    const rt = host.runtime(target.id)
+    // 显式消息视为新指令：解除目标会话的暂停标记，避免空闲子代理收不到唤醒
+    rt.queueHold = false
+    host.deliver(target.id, text, 'agent-message', fromName, messageId)
     return { messageId }
   }
 
-  agentList(sessionId: string, scope: 'children' | 'descendants'): { id: string; name: string; label: string; status: 'running' | 'idle' | 'retired'; mode: string }[] {
+  async agentSend(fromSessionId: string, toNameOrId: string, text: string): Promise<{ messageId: string }> {
+    const target = this.resolveAgent(fromSessionId, toNameOrId)
+    if (!target) throw new Error(`相邻血缘中无 ${toNameOrId}（只能父↔子）`)
+    if (target.retiredAt) throw new Error(`${target.name} 已退役`)
+    const from = this.host.store.getSession(fromSessionId)!
+    return this.deliverAgentMessage(target, text, from.name)
+  }
+
+  /** 解析调用者名下的后代代理（严格后代，不能是自身或祖先；支持 id / 完整名 / 无歧义局部名） */
+  resolveDescendantAgent(fromSessionId: string, key: string): SessionHeader {
+    const raw = String(key ?? '').trim()
+    if (!raw) throw new Error('agent_id 不能为空')
+    const tree = this.treeSessions(fromSessionId)
+    const descendants = tree.filter((s) => s.id !== fromSessionId && this.isDescendant(s, fromSessionId))
+    const exact = descendants.find((s) => s.id === raw || s.name === raw)
+    if (exact) return exact
+    const shortMatches = descendants.filter((s) => s.name.split('/').pop() === raw)
+    if (shortMatches.length === 1) return shortMatches[0]
+    if (shortMatches.length > 1) throw new Error(`名称 ${raw} 匹配多个子代理（${shortMatches.map((s) => s.name).join('、')}），请用完整名或 id`)
+    throw new Error(`未找到当前会话名下的子代理「${raw}」（可先用 list_agents 查看 id 与 name）`)
+  }
+
+  private rowFor(s: SessionHeader, fromSessionId: string): AgentListRow {
     const host = this.host
+    const rt = host.runtimes.get(s.id)
+    const proj = host.projection(s.id)
+    const catalog = host.projection(fromSessionId).agents.get(s.id)
+      ?? (s.parentSession ? host.projection(s.parentSession).agents.get(s.id) : undefined)
+    const lastRun = proj.runs[proj.runs.length - 1]
+    let depth = 0
+    let cur: SessionHeader | null = s
+    while (cur?.parentSession) {
+      depth++
+      if (cur.parentSession === fromSessionId) break
+      cur = host.store.getSession(cur.parentSession)
+    }
+    const status: AgentListRow['status'] = s.retiredAt ? 'retired' : rt?.activeRun ? rt.activeRun.status : 'idle'
+    return {
+      id: s.id, name: s.name, label: catalog?.label ?? '',
+      status, mode: s.origin ?? 'spawn',
+      model: rt?.activeRun?.model ?? rt?.lastProvider?.model ?? s.modelName ?? '',
+      providerId: rt?.activeRun?.providerId ?? s.modelProviderId ?? '',
+      lastActivity: this.lastActivityOf(s, proj.events, rt?.activeRun != null, proj.pendingApprovals.length),
+      pendingApprovals: proj.pendingApprovals.length,
+      stopReason: lastRun?.finishedSeq !== undefined ? (lastRun.stopReason ?? '') : '',
+      depth: Math.max(1, depth),
+      cwd: s.cwd, isolation: s.isolation ?? 'shared',
+    }
+  }
+
+  private lastActivityOf(h: SessionHeader, events: any[], running: boolean, pendingApprovals: number): string {
+    if (h.retiredAt) return '已归档'
+    if (pendingApprovals > 0) return `等待操作确认（${pendingApprovals} 项）`
+    if (!events.length) return running ? '启动中' : '空闲'
+    for (let i = events.length - 1; i >= Math.max(0, events.length - 30); i--) {
+      const e = events[i]
+      const p: any = e.payload ?? {}
+      if (e.t === 'tool.started') return `${running ? '正在执行' : '最后调用'}工具 ${p.tool ?? p.name ?? ''}`.trim()
+      if (e.t === 'tool.finished') return `工具完成（${p.outcome ?? 'ok'}）`
+      if (e.t === 'llm.response') {
+        const txt = clip(p.raw?.content ?? '', 120)
+        if (txt) return `${running ? '最新输出' : '最近回复'}：${txt}`
+        if (p.raw?.tool_calls?.length) return `请求调用工具 ${p.raw.tool_calls.map((t: any) => t.function?.name ?? '').filter(Boolean).join(', ')}`
+      }
+      if (e.t === 'run.started') return running ? '模型推理中' : '上一轮已开始'
+      if (e.t === 'run.finished') {
+        if (p.error) return `出错：${clip(p.error, 120)}`
+        return running ? '推进中' : `上一轮结束（${p.stopReason ?? 'stop'}）`
+      }
+    }
+    return running ? '运行中' : '空闲'
+  }
+
+  agentList(sessionId: string, scope: 'children' | 'descendants'): AgentListRow[] {
     const tree = this.treeSessions(sessionId)
     const rows = scope === 'children'
       ? tree.filter((s) => s.parentSession === sessionId)
       : tree.filter((s) => s.id !== sessionId && this.isDescendant(s, sessionId))
-    return rows.map((s) => {
-      const rt = host.runtimes.get(s.id)
-      // 孙代理的 catalog 写在它父会话里：先查当前会话，再查其父会话
-      const catalog = host.projection(sessionId).agents.get(s.id)
-        ?? (s.parentSession ? host.projection(s.parentSession).agents.get(s.id) : undefined)
-      return {
-        id: s.id, name: s.name, label: catalog?.label ?? '',
-        status: s.retiredAt ? 'retired' : (rt?.activeRun ? 'running' : 'idle'),
-        mode: s.origin ?? 'spawn',
+    return rows.map((s) => this.rowFor(s, sessionId))
+  }
+
+  agentInspect(fromSessionId: string, agentKey: string, limit = 12): AgentInspectResult {
+    const target = this.resolveDescendantAgent(fromSessionId, agentKey)
+    const base = this.rowFor(target, fromSessionId)
+    const proj = this.host.projection(target.id)
+    const lastRun = proj.runs[proj.runs.length - 1]
+    const lines: string[] = []
+    for (const e of proj.events) {
+      const p: any = e.payload ?? {}
+      if (e.t === 'user.msg') lines.push(`[${p.source === 'user' ? '输入' : (p.from ? `消息 ${p.from}` : '注入')}] ${clip(p.text, 300)}`)
+      else if (e.t === 'llm.response') {
+        const c = clip(p.raw?.content ?? '', 300)
+        if (c) lines.push(`[助手] ${c}`)
+        if (Array.isArray(p.raw?.tool_calls) && p.raw.tool_calls.length) {
+          for (const tc of p.raw.tool_calls) lines.push(`[工具请求] ${tc.function?.name ?? '?'}(${clip(tc.function?.arguments ?? '', 200)})`)
+        }
+      } else if (e.t === 'tool.finished') {
+        const snippet = resultSnippet(p.result) || clip(p.error ?? '', 200)
+        lines.push(`[工具结果] ${p.outcome ?? 'ok'}${snippet ? `：${snippet}` : ''}`)
       }
-    })
+      else if (e.t === 'run.finished' && p.error) lines.push(`[错误] ${clip(p.error, 300)}`)
+    }
+    const n = Math.max(1, Math.min(50, Math.floor(limit) || 12))
+    const finalText = lastRun?.finishedSeq !== undefined ? (lastRun.finalText ?? lastRun.error ?? '') : ''
+    return {
+      ...base,
+      finalText,
+      error: lastRun?.error ?? undefined,
+      recent: lines.slice(-n),
+      usage: { ...proj.usage },
+      createdAt: target.createdAt,
+      lastEventTs: proj.events.length ? proj.events[proj.events.length - 1].ts : target.createdAt,
+      ...(target.worktree ? { worktreePath: target.worktree.path, worktreeBranch: target.worktree.branch } : {}),
+    }
+  }
+
+  async agentWait(fromSessionId: string, agentKey: string, timeoutMs: number, signal: AbortSignal): Promise<AgentInspectResult> {
+    const target = this.resolveDescendantAgent(fromSessionId, agentKey)
+    const ms = Math.max(100, Math.min(120_000, Math.floor(timeoutMs) || 30_000))
+    const deadline = Date.now() + ms
+    let timedOut = false
+    while (true) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+      const rt = this.host.runtimes.get(target.id) ?? this.host.runtime(target.id)
+      const proj = this.host.projection(target.id)
+      const lastRun = proj.runs[proj.runs.length - 1]
+      if (!rt.activeRun && lastRun && lastRun.finishedSeq !== undefined) break
+      if (Date.now() >= deadline) { timedOut = true; break }
+      await sleepAbortable(Math.min(150, Math.max(20, deadline - Date.now())), signal)
+    }
+    const out = this.agentInspect(fromSessionId, target.id)
+    return timedOut ? { ...out, waitTimedOut: true } : out
+  }
+
+  async agentInterrupt(fromSessionId: string, agentKey: string, level: 'soft' | 'hard', message?: string): Promise<{ id: string; name: string; wasRunning: boolean }> {
+    const target = this.resolveDescendantAgent(fromSessionId, agentKey)
+    if (target.retiredAt) throw new Error(`${target.name} 已退役，无法中断`)
+    const host = this.host
+    const wasRunning = !!host.runtimes.get(target.id)?.activeRun
+    host.interrupt(target.id, level, { tree: true })
+    const msg = String(message ?? '').trim()
+    if (msg) {
+      // 等待当前 run 收尾后再下发新指令，避免注入到正在中止的 run 里被丢弃
+      const rt = host.runtime(target.id)
+      const active = rt.activeRun
+      if (active) await Promise.race([active.done, sleepAbortable(15_000)])
+      rt.queueHold = false
+      if (!host.runtimes.get(target.id)?.activeRun) {
+        const from = host.store.getSession(fromSessionId)!
+        this.deliverAgentMessage(host.store.getSession(target.id)!, msg, from.name)
+      } else {
+        rt.injections.push({ text: msg, source: 'agent-message', from: fromNameSafe(host, fromSessionId) })
+      }
+    }
+    return { id: target.id, name: target.name, wasRunning }
+  }
+
+  agentRetire(fromSessionId: string, agentKey: string, reason?: string): { id: string; name: string; alreadyRetired?: boolean } {
+    const target = this.resolveDescendantAgent(fromSessionId, agentKey)
+    if (target.retiredAt) return { id: target.id, name: target.name, alreadyRetired: true }
+    this.retire(target.id, String(reason ?? '').trim() || '主代理退役子代理')
+    return { id: target.id, name: target.name }
   }
 
   isDescendant(s: SessionHeader, ancestorId: string): boolean {

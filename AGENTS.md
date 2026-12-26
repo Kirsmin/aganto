@@ -19,7 +19,7 @@ TypeScript 编排 + SQLite 事件日志 + Vue 3 前端，使用 Bun 运行时与
 - `packages/core`：事件日志折叠、渲染、upcast、lint 等纯逻辑。
 - `packages/schema`：配置、事件、工具、线协议的类型定义。
 - `packages/store`：SQLite 存储（事件日志、blob、project/session）。
-- `packages/tools`：工具实现（bash / read / write / edit / glob / grep / git / delete / move / subagent / todo 等）。
+- `packages/tools`：工具实现（bash / read / write / edit / glob / grep / git / delete / move / subagent / agent_output / agent_control / todo 等）。
 - `packages/host`：HTTP + WebSocket 服务、认证、gate、LLM provider、插件、UI 内嵌资产。
 - `packages/ui`：Vue 3 前端（Vite 构建，产物由 `scripts/embed-ui.ts` 内嵌进 host）。
 - `scripts`：构建与 UI E2E 脚本；`examples`：示例插件。

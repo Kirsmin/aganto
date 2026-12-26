@@ -1,13 +1,17 @@
-import { store, resetEvents, pushEvents, clearDelta, toast, currentProject, draftCache, type SessionSummary } from './store'
+import { store, resetEvents, pushEvents, clearDelta, toast, currentProject, draftCache, planModeActive, type SessionSummary } from './store'
 import { api } from './api'
 import { connect, subscribe } from './ws'
 import { permissionLabel, sessionTitle } from './utils'
 import { pickRestorableSessionId } from './sessionRestore'
+import { providerModels } from '@aganto/schema'
+import type { ModelSelection } from './modelOptions'
 
 const LS = {
   project: 'aganto.projectId',
   session: (pid: string) => `aganto.session.${pid}`,
   profile: 'aganto.profileId',
+  modelSelection: 'aganto.modelSelection',
+  providerOverrides: 'aganto.providerOverrides', // 旧键：仅用于一次性迁移
 }
 
 export const INITIAL_TAIL = 400
@@ -61,6 +65,10 @@ function clearSessionState() {
   store.serverApproval = null
   store.serverTodos = []
   store.ctxTokens = 0
+  store.ctxWindow = 0
+  store.planModeBase = { enabled: false, seq: 0 }
+  store.serverPendingPlan = null
+  store.serverPendingQuestion = null
   store.llmRetry = null
   store.stopArmed = false
   clearDelta()
@@ -139,7 +147,32 @@ export async function bootstrap() {
     })
   }
 
-  store.profileId = localStorage.getItem(LS.profile) || store.profiles[0]?.id || ''
+  const savedProfile = localStorage.getItem(LS.profile)
+  store.profileId = (savedProfile && store.profiles.some(p => p.id === savedProfile)) ? savedProfile : (store.profiles[0]?.id || '')
+  try {
+    const next: Record<string, ModelSelection> = {}
+    const po = JSON.parse(localStorage.getItem(LS.providerOverrides) || '{}')
+    if (po && typeof po === 'object' && !Array.isArray(po)) {
+      for (const [k, pid] of Object.entries(po)) {
+        if (typeof pid !== 'string' || !pid) continue
+        const p = store.providers.find((x) => x.id === pid)
+        const m = p ? providerModels(p)[0]?.model : ''
+        if (p && m) next[k] = { providerId: pid, model: m }
+      }
+    }
+    const saved = JSON.parse(localStorage.getItem(LS.modelSelection) || '{}')
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+      for (const [k, v] of Object.entries(saved)) {
+        const sel = v as ModelSelection | null
+        if (sel && typeof sel.providerId === 'string' && typeof sel.model === 'string' && sel.providerId && sel.model) {
+          next[k] = { providerId: sel.providerId, model: sel.model }
+        }
+      }
+    }
+    store.modelSelectionBySession = next
+    localStorage.setItem(LS.modelSelection, JSON.stringify(next))
+    localStorage.removeItem(LS.providerOverrides)
+  } catch { /* ignore */ }
   await refreshAllSessions()
 
   const savedP = localStorage.getItem(LS.project)
@@ -184,6 +217,31 @@ export async function createProject(path: string): Promise<boolean> {
   return false
 }
 
+export async function createProjects(paths: string[]): Promise<boolean> {
+  const list = [...new Set(paths.map(p => String(p || '').trim()).filter(Boolean))]
+  if (!list.length) { toast('请先选择目录', true); return false }
+  if (list.length === 1) return createProject(list[0])
+  const okIds: string[] = []
+  let lastName = ''
+  let failed = 0
+  for (const p of list) {
+    try {
+      const r = await api.createProject(p)
+      if (r?.project) {
+        if (!store.projects.some(x => x.id === r.project.id)) store.projects.push(r.project)
+        okIds.push(r.project.id)
+      } else failed++
+    } catch { failed++ }
+  }
+  if (okIds.length) {
+    await selectProject(okIds[okIds.length - 1])
+    toast(failed ? `已添加 ${okIds.length} 个项目（${failed} 个失败）` : `已添加 ${okIds.length} 个项目目录`, failed > 0)
+    return failed === 0
+  }
+  toast('添加项目失败：所选目录均无法添加', true)
+  return false
+}
+
 export async function openSession(id: string, quiet = false): Promise<boolean> {
   if (!id) return false
   const ticket = ++openTicket
@@ -214,13 +272,15 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     store.agents = st.agents || []
     store.serverTodos = st.todos || []
     store.serverApproval = st.pendingApproval || null
+    const maxEvSeq = st.events?.length ? st.events[st.events.length - 1].seq : 0
+    const baseSeq = typeof st.usageSeq === 'number' && st.usageSeq >= maxEvSeq ? st.usageSeq : maxEvSeq
+    store.planModeBase = { enabled: !!st.planMode, seq: baseSeq }
+    store.serverPendingPlan = st.pendingPlan ?? null
+    store.serverPendingQuestion = st.pendingQuestion ?? null
     store.modal = ''
     refreshContextEstimate()
     void refreshAgents() // sessionState 只给 children，这里补齐整棵子树（并扩展订阅）
-    if (st.session?.profileId) {
-      store.profileId = st.session.profileId
-      localStorage.setItem(LS.profile, st.session.profileId)
-    }
+    // 注意：打开已有会话不修改「新会话默认工作模式」store.profileId
     if (st.session) {
       upsertSessionSummary(st.session)
     }
@@ -269,8 +329,12 @@ export async function createSession(name?: string): Promise<boolean> {
   try {
     const r = await api.createSession(store.projectId, profileId, name || undefined)
     if (r?.session) {
-      upsertSessionSummary({ ...r.session, eventCount: r.session.eventCount ?? 0 })
-      return await openSession(r.session.id, true)
+      if (store.draftPlanMode) {
+        await api.setPlanMode(r.session.id, true)
+      }
+      const ok = await openSession(r.session.id, true)
+      if (ok && store.draftPlanMode) store.draftPlanMode = false
+      return ok
     }
   } catch (e: any) { toast('新建会话失败：' + e.message, true) }
   return false
@@ -385,11 +449,14 @@ export async function setPermission(mode: 'manual' | 'auto' | 'full') {
 }
 
 export async function refreshContextEstimate() {
-  if (!store.sessionId) { store.ctxTokens = 0; return }
+  if (!store.sessionId) { store.ctxTokens = 0; store.ctxWindow = 0; return }
   const sid = store.sessionId
   try {
-    const r = await api.context(sid)
-    if (store.sessionId === sid) store.ctxTokens = r?.estimateTokens || 0
+    const r = await api.contextEstimate(sid)
+    if (store.sessionId === sid) {
+      store.ctxTokens = r?.estimateTokens || 0
+      store.ctxWindow = r?.contextWindow || 0
+    }
   } catch { /* 估算失败不影响主流程 */ }
 }
 
@@ -408,8 +475,99 @@ export async function refreshProjectUsage() {
 }
 
 export function setProfile(id: string) {
+  if (!store.profiles.some(p => p.id === id)) return
   store.profileId = id
   localStorage.setItem(LS.profile, id)
+}
+
+export async function setSessionProfile(id: string): Promise<boolean> {
+  if (!store.sessionId) { setProfile(id); return true }
+  try {
+    await api.setSessionProfile(store.sessionId, id)
+    if (store.session) store.session.profileId = id
+    const s = store.allSessions.find(x => x.id === store.sessionId)
+    if (s) s.profileId = id
+    return true
+  } catch (e: any) { toast('切换工作模式失败：' + e.message, true); return false }
+}
+
+export function setModelSelection(sel: ModelSelection, key = store.sessionId || '') {
+  store.modelSelectionBySession = { ...store.modelSelectionBySession, [key]: { providerId: sel.providerId, model: sel.model } }
+  try { localStorage.setItem(LS.modelSelection, JSON.stringify(store.modelSelectionBySession)) } catch { /* ignore */ }
+  if (!key) return
+  const s = store.allSessions.find((x) => x.id === key)
+  if (s) { s.modelProviderId = sel.providerId; s.modelName = sel.model }
+  if (store.session && store.sessionId === key) {
+    store.session.modelProviderId = sel.providerId
+    store.session.modelName = sel.model
+  }
+  void api.setSessionModel(key, sel.providerId, sel.model)
+    .then(() => { if (key === store.sessionId) void refreshContextEstimate() })
+    .catch(() => { /* 发送时仍会显式携带模型参数 */ })
+}
+
+export function explicitModelSelection(sessionId = store.sessionId): ModelSelection | null {
+  return store.modelSelectionBySession[sessionId || ''] ?? null
+}
+
+export async function syncPlanStateFromServer(id: string) {
+  try {
+    const st = await api.sessionState(id, 0, 1)
+    if (store.sessionId !== id) return
+    const maxEv = st.events?.length ? st.events[st.events.length - 1].seq : 0
+    const seq = typeof st.usageSeq === 'number' && st.usageSeq >= maxEv ? st.usageSeq : maxEv
+    store.planModeBase = { enabled: !!st.planMode, seq }
+    store.serverPendingPlan = st.pendingPlan ?? null
+    store.serverPendingQuestion = st.pendingQuestion ?? null
+  } catch { /* 忽略同步失败，WS 事件仍会补齐 */ }
+}
+
+export async function togglePlanMode(force?: boolean): Promise<boolean> {
+  const cur = store.sessionId ? planModeActive.value : store.draftPlanMode
+  const next = force !== undefined ? force : !cur
+  if (!store.sessionId) { store.draftPlanMode = next; return true }
+  try {
+    await api.setPlanMode(store.sessionId, next)
+    await syncPlanStateFromServer(store.sessionId)
+    return true
+  } catch (e: any) { toast('切换计划模式失败：' + e.message, true); return false }
+}
+
+export function openSettings(tab = ''): void {
+  store.settingsTab = tab
+  store.modal = 'settings'
+}
+
+export async function forkLatestSession(sessionId = store.sessionId, isolation?: 'shared' | 'worktree'): Promise<boolean> {
+  if (!sessionId) return false
+  try {
+    const tail = await api.sessionState(sessionId, 0, 1)
+    const evs = tail?.events || []
+    const lastSeq = evs.length ? evs[evs.length - 1].seq : 0
+    const r = await api.fork(sessionId, lastSeq, isolation)
+    if (r?.newSessionId) {
+      toast(isolation === 'worktree' && r.isolation !== 'worktree' ? '已分叉：当前仓库无法创建 worktree，只复制对话，不隔离文件' : '已创建分支会话', isolation === 'worktree' && r.isolation !== 'worktree')
+      await openSession(r.newSessionId)
+      return true
+    }
+  } catch (e: any) { toast('创建分支失败：' + e.message, true) }
+  return false
+}
+
+export async function undoLatestRun(sessionId = store.sessionId): Promise<boolean> {
+  if (!sessionId) return false
+  try {
+    const r = await api.undoRun(sessionId)
+    if (r?.ok) { toast(`已撤销该回合的文件修改（${r.restored} 个文件）`); refreshContextEstimate(); return true }
+    toast(r?.error || '撤销失败', true)
+  } catch (e: any) { toast('撤销失败：' + e.message, true) }
+  return false
+}
+
+export function setSessionCwdLocal(sessionId: string, cwd: string) {
+  if (store.session && store.session.id === sessionId) store.session.cwd = cwd
+  const s = store.allSessions.find(x => x.id === sessionId)
+  if (s) s.cwd = cwd
 }
 
 export { sessionTitle }

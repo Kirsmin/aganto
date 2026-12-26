@@ -6,12 +6,14 @@ import * as fs from 'node:fs'
 import {
   Settings, ProviderProfile, WorkProfile, PluginManifest, SessionHeader, Project,
   RunRequest, InterruptRequest, ApprovalDecision, CtxEditRequest,
+  PlanModeRequest, PlanDecision, QuestionDecision,
   WsClient, newId, type Event,
 } from '@aganto/schema'
-import { renderContext, applyCtxEdits, baseMessages, parseBlobImageUrl } from '@aganto/core'
+import { renderContext, applyCtxEdits, applyCompactions, baseMessages, parseBlobImageUrl } from '@aganto/core'
 import { Host, diffText } from './host.js'
 import { Auth, COOKIE_NAME } from './auth.js'
-import { probeProvider } from './llm.js'
+import { probeProvider, fetchProviderModels } from './llm.js'
+import { browseDir, homeInfo, mkdirDir, suggestEntries, FsBrowseError, expandHome } from './fsbrowse.js'
 import { MAX_ATTACHMENTS, MAX_UPLOAD_BYTES, buildAttachment } from './attachments.js'
 
 const { upgradeWebSocket, websocket } = createBunWebSocket<ServerWebSocket>()
@@ -71,14 +73,55 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     runtime: { bind: opts.bind, port: opts.port },
   }))
 
+  // ---------- 主机目录浏览 / 新建目录 / 候选搜索（目录选择器与 @ 提及后端） ----------
+  const sendFsError = (c: any, e: any) => {
+    if (e instanceof FsBrowseError) return c.json({ error: e.message, code: e.code }, e.status)
+    return c.json({ error: String(e?.message ?? e ?? '目录操作失败') }, 400)
+  }
+  app.get('/api/fs/browse', (c) => {
+    try { return c.json(browseDir(c.req.query('path'), host.store.listProjects())) }
+    catch (e: any) { return sendFsError(c, e) }
+  })
+  app.get('/api/fs/home', (c) => {
+    try {
+      const projects = host.store.listProjects()
+      const sessions = host.store.listSessions()
+      const lastByProj = new Map<string, number>()
+      for (const s of sessions) {
+        const prev = lastByProj.get(s.projectId) ?? 0
+        if (s.createdAt > prev) lastByProj.set(s.projectId, s.createdAt)
+      }
+      const enriched = projects.map((p) => ({ path: p.path, createdAt: Math.max(p.createdAt, lastByProj.get(p.id) ?? 0) }))
+      return c.json(homeInfo(enriched))
+    } catch (e: any) { return sendFsError(c, e) }
+  })
+  app.get('/api/fs/suggest', (c) => {
+    try {
+      return c.json(suggestEntries({
+        root: c.req.query('root') ?? '',
+        query: c.req.query('q') ?? '',
+        kind: c.req.query('kind') === 'dir' ? 'dir' : 'all',
+        limit: Number(c.req.query('limit') ?? 50) || 50,
+      }))
+    } catch (e: any) { return sendFsError(c, e) }
+  })
+  app.post('/api/fs/mkdir', async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}))
+      return c.json(mkdirDir(String(body?.path ?? '')))
+    } catch (e: any) { return sendFsError(c, e) }
+  })
+
   // ---------- projects / sessions ----------
   app.post('/api/projects', async (c) => {
     const { path: p } = await c.req.json()
-    const abs = path.resolve(String(p ?? '').replace(/^~/, process.env.HOME ?? '~'))
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) return c.json({ error: `目录不存在: ${abs}` }, 400)
-    const existing = host.store.listProjects().find((x) => x.path === abs)
+    const expanded = expandHome(String(p ?? ''))
+    const abs = path.resolve(expanded)
+    if (!expanded || !fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) return c.json({ error: `目录不存在: ${abs}` }, 400)
+    const real = fs.realpathSync(abs)
+    const existing = host.store.listProjects().find((x) => x.path === real || x.path === abs)
     if (existing) return c.json({ project: existing })
-    const project: Project = { id: newId('p'), path: abs, name: path.basename(abs), permission: host.config.settings.permission.mode, createdAt: Date.now() }
+    const project: Project = { id: newId('p'), path: real, name: path.basename(real) || real, permission: host.config.settings.permission.mode, createdAt: Date.now() }
     host.store.putProject(project)
     // 会话延迟到首条消息发送时才创建
     return c.json({ project })
@@ -88,11 +131,13 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const { projectId, profileId, name } = await c.req.json()
     const project = host.store.getProject(projectId)
     if (!project) return c.json({ error: '未知 project' }, 404)
+    const pid = typeof profileId === 'string' && profileId ? profileId : (host.config.profiles[0]?.id ?? 'default')
+    if (!host.config.profile(pid)) return c.json({ error: `未知工作模式 ${pid}` }, 400)
     // 不预置 lead/session-N 这类无意义占位名：空串表示尚未生成标题（UI 显示「无会话」），首条消息发送成功后自动生成
     const givenName = typeof name === 'string' ? name.trim() : ''
     const session: SessionHeader = {
       id: newId('s'), projectId, cwd: project.path, parentSession: null, origin: 'user',
-      delegationDepth: 0, isSeeded: false, profileId: profileId ?? (host.config.profiles[0]?.id ?? 'default'),
+      delegationDepth: 0, isSeeded: false, profileId: pid,
       name: givenName, branchId: 'main', createdAt: Date.now(),
     }
     host.store.putSession(session)
@@ -150,16 +195,36 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
     const body = await c.req.json()
     const out: any = { ok: true }
-    if (body.cwd !== undefined) {
-      try { out.cwd = host.updateSessionCwd(id, String(body.cwd)).cwd }
-      catch (e: any) { return c.json({ error: e.message }, 400) }
-    }
+    // 先统一校验再落盘，避免 name 非法时前面的 cwd/profileId 已被部分写入
     if (body.name !== undefined) {
       const next = String(body.name ?? '').trim()
       if (!next || next.length > 80) return c.json({ error: '标题需为 1–80 个字符' }, 400)
-      host.renameSession(id, next)
-      out.name = next
     }
+    if (body.profileId !== undefined && (typeof body.profileId !== 'string' || !host.config.profile(body.profileId))) {
+      return c.json({ error: `未知工作模式 ${String(body.profileId ?? '')}` }, 400)
+    }
+    if (body.modelProviderId !== undefined) {
+      if (typeof body.modelProviderId !== 'string' || !host.config.provider(body.modelProviderId)) {
+        return c.json({ error: `未知模型服务 ${String(body.modelProviderId ?? '')}` }, 400)
+      }
+    }
+    if (body.modelName !== undefined && (typeof body.modelName !== 'string' || body.modelName.length > 200)) {
+      return c.json({ error: '模型名称不合法' }, 400)
+    }
+    try {
+      if (body.profileId !== undefined) out.profileId = host.updateSessionProfile(id, body.profileId).profileId
+      if (body.modelProviderId !== undefined) {
+        const h = host.setSessionModelSelection(id, body.modelProviderId, body.modelName)
+        out.modelProviderId = h.modelProviderId
+        out.modelName = h.modelName
+      }
+      if (body.cwd !== undefined) out.cwd = host.updateSessionCwd(id, String(body.cwd)).cwd
+      if (body.name !== undefined) {
+        const next = String(body.name).trim()
+        host.renameSession(id, next)
+        out.name = next
+      }
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
     return c.json(out)
   })
 
@@ -240,6 +305,9 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       todos: proj.todos,
       pendingApproval: pending ? { approvalId: pending.approvalId, planId: pending.planId, items: pending.items, reasons: pending.reasons } : null,
       pendingApprovals: proj.pendingApprovals.map((a) => ({ approvalId: a.approvalId, planId: a.planId, items: a.items, reasons: a.reasons })),
+      planMode: host.planModeEffective(id),
+      pendingPlan: proj.pendingPlan,
+      pendingQuestion: proj.pendingQuestion,
       usage: proj.usage,
       usageSeq: proj.events.length ? proj.events[proj.events.length - 1].seq : 0,
     })
@@ -250,7 +318,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const body = RunRequest.parse(await c.req.json())
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
     try {
-      const r = host.enqueueOrStart(body.sessionId, body.text, body.mode, body.providerIdOverride, body.attachments)
+      const r = host.enqueueOrStart(body.sessionId, body.text, body.mode, body.providerIdOverride, body.attachments, body.contextRefs, body.model)
       return c.json(r)
     } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
@@ -303,8 +371,32 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   // ---------- approval / permission ----------
   app.post('/api/approval', async (c) => {
     const body = ApprovalDecision.parse(await c.req.json())
-    const r = host.decideApproval(body.approvalId, body.decision, undefined, body.remember ?? false, 'user')
+    const r = host.decideApproval(body.approvalId, body.decision, undefined, body.remember ?? false, 'user', body.feedback)
     return c.json(r, r.ok ? 200 : 400)
+  })
+
+  app.post('/api/session/:id/plan-mode', async (c) => {
+    const id = c.req.param('id')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    try {
+      const body = PlanModeRequest.parse(await c.req.json())
+      const r = host.setPlanMode(id, body.enabled)
+      return c.json({ ok: true, planMode: r.planMode })
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+  app.post('/api/plan', async (c) => {
+    try {
+      const body = PlanDecision.parse(await c.req.json())
+      const r = host.decidePlan(body.planId, body.decision, body.feedback)
+      return c.json(r, r.ok ? 200 : 400)
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+  app.post('/api/question', async (c) => {
+    try {
+      const body = QuestionDecision.parse(await c.req.json())
+      const r = host.decideQuestion(body.questionId, body.outcome, body.answers)
+      return c.json(r, r.ok ? 200 : 400)
+    } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
 
   app.post('/api/permission', async (c) => {
@@ -378,10 +470,13 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
 
   // ---------- 上下文编辑 / 报价 / 分叉 ----------
+  const providerForContext = (sessionId: string) => {
+    const rt = host.runtime(sessionId)
+    return rt.lastProvider ?? host.resolveSessionProvider(sessionId)
+  }
   const renderEventsFor = (sessionId: string, events: Event[]) => {
     const profile = host.profileFor(sessionId)
-    const provider = host.config.providerForProfile(profile)
-    const rt = host.runtime(sessionId)
+    const provider = providerForContext(sessionId)
     return renderContext(events, {
       systemPrompt: host.systemPromptFor(sessionId, profile),
       capability: {
@@ -390,7 +485,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
         supportsTools: provider?.supportsTools ?? true,
         vision: provider?.vision ?? false,
       },
-      toolVersions: Object.fromEntries((rt.pinnedTools ?? []).map((t) => [t.name, t.version])),
+      toolVersions: Object.fromEntries(host.hostTools(sessionId).map((t) => [t.name, t.version])),
       modelParams: { model: provider?.model ?? '', ...profile.params },
     })
   }
@@ -401,8 +496,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
     const events = host.store.sessionEvents(id)
     const r = renderEventsFor(id, events)
-    const profile = host.profileFor(id)
-    const provider = host.config.providerForProfile(profile)
+    const provider = providerForContext(id)
     const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
     return c.json({
       estimateTokens: Math.round(r.estimateTokens * calib),
@@ -417,7 +511,11 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
     const events = host.store.sessionEvents(id)
     const r = renderEventsFor(id, events)
-    const edited = applyCtxEdits(baseMessages(events), host.projection(id).ctxEdits) as any[]
+    const proj = host.projection(id)
+    const edited = applyCtxEdits(baseMessages(events), proj.ctxEdits) as any[]
+    // items 与实际发送给模型的消息口径一致：应用 ctx.compact 折叠；压缩摘要条目单独标记且不允许直接裁剪
+    const compSeqs = new Set(proj.compactions.map((ev) => ev.seq))
+    const projected = applyCompactions(edited, proj.compactions) as any[]
     const toolInfo = new Map<string, { tool: string; outcome: string; argv: any }>()
     for (const e of events) {
       if (e.t === 'tool.started') {
@@ -427,7 +525,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
         toolInfo.set(e.payload.callId, { tool: prev?.tool || '', outcome: e.payload.outcome, argv: prev?.argv })
       }
     }
-    const items = edited.map((m: any) => {
+    const items = projected.map((m: any) => {
       const role: string = m.role
       const tc = m.tool_call_id ? toolInfo.get(m.tool_call_id) : undefined
       let text = ''
@@ -447,11 +545,14 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
           }
         }
       }
-      const summary = role === 'user'
-        ? (text.trim() || '[附件消息]').replace(/\s+/g, ' ').slice(0, 100)
-        : role === 'assistant'
-          ? (text.trim() ? text.replace(/\s+/g, ' ').slice(0, 100) : (toolCalls.length ? `调用工具：${toolCalls.map((t: any) => t.name).join('、')}` : '（空回复）'))
-          : `${tc?.tool || '工具'} 返回结果`
+      const isCompaction = compSeqs.has(m._seq)
+      const summary = isCompaction
+        ? '上下文摘要'
+        : role === 'user'
+          ? (text.trim() || '[附件消息]').replace(/\s+/g, ' ').slice(0, 100)
+          : role === 'assistant'
+            ? (text.trim() ? text.replace(/\s+/g, ' ').slice(0, 100) : (toolCalls.length ? `调用工具：${toolCalls.map((t: any) => t.name).join('、')}` : '（空回复）'))
+            : `${tc?.tool || '工具'} 返回结果`
       return {
         seq: m._seq ?? 0,
         role,
@@ -464,17 +565,22 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
         toolOutcome: role === 'tool' ? (tc?.outcome || '') : '',
         toolArgv: role === 'tool' ? (tc?.argv ?? null) : null,
         summary,
+        ...(isCompaction ? { isCompaction: true } : {}),
       }
     })
-    const curSeqs = new Set(items.map((i) => i.seq))
+    const projectedOrigSeqs = new Set(items.filter((i: any) => !i.isCompaction).map((i: any) => i.seq))
+    const afterEditSeqs = new Set(edited.map((m: any) => m._seq))
     let removedCount = 0
-    for (const m of baseMessages(events)) if (!curSeqs.has(m._seq)) removedCount++
-    const profile = host.profileFor(id)
-    const provider = host.config.providerForProfile(profile)
+    let compactedCount = 0
+    for (const m of baseMessages(events)) {
+      if (!afterEditSeqs.has(m._seq)) removedCount++
+      else if (!projectedOrigSeqs.has(m._seq)) compactedCount++
+    }
+    const provider = providerForContext(id)
     return c.json({
       messages: r.anchored, ctxHash: r.ctxHash, estimateTokens: r.estimateTokens,
       contextWindow: provider?.contextWindow ?? 0,
-      items, removedCount,
+      items, removedCount, compactedCount,
       history: items.map((i) => ({ seq: i.seq, t: i.role === 'user' ? 'user.msg' : i.role === 'assistant' ? 'llm.response' : 'tool.finished', summary: i.summary })),
     })
   })
@@ -512,8 +618,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const { sessionId, ops } = await c.req.json()
     if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
     const events = host.store.sessionEvents(sessionId)
-    const profile = host.profileFor(sessionId)
-    const provider = host.config.providerForProfile(profile)
+    const provider = providerForContext(sessionId)
     const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
     // 基准与虚拟应用都走完整 renderContext（含 system prompt / lint / 预算），保证差值可比
     const baseTokens = Math.round(renderEventsFor(sessionId, events).estimateTokens * calib)
@@ -541,7 +646,9 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const rt = host.store.getSession(id)
     if (!rt) return c.json({ error: '未知 session' }, 404)
     if (rt.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
-    try { return c.json(await host.compactSession(id, { trigger: 'manual' })) }
+    const j = await c.req.json().catch(() => ({} as any))
+    const instructions = typeof j?.instructions === 'string' ? j.instructions : undefined
+    try { return c.json(await host.compactSession(id, { trigger: 'manual', instructions })) }
     catch (e: any) { return c.json({ error: e.message }, 400) }
   })
 
@@ -581,12 +688,24 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
   app.post('/api/providers/probe', async (c) => {
-    const profile = ProviderProfile.parse(await c.req.json())
-    if (/^\*\*\*\*/.test(profile.apiKey)) {
-      const prev = host.config.provider(profile.id)
-      if (prev) profile.apiKey = prev.apiKey
-    }
-    return c.json(await probeProvider(profile))
+    try {
+      const profile = ProviderProfile.parse(await c.req.json())
+      if (/^\*\*\*\*/.test(profile.apiKey)) {
+        const prev = host.config.provider(profile.id)
+        if (prev) profile.apiKey = prev.apiKey
+      }
+      return c.json(await probeProvider(profile))
+    } catch (e: any) { return c.json({ ok: false, report: e.message }, 400) }
+  })
+  app.post('/api/providers/models', async (c) => {
+    try {
+      const profile = ProviderProfile.parse(await c.req.json())
+      if (/^\*\*\*\*/.test(profile.apiKey)) {
+        const prev = host.config.provider(profile.id)
+        if (prev) profile.apiKey = prev.apiKey
+      }
+      return c.json(await fetchProviderModels(profile))
+    } catch (e: any) { return c.json({ ok: false, models: [], error: e.message }, 400) }
   })
 
   app.get('/api/profiles', (c) => c.json({ profiles: host.config.profiles }))
@@ -594,8 +713,12 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     try {
       const list = WorkProfile.array().parse(await c.req.json())
       host.config.saveProfiles(list)
-      return c.json({ profiles: list })
+      return c.json({ profiles: host.config.profiles })
     } catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+  app.post('/api/profiles/ensure-builtins', (c) => {
+    try { return c.json({ profiles: host.config.ensureBuiltinProfiles() }) }
+    catch (e: any) { return c.json({ error: e.message }, 400) }
   })
 
   // ---------- devices ----------
@@ -664,7 +787,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (!target) return c.json({ error: '未知 session' }, 404)
     if (target.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
     host.commit([{ t: 'message.accepted', projectId: target.projectId, sessionId: toSessionId, payload: { messageId, from: 'user', to: toSessionId, text: String(text) } }])
-    try { host.deliver(toSessionId, String(text), 'agent-message', 'user', messageId) }
+    try {
+      host.runtime(toSessionId).queueHold = false
+      host.deliver(toSessionId, String(text), 'agent-message', 'user', messageId)
+    }
     catch (e: any) { return c.json({ error: e.message }, 400) }
     return c.json({ messageId })
   })

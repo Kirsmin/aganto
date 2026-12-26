@@ -10,8 +10,9 @@ import Icon from '../Icon.vue'
 
 const deciding = ref(false)
 const minimized = ref(false)
+const rejectFeedback = ref('')
 
-watch(() => pendingApproval.value?.approvalId, () => { deciding.value = false; minimized.value = false })
+watch(() => pendingApproval.value?.approvalId, () => { deciding.value = false; minimized.value = false; rejectFeedback.value = '' })
 
 const items = computed<any[]>(() => pendingApproval.value?.items || [])
 const reasons = computed<string[]>(() => {
@@ -64,7 +65,8 @@ async function decide(decision: 'approve' | 'reject', remember = false) {
   const approvalId = pa.approvalId
   deciding.value = true
   try {
-    await api.approval({ approvalId, decision, remember: remember || undefined })
+    const fb = decision === 'reject' ? rejectFeedback.value.trim() : ''
+    await api.approval({ approvalId, decision, remember: remember || undefined, ...(fb ? { feedback: fb } : {}) })
     if (store.serverApproval && (store.serverApproval.approvalId === approvalId || !store.serverApproval.approvalId)) {
       store.serverApproval = null
     }
@@ -74,7 +76,7 @@ async function decide(decision: 'approve' | 'reject', remember = false) {
 defineExpose({ decide })
 
 function menuOpen(): boolean {
-  return !!document.querySelector('.menu, .slash-menu, .dock-panel')
+  return !!document.querySelector('.menu, .slash-menu, .mention-menu, .dock-panel')
 }
 
 function resolveAction(e: KeyboardEvent): ApprovalKeyAction {
@@ -169,6 +171,16 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
     </div>
 
     <div class="af">
+      <input
+        v-model="rejectFeedback"
+        type="text"
+        class="appr-fb-input"
+        placeholder="拒绝原因或修改建议（可选，点拒绝时反馈给模型）"
+        aria-label="拒绝原因或修改建议"
+        :disabled="deciding"
+        @keydown.enter.prevent.stop="decide('reject', false)"
+        @keydown.esc.stop="() => {}"
+      />
       <div class="abtns">
         <button v-if="items.length > 0" class="btn sec" type="button" :disabled="deciding" :title="rememberTip" @click="decide('approve', true)">
           {{ rememberLabel }}
@@ -234,7 +246,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
 .git-flags { display: flex; flex-wrap: wrap; gap: 4px; }
 .git-flag { padding: 1px 6px; border-radius: var(--radius-sm); background: var(--color-fill-1); color: var(--color-text-muted); font-size: var(--text-2xs); }
 
-.af { display: flex; align-items: center; margin-top: 10px; padding: 0 var(--space-4) var(--space-4); flex: none; }
+.af { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); margin-top: 10px; padding: 0 var(--space-4) var(--space-4); flex: none; }
+.appr-fb-input { width: 100%; height: 28px; font-size: var(--text-xs); }
+.appr-fb-input:focus { border-color: var(--color-line-strong); box-shadow: none; }
 .abtns { display: flex; justify-content: flex-end; gap: var(--space-2); width: 100%; flex-wrap: wrap; }
 
 @container (max-width: 480px) {

@@ -1,44 +1,114 @@
 import { describe, test, expect } from 'bun:test'
-import { buildRequestBody, chatToResponsesInput, parseRetryAfterMs, parseUsage, sleepAbortable, streamChat, applyProviderTier } from './llm.js'
+import { buildRequestBody, chatToResponsesInput, parseRetryAfterMs, parseUsage, sleepAbortable, streamChat, applyProviderTier, fetchProviderModels, modelsEndpoint } from './llm.js'
 import { mockProvider } from './mock-provider.js'
-import type { ProviderProfile } from '@aganto/schema'
+import { resolveProviderModel, providerModels, type ProviderProfile } from '@aganto/schema'
+
+function providerModelsLegacy(): string {
+  return providerModels({ model: 'legacy-m' })[0]?.model ?? ''
+}
 
 const base: ProviderProfile = {
   id: 'x', baseURL: 'http://localhost', apiKey: 'k', model: 'm',
   thinking: 'off', reasoningPassback: 'always', supportsTools: true,
-  cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat',
+  cacheUsageFields: 'default', ignoredParams: [], vision: false, apiStyle: 'chat',
 }
 
 describe('capability 硬规则', () => {
-  test('thinking 下采样参数静默失效；tool_choice 不用 required', () => {
-    const body = buildRequestBody({ ...base, thinking: 'high' }, [], [{ type: 'function', function: { name: 't', description: '', parameters: {} } }], { temperature: 0.7 }, true)
+  test('thinking 下不发送温度等采样参数；tool_choice 不用 required', () => {
+    const body = buildRequestBody({ ...base, thinking: 'high' }, [], [{ type: 'function', function: { name: 't', description: '', parameters: {} } }], { maxTokens: 64 }, true)
     expect(body.temperature).toBeUndefined()
     expect(body.presence_penalty).toBeUndefined()
     expect(body.frequency_penalty).toBeUndefined()
+    expect(body.max_tokens).toBe(64)
     expect(body.tool_choice).toBe('auto')
   })
-  test('非 thinking 保留 temperature；ignoredParams 剔除', () => {
-    const body = buildRequestBody({ ...base, ignoredParams: ['stream_options'] }, [], undefined, { temperature: 0.3 }, true)
-    expect(body.temperature).toBe(0.3)
+  test('温度不进入请求体；ignoredParams 剔除', () => {
+    const body = buildRequestBody({ ...base, ignoredParams: ['stream_options'] }, [], undefined, {}, true)
+    expect('temperature' in body).toBe(false)
     expect(body.stream_options).toBeUndefined()
   })
-  test('usage 三计数：deepseek/openai 缓存字段；none 自动识别常见缓存字段，无缓存字段 miss=input', () => {
-    const ds = parseUsage({ ...base, cacheUsageFields: 'deepseek' },
-      { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 600, prompt_cache_miss_tokens: 400 })
-    expect(ds.cacheHitTokens).toBe(600)
-    expect(ds.cacheMissTokens).toBe(400)
-    expect(ds.outputTokens).toBe(100)
-    const oa = parseUsage({ ...base, cacheUsageFields: 'openai' },
-      { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 40 } })
-    expect(oa.cacheHitTokens).toBe(40)
-    expect(oa.cacheMissTokens).toBe(60)
-    const none = parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 50, completion_tokens: 5 })
-    expect(none.cacheHitTokens).toBe(0)
-    expect(none.cacheMissTokens).toBe(50)
-    // none（未配置）也能识别 Moonshot 顶层 cached_tokens / OpenAI details / Anthropic cache_read_input_tokens
-    expect(parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 200, completion_tokens: 5, cached_tokens: 128 }).cacheHitTokens).toBe(128)
-    expect(parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 200, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 96 } }).cacheHitTokens).toBe(96)
-    expect(parseUsage({ ...base, cacheUsageFields: 'none' }, { prompt_tokens: 200, completion_tokens: 5, cache_read_input_tokens: 64 }).cacheHitTokens).toBe(64)
+  test('usage 缓存统一默认模式：自动识别各常见缓存字段；旧 deepseek/openai/none 配置结果一致（兼容）', () => {
+    for (const mode of ['default', 'deepseek', 'openai', 'none'] as const) {
+      const p = { ...base, cacheUsageFields: mode }
+      const ds = parseUsage(p, { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 600, prompt_cache_miss_tokens: 400 })
+      expect(ds).toEqual({ inputTokens: 1000, outputTokens: 100, cacheHitTokens: 600, cacheMissTokens: 400 })
+      // deepseek 旧值配置下也识别 OpenAI details；openai 旧值配置下也识别 deepseek 字段
+      expect(parseUsage(p, { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 40 } }).cacheHitTokens).toBe(40)
+      expect(parseUsage(p, { prompt_tokens: 200, completion_tokens: 5, cached_tokens: 128 }).cacheHitTokens).toBe(128)
+      expect(parseUsage(p, { prompt_tokens: 200, completion_tokens: 5, cache_read_input_tokens: 64 }).cacheHitTokens).toBe(64)
+      expect(parseUsage(p, { prompt_tokens: 50, completion_tokens: 5 }).cacheMissTokens).toBe(50)
+    }
+  })
+
+  test('thinkingLevels 各档位独立映射：覆盖同名字段并回退到 thinkingOn/thinkingOff', () => {
+    const p: ProviderProfile = {
+      ...base, thinking: 'low',
+      thinkingOn: { reasoning_effort: 'medium', enable_thinking: true, shared_flag: 1 },
+      thinkingOff: { enable_thinking: false },
+      thinkingLevels: {
+        off: { thinking: { type: 'disabled' } },
+        low: { reasoning_effort: 'low', thinking: { type: 'enabled' } },
+        max: { reasoning_effort: 'max' },
+      },
+    }
+    const low = buildRequestBody(p, [], undefined, {}, true)
+    expect(low.reasoning_effort).toBe('low')
+    expect(low.enable_thinking).toBe(true)
+    expect(low.shared_flag).toBe(1)
+    expect(low.thinking).toEqual({ type: 'enabled' })
+    const max = buildRequestBody({ ...p, thinking: 'max' }, [], undefined, {}, true)
+    expect(max.reasoning_effort).toBe('max')
+    // max 未单独写 thinking 字段，不串 low 的 thinking 配置
+    expect(max.thinking).toBeUndefined()
+    const off = buildRequestBody({ ...p, thinking: 'off' }, [], undefined, {}, true)
+    expect(off.enable_thinking).toBe(false)
+    expect(off.thinking).toEqual({ type: 'disabled' })
+    // 未配置档位映射时兼容旧 thinkingOn
+    const mid = buildRequestBody({ ...p, thinking: 'medium' }, [], undefined, {}, true)
+    expect(mid.reasoning_effort).toBe('medium')
+  })
+
+  test('resolveProviderModel 合并模型列表条目覆盖（思考/窗口/上限/图片/思考映射）', () => {
+    const p: ProviderProfile = {
+      ...base, model: 'm1', thinking: 'off', defaultMaxTokens: 1000, contextWindow: 32000,
+      thinkingLevels: { high: { reasoning_effort: 'high' } },
+      models: [
+        { model: 'm1' },
+        { model: 'm2', thinking: 'high', contextWindow: 200000, defaultMaxTokens: 8192, vision: true, thinkingLevels: { high: { reasoning_effort: 'high', extra_m: 1 } } },
+      ],
+    }
+    const m2 = resolveProviderModel(p, 'm2')
+    expect(m2.model).toBe('m2')
+    expect(m2.thinking).toBe('high')
+    expect(m2.contextWindow).toBe(200000)
+    expect(m2.defaultMaxTokens).toBe(8192)
+    expect(m2.vision).toBe(true)
+    expect(buildRequestBody(m2, [], undefined, {}, true).reasoning_effort).toBe('high')
+    // 未指定模型名取列表首个
+    expect(resolveProviderModel(p).model).toBe('m1')
+    // 旧配置无 models 时回退 model 字段
+    expect(providerModelsLegacy()).toBe('legacy-m')
+  })
+
+  test('fetchProviderModels：自动获取 /models，去除多余 chat/completions 后缀，带认证与自定义头/query', async () => {
+    const mock = mockProvider(() => ({ content: 'ok' }), { models: ['gpt-a', 'gpt-b', 'gpt-a', 'deepseek-chat'] })
+    try {
+      expect(modelsEndpoint({ baseURL: mock.url + '/chat/completions', query: { api_version: '2024' } })).toBe(`${mock.url}/models?api_version=2024`)
+      const r = await fetchProviderModels({ baseURL: mock.url + '/chat/completions', apiKey: 'sk-test', headers: { 'X-Org': 'o1' }, query: { api_version: '2024' } })
+      expect(r.ok).toBe(true)
+      expect(r.models).toEqual(['gpt-a', 'gpt-b', 'deepseek-chat'])
+      expect(mock.modelRequests[0].authorization).toBe('Bearer sk-test')
+      expect(mock.modelRequests[0].headers['x-org']).toBe('o1')
+      const bad = await fetchProviderModels({ baseURL: mock.url.replace('/v1', '/other'), apiKey: 'k' })
+      expect(bad.ok).toBe(false)
+      expect(bad.models).toEqual([])
+      const deniedMock = mockProvider(() => ({ content: 'ok' }), { modelsStatus: 401 })
+      try {
+        const d = await fetchProviderModels({ baseURL: deniedMock.url, apiKey: 'bad' })
+        expect(d.ok).toBe(false)
+        expect(d.error).toContain('401')
+      } finally { deniedMock.stop() }
+    } finally { mock.stop() }
   })
 
   test('thinking 映射完全由用户配置决定（无厂商预设/按模型名硬编码）', () => {
@@ -56,11 +126,11 @@ describe('capability 硬规则', () => {
     expect(on.max_completion_tokens).toBe(9000)
     expect(on.max_tokens).toBeUndefined()
     expect(on.temperature).toBeUndefined()
-    const off = buildRequestBody({ ...configured, thinking: 'off' }, [], undefined, { temperature: 0.2 }, true)
+    const off = buildRequestBody({ ...configured, thinking: 'off' }, [], undefined, {}, true)
     expect(off.enable_thinking).toBe(false)
     expect(off.reasoning_effort).toBeUndefined()
     expect(off.custom_field).toBe(42)
-    expect(off.temperature).toBe(0.2)
+    expect(off.temperature).toBeUndefined()
     // 未配置时绝不按模型名自动塞 reasoning_effort / max_completion_tokens（gpt-5 也只是普通模型）
     const plain = buildRequestBody({ ...base, model: 'gpt-5', thinking: 'high', defaultMaxTokens: 100 }, [], undefined, {}, true)
     expect(plain.reasoning_effort).toBeUndefined()

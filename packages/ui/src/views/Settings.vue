@@ -1,14 +1,23 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
-import { BUILTIN_TOOL_NAMES, DEFAULT_SYSTEM_PROMPT } from '@aganto/schema'
+import { ref, reactive, computed, watch, onMounted } from 'vue'
+import { BUILTIN_TOOL_NAMES, DEFAULT_SYSTEM_PROMPT, BUILTIN_PROFILES } from '@aganto/schema'
 import { copyTextSafe } from '../clipboard'
 import { store, toast } from '../store'
 import { api } from '../api'
 import {
   fmtDate, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, PASSBACK_OPTIONS,
-  CACHE_OPTIONS, TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
+  TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
 } from '../utils'
-import { parseKeyValueLines, formatKeyValueLines, parseJsonObject, formatJsonObject, normTiers, serializeTiers, tierErrors, type TierRow } from '../providerForm'
+import {
+  parseKeyValueLines, formatKeyValueLines, parseJsonObject, formatJsonObject, normTiers, serializeTiers, tierErrors,
+  normModelRows, serializeModelRows, modelRowErrors, normLevelsMap, LEVEL_KEYS, applyAssistedPatch,
+  type TierRow, type ModelFormRow, type LevelKey, type AssistedModelPatch,
+} from '../providerForm'
+import { listModelOptions, modelSelectionKey, parseModelSelectionKey } from '../modelOptions'
+import { fontPrefs, type FontTarget } from '../fontPrefs'
+import ProviderModelsEditor from '../components/settings/ProviderModelsEditor.vue'
+import AssistedConfigPage from '../components/settings/AssistedConfigPage.vue'
+import FontSettingsPage from '../components/settings/FontSettingsPage.vue'
 import { normPlugin, serializePlugins, pluginToolNames, splitArgs, formatArgs, parseEnvText, formatEnvText, type PluginFormRow } from '../pluginForm'
 import { mcpToolNames } from '../mcpForm'
 import { colorScheme, applyScheme, fontScale, applyFontScale, type ColorScheme, type FontScale } from '../theme'
@@ -33,13 +42,15 @@ const SECTIONS = [
 ] as const
 type SectionId = typeof SECTIONS[number]['id']
 
-const active = ref<SectionId>('general')
+const active = ref<SectionId>((SECTIONS.some(s => s.id === store.settingsTab) ? store.settingsTab : 'general') as SectionId)
+if (!store.settingsTab) store.settingsTab = ''
 const loaded = ref(false)
 const busy = ref('')
 
 interface PRow {
-  id: string; baseURL: string; apiKey: string; model: string
-  thinking: string; reasoningPassback: string; supportsTools: boolean; vision: boolean
+  id: string; baseURL: string; apiKey: string; model: string; models: ModelFormRow[]
+  thinking: string; thinkingLevels: Record<LevelKey, string>
+  reasoningPassback: string; supportsTools: boolean; vision: boolean
   cacheUsageFields: string; apiStyle: string
   contextWindow: any; defaultMaxTokens: any
   ignored: string
@@ -53,10 +64,47 @@ interface PRow {
   _keyDirty: boolean
 }
 interface ProfRow {
-  id: string; name: string; systemPrompt: string; tools: string[]; providerId: string
-  tier?: string
+  id: string; name: string; systemPrompt: string; tools: string[]
   injectAgentsMd: boolean
-  params: { temperature?: any; maxTokens?: any }; _new: boolean
+  _new: boolean
+}
+
+function normProf(p: any): ProfRow {
+  return {
+    id: String(p.id ?? ''), name: String(p.name ?? ''), systemPrompt: String(p.systemPrompt ?? ''),
+    tools: [...(p.tools || [])], injectAgentsMd: p.injectAgentsMd !== false, _new: false,
+  }
+}
+
+// ---------- 二级界面（辅助配置 / 字体设置） ----------
+type Subpage = '' | 'assisted' | 'fonts'
+const subpage = ref<Subpage>('')
+const assistedProviderId = ref('')
+const fontInitialTarget = ref<FontTarget>('ui')
+
+function openAssisted(providerId = '') {
+  assistedProviderId.value = providerId || providers.value[0]?.id || ''
+  subpage.value = 'assisted'
+}
+function openFonts(t: FontTarget) {
+  fontInitialTarget.value = t
+  subpage.value = 'fonts'
+}
+function closeSubpage() { subpage.value = '' }
+function onRootKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && subpage.value && !e.defaultPrevented) {
+    e.preventDefault()
+    e.stopPropagation()
+    closeSubpage()
+  }
+}
+watch(active, () => { if (subpage.value) subpage.value = '' })
+
+function fontSummary(t: FontTarget): string {
+  const pref = fontPrefs.value[t]
+  if (pref.mode !== 'custom' || !pref.families.length) return '默认字体'
+  const names = pref.families
+  return names.length <= 3 ? names.join(' → ') : `${names.slice(0, 2).join(' → ')} 等 ${names.length} 个`
 }
 
 const providers = ref<PRow[]>([])
@@ -76,9 +124,9 @@ const confirmRevokeAll = ref(false)
 function normProvider(p: any): PRow {
   const key = String(p.apiKey ?? '')
   return {
-    id: p.id ?? '', baseURL: p.baseURL ?? '', apiKey: key, model: p.model ?? '',
-    thinking: p.thinking ?? 'off', reasoningPassback: p.reasoningPassback ?? 'always',
-    supportsTools: p.supportsTools ?? true, vision: p.vision ?? false, cacheUsageFields: p.cacheUsageFields ?? 'none',
+    id: p.id ?? '', baseURL: p.baseURL ?? '', apiKey: key, model: p.model ?? '', models: normModelRows(p),
+    thinking: p.thinking ?? 'off', thinkingLevels: normLevelsMap(p.thinkingLevels), reasoningPassback: p.reasoningPassback ?? 'always',
+    supportsTools: p.supportsTools ?? true, vision: p.vision ?? false, cacheUsageFields: 'default',
     apiStyle: p.apiStyle ?? 'chat',
     contextWindow: p.contextWindow ?? '', defaultMaxTokens: p.defaultMaxTokens ?? '',
     ignored: [...(p.ignoredParams || [])].join(', '),
@@ -92,17 +140,33 @@ function normProvider(p: any): PRow {
     _keyDirty: !/^\*\*\*\*/.test(key),
   }
 }
+function serializeLevels(levels: Record<LevelKey, string>): Record<string, Record<string, any>> | undefined {
+  const out: Record<string, Record<string, any>> = {}
+  for (const k of LEVEL_KEYS) {
+    const txt = (levels?.[k] ?? '').trim()
+    if (!txt) continue
+    const r = parseJsonObject(txt)
+    if (r.ok && r.value) out[k] = r.value
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
 function serializeProvider(p: PRow) {
   const headers = parseKeyValueLines(p.headers).value
   const query = parseKeyValueLines(p.query).value
+  const models = serializeModelRows(p.models).filter(m => m.model)
+  const thinkingLevels = serializeLevels(p.thinkingLevels)
   return {
     id: p.id.trim(), baseURL: p.baseURL.trim(),
     // 未改动密钥时原样回传掩码（服务端据此保留旧 key）；改动了才提交明文
     apiKey: p._keyDirty ? p.apiKey : p._keyMask,
-    model: p.model.trim(),
-    thinking: p.thinking, reasoningPassback: p.reasoningPassback, supportsTools: p.supportsTools, vision: p.vision,
-    cacheUsageFields: p.cacheUsageFields, apiStyle: p.apiStyle,
-    contextWindow: intOr(p.contextWindow, { min: 0 }) ?? undefined,
+    model: models[0]?.model || p.model.trim(),
+    models,
+    thinking: p.thinking,
+    ...(thinkingLevels ? { thinkingLevels } : {}),
+    reasoningPassback: p.reasoningPassback, supportsTools: p.supportsTools, vision: p.vision,
+    cacheUsageFields: 'default', apiStyle: p.apiStyle,
+    contextWindow: intOr(p.contextWindow, { min: 1 }) ?? undefined,
     defaultMaxTokens: intOr(p.defaultMaxTokens, { min: 1 }) ?? undefined,
     ignoredParams: p.ignored.split(',').map(s => s.trim()).filter(Boolean),
     ...(Object.keys(headers).length ? { headers } : {}),
@@ -126,14 +190,21 @@ function intOr(v: any, opts: { min?: number; max?: number } = {}): number | null
   return n
 }
 
-/** 保存前校验：返回人类可读的问题列表（空 = 可保存） */
-function validateAll(): string[] {
+function providerErrors(): string[] {
   const errs: string[] = []
   providers.value.forEach((p, i) => {
     const tag = `模型服务 #${i + 1}（${p.id || '未命名'}）`
     if (!p.id.trim()) errs.push(`${tag}：服务标识不能为空`)
-    if (intOr(p.contextWindow, { min: 0 }) === null && p.contextWindow !== '' && p.contextWindow != null) {
-      errs.push(`${tag}：上下文窗口必须是非负整数`)
+    if (!p.baseURL.trim()) errs.push(`${tag}：接口地址不能为空`)
+    for (const e of modelRowErrors(p.models)) errs.push(`${tag}：${e}`)
+    for (const k of LEVEL_KEYS) {
+      const txt = (p.thinkingLevels?.[k] ?? '').trim()
+      if (!txt) continue
+      const r = parseJsonObject(txt)
+      if (!r.ok) errs.push(`${tag}：思考档位「${k}」映射 ${r.error}`)
+    }
+    if (intOr(p.contextWindow, { min: 1 }) === null && p.contextWindow !== '' && p.contextWindow != null) {
+      errs.push(`${tag}：上下文窗口必须是正整数`)
     }
     if (intOr(p.defaultMaxTokens, { min: 1 }) === null && p.defaultMaxTokens !== '' && p.defaultMaxTokens != null) {
       errs.push(`${tag}：默认输出上限必须是正整数`)
@@ -148,6 +219,12 @@ function validateAll(): string[] {
     }
     for (const e of tierErrors(p.tiers)) errs.push(`${tag}：${e}`)
   })
+  return errs
+}
+
+/** 保存前校验：返回人类可读的问题列表（空 = 可保存） */
+function validateAll(): string[] {
+  const errs = providerErrors()
   for (const e of serializePlugins(pluginRows.value).errors) errs.push(e)
   const ids = new Set<string>()
   profiles.value.forEach((p, i) => {
@@ -155,18 +232,7 @@ function validateAll(): string[] {
     if (!p.id.trim()) errs.push(`${tag}：模式标识不能为空`)
     if (ids.has(p.id)) errs.push(`${tag}：模式标识重复`)
     ids.add(p.id)
-    const temp = p.params?.temperature
-    if (temp !== '' && temp != null) {
-      const n = Number(temp)
-      if (!Number.isFinite(n) || n < 0 || n > 2) errs.push(`${tag}：温度需在 0~2 之间`)
-    }
-    if (p.params?.maxTokens !== '' && p.params?.maxTokens != null && intOr(p.params.maxTokens, { min: 1 }) === null) {
-      errs.push(`${tag}：最大输出 Token 必须是正整数`)
-    }
-    if (p.tier) {
-      const prov = providers.value.find(x => x.id === p.providerId)
-      if (prov && !prov.tiers.some(t => t.name.trim() === p.tier)) errs.push(`${tag}：档位「${p.tier}」不存在于所选模型服务`)
-    }
+    if (!p.name.trim()) errs.push(`${tag}：显示名称不能为空`)
   })
   if (settings.value) {
     const num = (v: any) => (v === '' || v == null ? null : Number(v))
@@ -201,13 +267,8 @@ function validateAll(): string[] {
 
 function serializeProfiles() {
   return JSON.stringify(profiles.value.map(p => ({
-    id: p.id, name: p.name, systemPrompt: p.systemPrompt, tools: p.tools, providerId: p.providerId,
-    ...(p.tier ? { tier: p.tier } : {}),
+    id: p.id, name: p.name, systemPrompt: p.systemPrompt, tools: p.tools,
     injectAgentsMd: p.injectAgentsMd !== false,
-    params: {
-      temperature: p.params?.temperature === '' || p.params?.temperature == null ? undefined : Number(p.params.temperature),
-      maxTokens: p.params?.maxTokens === '' || p.params?.maxTokens == null ? undefined : Number(p.params.maxTokens),
-    },
   })))
 }
 function serializeProviders() { return JSON.stringify(providers.value.map(serializeProvider)) }
@@ -221,7 +282,7 @@ function ensureSettingsShape(s: any): any {
   s.permission = { mode: 'auto', ...(s.permission || {}) }
   s.approval = { timeoutSec: 0, onTimeout: 'wait', reviewerProviderId: '', ...(s.approval || {}) }
   s.approvalMemory = { ttlSec: 1800, maxUses: 20, ...(s.approvalMemory || {}) }
-  s.subagent = { maxDepth: 1, maxActive: 8, ...(s.subagent || {}) }
+  s.subagent = { maxDepth: 1, maxActive: 8, providerId: '', model: '', ...(s.subagent || {}) }
   s.journal = { retainPerPath: 20, ttlDays: 7, ...(s.journal || {}) }
   s.plugin = { idleKillSec: 300, maxHeapMB: 512, ...(s.plugin || {}) }
   s.tool = { deadlineSec: 120, ...(s.tool || {}) }
@@ -266,7 +327,7 @@ async function load() {
       api.plugins().catch(() => ({ plugins: store.plugins })),
     ])
     providers.value = (pv.providers || []).map(normProvider)
-    profiles.value = (pf.profiles || []).map((p: any) => ({ ...p, injectAgentsMd: p.injectAgentsMd !== false, tools: [...(p.tools || [])], params: { ...(p.params || {}) }, _new: false }))
+    profiles.value = (pf.profiles || []).map(normProf)
     settings.value = st.settings ? ensureSettingsShape(JSON.parse(JSON.stringify(st.settings))) : null
     devices.value = dv.devices || []
     plugins.value = pl.plugins || []
@@ -298,7 +359,11 @@ async function saveProfilesInner() {
   const body = JSON.parse(serializeProfiles())
   const r = await api.putProfiles(body)
   store.profiles = r.profiles || body
-  profiles.value = (r.profiles || body).map((p: any) => ({ ...p, injectAgentsMd: p.injectAgentsMd !== false, tools: [...(p.tools || [])], params: { ...(p.params || {}) }, _new: false }))
+  profiles.value = (r.profiles || body).map(normProf)
+  if (!store.profiles.some(p => p.id === store.profileId)) {
+    store.profileId = store.profiles[0]?.id || ''
+    try { localStorage.setItem('aganto.profileId', store.profileId) } catch { /* ignore */ }
+  }
   takeSnapSlice('profiles')
 }
 async function saveSettingsInner() {
@@ -338,18 +403,45 @@ async function saveAll() {
 
 // ---------- 模型服务 ----------
 function addProvider() {
-  providers.value.push({ ...normProvider({ id: 'provider-' + (providers.value.length + 1) }), _new: true, _open: true })
+  providers.value.push({ ...normProvider({ id: 'provider-' + (providers.value.length + 1), model: '' }), _new: true, _open: true })
 }
 function addTier(p: PRow) { p.tiers.push({ name: '', model: '', thinking: '', maxTokens: '' }) }
-function profileTiers(p: ProfRow): TierRow[] {
-  const prov = providers.value.find(x => x.id === p.providerId)
-  return prov?.tiers?.filter(t => t.name.trim()) || []
-}
 function delProvider(i: number) {
-  const id = providers.value[i]?.id
-  const used = profiles.value.some(p => p.providerId === id)
-  if (used) { toast(`模型服务「${id}」仍被工作模式引用，请先修改工作模式`, true); return }
   providers.value.splice(i, 1)
+}
+
+async function onAssistedApply(payload: { providerId: string; patches: Record<string, AssistedModelPatch>; autoSave: boolean }) {
+  const p = providers.value.find(x => x.id === payload.providerId)
+  if (!p) { toast('目标模型服务不存在', true); return }
+  let updated = 0
+  for (const [modelName, patch] of Object.entries(payload.patches)) {
+    const row = p.models.find(r => r.model.trim() === modelName)
+    if (row) { applyAssistedPatch(row, patch); updated++ }
+  }
+  if (!updated) { toast('没有匹配到可更新的模型行', true); return }
+  if (!payload.autoSave) {
+    p._open = true
+    active.value = 'providers'
+    subpage.value = ''
+    toast(`已将 ${updated} 个模型配置应用到表单，确认后点击底部「保存」`)
+    return
+  }
+  const errs = providerErrors()
+  if (errs.length) {
+    toast(`模型服务有 ${errs.length} 处未通过校验：${errs[0]}`, true)
+    return
+  }
+  busy.value = 'save'
+  try {
+    await saveProvidersInner()
+    const fresh = providers.value.find(x => x.id === payload.providerId)
+    if (fresh) fresh._open = true
+    subpage.value = ''
+    active.value = 'providers'
+    toast(`已应用并保存 ${updated} 个模型的配置`)
+  } catch (e: any) {
+    toast('保存模型服务失败：' + e.message, true)
+  } finally { busy.value = '' }
 }
 function onKeyInput(p: PRow, e: Event) {
   p.apiKey = (e.target as HTMLInputElement).value
@@ -382,7 +474,7 @@ function addProfile() {
   const id = 'profile-' + (profiles.value.length + 1)
   profiles.value.push({
     id, name: '新模式', systemPrompt: DEFAULT_SYSTEM_PROMPT, tools: [...BUILTIN_TOOL_NAMES],
-    providerId: providers.value[0]?.id ?? '', injectAgentsMd: true, params: {}, _new: true,
+    injectAgentsMd: true, _new: true,
   })
   selProfile.value = id
 }
@@ -396,6 +488,30 @@ function delProfile(i: number) {
 function toggleTool(p: ProfRow, t: string) {
   const i = p.tools.indexOf(t)
   if (i >= 0) p.tools.splice(i, 1); else p.tools.push(t)
+}
+function resetProfileDefaults(p: ProfRow) {
+  const builtin = BUILTIN_PROFILES.find(b => b.id === p.id)
+  if (builtin) {
+    p.systemPrompt = builtin.systemPrompt
+    if (p.id === 'executor') {
+      p.tools = [...builtin.tools]
+      p.injectAgentsMd = builtin.injectAgentsMd
+    }
+  } else {
+    p.systemPrompt = DEFAULT_SYSTEM_PROMPT
+  }
+}
+async function restoreBuiltinProfiles() {
+  if (profilesDirty.value) { toast('请先保存当前工作模式修改，或撤销后再恢复内置模式', true); return }
+  try {
+    const r = await api.ensureBuiltinProfiles()
+    const list = r.profiles || []
+    store.profiles = list
+    profiles.value = list.map(normProf)
+    if (!profiles.value.some(p => p.id === selProfile.value)) selProfile.value = profiles.value[0]?.id || ''
+    takeSnapSlice('profiles')
+    toast('已补全内置工作模式')
+  } catch (e: any) { toast('恢复内置模式失败：' + e.message, true) }
 }
 
 // ---------- 规则 ----------
@@ -459,6 +575,33 @@ function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ??
 
 const msgModeDesc = computed(() => MESSAGE_MODE_OPTIONS.find(o => o.id === (settings.value?.messaging?.defaultMode || 'queue'))?.desc || '')
 
+const allModelOptions = computed(() => listModelOptions(providers.value.map(p => ({
+  id: p.id, model: p.model, models: serializeModelRows(p.models).filter(m => m.model),
+}))))
+const subagentModelKey = computed<string>({
+  get: () => {
+    const sub = settings.value?.subagent
+    if (sub?.providerId && sub?.model) return modelSelectionKey(sub.providerId, sub.model)
+    return ''
+  },
+  set: (v: string) => {
+    if (!settings.value?.subagent) return
+    if (!v) { settings.value.subagent.providerId = ''; settings.value.subagent.model = ''; return }
+    const sel = parseModelSelectionKey(v)
+    if (sel) { settings.value.subagent.providerId = sel.providerId; settings.value.subagent.model = sel.model }
+  },
+})
+
+const subagentOptionsWithMissing = computed(() => {
+  const opts = allModelOptions.value
+  const key = subagentModelKey.value
+  if (key && !opts.some(o => o.key === key)) {
+    const sub = settings.value?.subagent
+    if (sub?.providerId && sub?.model) return [...opts, { key, providerId: sub.providerId, model: sub.model, label: sub.model, providerName: sub.providerId }]
+  }
+  return opts
+})
+
 const THEME_OPTS = [
   { value: 'light', label: '浅色', icon: 'sun' },
   { value: 'dark', label: '深色', icon: 'moon' },
@@ -477,12 +620,12 @@ const FONT_OPTS = [
     width="min(960px, calc(100vw - 32px))"
     height="min(700px, calc(100dvh - 48px))"
     class="sd-dialog"
-    :close-on-esc="!confirmClose && !confirmRevokeAll"
+    :close-on-esc="!confirmClose && !confirmRevokeAll && !subpage"
     :close-on-overlay="false"
     aria-label="设置"
     @close="requestClose"
   >
-    <div class="sd">
+    <div class="sd" @keydown="onRootKeydown">
       <nav class="settings-tabs" role="tablist" aria-label="设置分区">
         <header class="st-head"><h2 class="st-title">设置</h2></header>
         <div class="st-list">
@@ -498,12 +641,13 @@ const FONT_OPTS = [
 
       <section class="settings-region">
         <header class="region-header">
+          <span v-if="subpage" class="region-crumb">{{ subpage === 'assisted' ? '模型服务 · 辅助配置模式' : '通用 · 字体设置' }}</span>
           <button class="icon-btn" type="button" title="关闭设置" @click="requestClose"><Icon name="close" size="md" /></button>
         </header>
 
         <div v-if="!loaded" class="empty-state" style="margin-top:60px"><Icon name="settings" />正在加载设置…</div>
 
-        <div v-else class="body">
+        <div v-else-if="!subpage" class="body">
           <div class="panel">
             <!-- ============ 通用 ============ -->
             <section v-if="active === 'general'" class="panel-root">
@@ -518,6 +662,14 @@ const FONT_OPTS = [
                     <span class="rlabel">界面字号<span class="hint">调整界面与对话文字大小</span></span>
                     <SegmentedControl :model-value="fontScale" :options="FONT_OPTS" size="sm" @update:model-value="v => applyFontScale(v as FontScale)" />
                   </div>
+                  <button type="button" class="sg-row font-open-row" data-testid="open-ui-font-settings" @click="openFonts('ui')">
+                    <span class="rlabel">界面与正文字体<span class="hint">导入本机字体并调整 fallback 优先级顺序</span></span>
+                    <span class="row-ctl font-row-val"><span class="font-sum">{{ fontSummary('ui') }}</span><Icon name="chevron-right" size="sm" /></span>
+                  </button>
+                  <button type="button" class="sg-row font-open-row" data-testid="open-mono-font-settings" @click="openFonts('mono')">
+                    <span class="rlabel">代码与等宽字体<span class="hint">代码块、diff 与等宽文本的字体回退链</span></span>
+                    <span class="row-ctl font-row-val"><span class="font-sum">{{ fontSummary('mono') }}</span><Icon name="chevron-right" size="sm" /></span>
+                  </button>
                 </div>
               </div>
 
@@ -539,13 +691,31 @@ const FONT_OPTS = [
                   </div>
                 </div>
               </div>
+
+              <div v-if="settings" class="sec" data-testid="subagent-settings-section">
+                <h3 class="sec-title">子代理</h3>
+                <div class="settings-group">
+                  <div class="sg-row">
+                    <span class="rlabel">子代理模型<span class="hint">独立指定子代理默认使用的模型；主代理派生任务时仍可临时指定其他模型</span></span>
+                    <select v-model="subagentModelKey" class="ctl-select" data-testid="subagent-model-select">
+                      <option value="">使用主会话当前模型</option>
+                      <option v-for="o in subagentOptionsWithMissing" :key="o.key" :value="o.key">{{ o.model }}（{{ o.providerId }}）</option>
+                    </select>
+                  </div>
+                  <div class="sg-row"><span class="rlabel">子代理最大层级</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxDepth" class="ctl-num" /><span class="dim unit">层</span></span></div>
+                  <div class="sg-row"><span class="rlabel">子代理并发上限</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxActive" class="ctl-num" /><span class="dim unit">个</span></span></div>
+                </div>
+              </div>
             </section>
 
             <!-- ============ 模型服务 ============ -->
             <section v-else-if="active === 'providers'" class="panel-root">
               <div class="panel-head">
                 <div><div class="panel-title">模型服务</div><p class="panel-desc">兼容 OpenAI Chat Completions / Responses API 的模型提供方</p></div>
-                <button class="btn sm sec" type="button" @click="addProvider"><Icon name="plus" size="sm" />添加服务</button>
+                <div class="row-ctl">
+                  <button class="btn sm outline" type="button" data-testid="open-assisted-top" @click="openAssisted()"><Icon name="sparkles" size="sm" />辅助配置</button>
+                  <button class="btn sm sec" type="button" @click="addProvider"><Icon name="plus" size="sm" />添加服务</button>
+                </div>
               </div>
 
               <div v-if="!providers.length" class="empty-state"><Icon name="cpu" />还没有配置模型服务，点击「添加服务」开始。</div>
@@ -554,7 +724,7 @@ const FONT_OPTS = [
                 <div v-for="(p, i) in providers" :key="i" class="settings-group prov-group">
                   <div class="prov-head">
                     <span class="prov-title">{{ p.id || '未命名服务' }}</span>
-                    <span class="prov-model mono">{{ p.model || '未指定模型' }}</span>
+                    <span class="prov-model mono">{{ p.models.filter(m => m.model.trim()).length }} 个模型<template v-if="p.models.find(m => m.model.trim())"> · {{ p.models.find(m => m.model.trim())?.model }}</template></span>
                     <span v-if="p._probe && p._probe.report !== '正在测试连接…'" class="tag" :class="p._probe.ok ? 'ok' : 'err'">
                       {{ p._probe.ok ? '连接正常' : '连接异常' }}
                     </span>
@@ -575,22 +745,20 @@ const FONT_OPTS = [
                         <label>服务标识</label>
                         <input type="text" v-model="p.id" :readonly="!p._new" :title="p._new ? '用于工作模式引用的唯一标识' : '已保存的服务标识不可修改'" placeholder="例如 deepseek" />
                       </div>
-                      <div class="field"><label>模型名称</label><input type="text" v-model="p.model" placeholder="例如 deepseek-chat" /></div>
                       <div class="field span2"><label>接口地址</label><input type="text" v-model="p.baseURL" placeholder="https://api.example.com/v1" /></div>
                       <div class="field span2"><label>API 密钥</label><input type="password" :value="p._keyDirty ? p.apiKey : ''" :placeholder="p._keyMask || 'sk-…'" autocomplete="new-password" @input="onKeyInput(p, $event)" /></div>
                     </div>
 
+                    <ProviderModelsEditor :p="p" :to-payload="forSaveProvider" @open-assisted="openAssisted(p.id)" />
+
                     <details class="adv">
-                      <summary>高级设置（思考、回传、缓存、API 方言）</summary>
+                      <summary>高级设置（思考档位、回传、API 方言与请求体）</summary>
                       <div class="adv-grid field-grid">
                         <div class="field"><label>思考强度</label>
                           <select v-model="p.thinking"><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
                         </div>
                         <div class="field"><label>思考内容回传</label>
                           <select v-model="p.reasoningPassback"><option v-for="o in PASSBACK_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
-                        </div>
-                        <div class="field"><label>缓存用量统计</label>
-                          <select v-model="p.cacheUsageFields"><option v-for="o in CACHE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
                         </div>
                         <div class="field"><label>API 方言</label>
                           <select v-model="p.apiStyle"><option v-for="o in API_STYLE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
@@ -602,10 +770,19 @@ const FONT_OPTS = [
                         <div class="field span2"><label>自定义 URL 参数<span class="hint">每行一个 Key: value，附加到接口 URL query（如 api-version）</span></label><textarea v-model="p.query" rows="2" class="kv-ta mono" placeholder="api-version: 2024-06-01"></textarea></div>
                         <div class="field"><label>输出上限字段名<span class="hint">留空默认 max_tokens / max_output_tokens</span></label><input type="text" v-model="p.maxTokensParam" class="mono" placeholder="max_tokens" /></div>
                         <div class="field span2"><label>额外请求体 JSON<span class="hint">始终合并进请求体（按服务商文档自行填写）</span></label><textarea v-model="p.extraBody" rows="2" class="kv-ta mono" placeholder='{"top_p": 0.9}'></textarea></div>
-                        <div class="field span2"><label>思考开启时附加字段 JSON<span class="hint">thinking ≠ 关闭时合并（如 {"reasoning_effort":"high"} 或 {"enable_thinking":true}）</span></label><textarea v-model="p.thinkingOn" rows="2" class="kv-ta mono" placeholder='{"reasoning_effort": "high"}'></textarea></div>
-                        <div class="field span2"><label>思考关闭时附加字段 JSON<span class="hint">thinking = 关闭时合并（如 {"enable_thinking":false}）</span></label><textarea v-model="p.thinkingOff" rows="2" class="kv-ta mono" placeholder='{"enable_thinking": false}'></textarea></div>
                         <div class="field span2">
-                          <label class="sp-between"><span>模型档位（用户自定义，可增删）</span><button class="lnk" type="button" @click="addTier(p)">添加档位</button></label>
+                          <label>思考档位独立映射（服务级）<span class="hint">每个档位单独填写合并进请求体的 JSON 对象；模型未配置对应档位时使用此处，优先于下方旧版开关字段</span></label>
+                          <div class="p-levels">
+                            <div v-for="k in LEVEL_KEYS" :key="k" class="p-level-row">
+                              <span class="p-level-name mono">{{ k }}</span>
+                              <input type="text" v-model="p.thinkingLevels[k]" class="mono" :placeholder="k === 'off' ? '{&quot;thinking&quot;:{&quot;type&quot;:&quot;disabled&quot;}}（可留空）' : '{&quot;reasoning_effort&quot;:&quot;' + k + '&quot;}（可留空）'" />
+                            </div>
+                          </div>
+                        </div>
+                        <div class="field span2"><label>思考开启附加字段 JSON（兼容回退）<span class="hint">当对应档位未在「思考档位独立映射」中填写时合并</span></label><textarea v-model="p.thinkingOn" rows="2" class="kv-ta mono" placeholder='{"reasoning_effort": "high"}'></textarea></div>
+                        <div class="field span2"><label>思考关闭附加字段 JSON（兼容回退）<span class="hint">当 off 档位未在「思考档位独立映射」中填写时合并</span></label><textarea v-model="p.thinkingOff" rows="2" class="kv-ta mono" placeholder='{"enable_thinking": false}'></textarea></div>
+                        <div class="field span2">
+                          <label class="sp-between"><span>旧版模型档位（兼容保留）</span><button class="lnk" type="button" @click="addTier(p)">添加档位</button></label>
                           <div v-for="(t, ti) in p.tiers" :key="ti" class="tier-row">
                             <input type="text" v-model="t.name" placeholder="档位名" />
                             <input type="text" v-model="t.model" class="mono" placeholder="模型名" />
@@ -613,7 +790,7 @@ const FONT_OPTS = [
                             <input type="number" min="1" v-model="t.maxTokens" placeholder="上限 Token" />
                             <button class="icon-btn xs danger" type="button" title="删除档位" @click="p.tiers.splice(ti, 1)"><Icon name="trash" size="sm" /></button>
                           </div>
-                          <span v-if="!p.tiers.length" class="hint">暂无档位：添加后可在工作模式的「模型档位」中选择</span>
+                          <span v-if="!p.tiers.length" class="hint">兼容旧版数据；新模型建议直接在上方模型列表中添加并独立配置思考档位</span>
                         </div>
                         <div class="field"><label>能力开关</label>
                           <div class="chk-row">
@@ -631,7 +808,8 @@ const FONT_OPTS = [
             <!-- ============ 工作模式 ============ -->
             <section v-else-if="active === 'profiles'" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">工作模式</div><p class="panel-desc">定义新建会话时使用的模型、提示词与工具集（会话创建后绑定不可切换）</p></div>
+                <div><div class="panel-title">工作模式</div><p class="panel-desc">定义系统提示词与工具集，不包含模型配置；模型在输入框右侧独立选择，草稿与空闲会话可切换模式</p></div>
+                <button class="btn sm outline" type="button" @click="restoreBuiltinProfiles">恢复内置模式</button>
               </div>
               <div class="profile-layout">
                 <div class="profile-list">
@@ -647,24 +825,14 @@ const FONT_OPTS = [
                     <div class="field-grid">
                       <div class="field"><label>显示名称</label><input type="text" v-model="curProfile.name" /></div>
                       <div class="field"><label>模式标识</label><input type="text" v-model="curProfile.id" :readonly="!curProfile._new" /></div>
-                      <div class="field span2"><label>模型服务</label>
-                        <select v-model="curProfile.providerId">
-                          <option value="">（未指定）</option>
-                          <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.id }}（{{ p.model }}）</option>
-                        </select>
-                      </div>
-                      <div v-if="profileTiers(curProfile).length" class="field span2"><label>模型档位</label>
-                        <select v-model="curProfile.tier">
-                          <option value="">（不使用档位）</option>
-                          <option v-for="t in profileTiers(curProfile)" :key="t.name" :value="t.name">{{ t.name }}（{{ t.model }}{{ t.thinking ? ' · ' + t.thinking : '' }}）</option>
-                        </select>
-                      </div>
                     </div>
 
                     <div class="field">
-                      <label class="sp-between">系统提示词<button class="lnk muted" type="button" @click="curProfile.systemPrompt = DEFAULT_SYSTEM_PROMPT">恢复默认</button></label>
+                      <label class="sp-between">系统提示词<button class="lnk muted" type="button" @click="resetProfileDefaults(curProfile)">恢复默认</button></label>
                       <textarea v-model="curProfile.systemPrompt" rows="6" class="prompt-ta"></textarea>
                     </div>
+
+                    <p class="meta-line">提示：开启计划模式时，系统会自动为该会话额外提供 <span class="mono">present_plan</span> 工具（无需勾选）。</p>
 
                     <div class="sg-row prof-agents-md">
                       <span class="rlabel">注入 AGENTS.md<span class="hint">将项目 AGENTS.md 约定文件附带进系统提示词</span></span>
@@ -673,7 +841,7 @@ const FONT_OPTS = [
 
                     <div class="field">
                       <label class="sp-between">
-                        <span>可用工具（已选 {{ curProfile.tools.length }} / {{ BUILTIN_TOOL_NAMES.length + pluginToolChips.length }}）</span>
+                        <span>可用工具（已选 {{ curProfile.tools.filter(t => t !== '*').length }} 项）</span>
                         <span class="tool-links"><button class="lnk" type="button" @click="curProfile.tools = [...BUILTIN_TOOL_NAMES]">全选</button><button class="lnk muted" type="button" @click="curProfile.tools = []">清空</button></span>
                       </label>
                       <div class="tool-groups">
@@ -706,10 +874,6 @@ const FONT_OPTS = [
                       </div>
                     </div>
 
-                    <div class="field-grid">
-                      <div class="field"><label>随机性（温度）</label><input type="number" step="0.1" min="0" max="2" v-model="curProfile.params.temperature" placeholder="默认" /></div>
-                      <div class="field"><label>最大输出 Token</label><input type="number" step="256" min="0" v-model="curProfile.params.maxTokens" placeholder="默认" /></div>
-                    </div>
                   </div>
                 </div>
                 <div v-else class="empty-state" style="flex:1">请选择或新建一个工作模式</div>
@@ -762,10 +926,8 @@ const FONT_OPTS = [
               </div>
 
               <details class="adv adv-block">
-                <summary>高级限制（子代理、历史保留、插件与工具超时）</summary>
+                <summary>高级限制（历史保留、插件与工具超时）</summary>
                 <div class="settings-group adv-group">
-                  <div class="sg-row"><span class="rlabel">子代理最大层级</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxDepth" class="ctl-num" /><span class="dim unit">层</span></span></div>
-                  <div class="sg-row"><span class="rlabel">子代理并发上限</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxActive" class="ctl-num" /><span class="dim unit">个</span></span></div>
                   <div class="sg-row"><span class="rlabel">单文件历史保留</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.journal.retainPerPath" class="ctl-num" /><span class="dim unit">份</span></span></div>
                   <div class="sg-row"><span class="rlabel">修改历史保留时间</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.journal.ttlDays" class="ctl-num" /><span class="dim unit">天</span></span></div>
                   <div class="sg-row"><span class="rlabel">插件闲置关闭时间</span><span class="row-ctl"><input type="number" min="10" v-model.number="settings.plugin.idleKillSec" class="ctl-num" /><span class="dim unit">秒</span></span></div>
@@ -897,6 +1059,16 @@ const FONT_OPTS = [
           </div>
         </div>
 
+        <div v-else class="body sub-body">
+          <div class="panel" style="max-width: 680px">
+            <AssistedConfigPage
+              v-if="subpage === 'assisted'" :providers="providers" :initial-provider-id="assistedProviderId"
+              @back="closeSubpage" @apply="onAssistedApply"
+            />
+            <FontSettingsPage v-else-if="subpage === 'fonts'" :key="fontInitialTarget" :initial-target="fontInitialTarget" @back="closeSubpage" />
+          </div>
+        </div>
+
         <div v-if="loaded && dirty" class="save-bar">
           <span class="sb-dot"></span>
           <span class="sb-text">有未保存的修改</span>
@@ -958,6 +1130,15 @@ const FONT_OPTS = [
 
 .settings-region { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .region-header { flex: none; display: flex; align-items: center; justify-content: flex-end; height: 52px; padding-right: var(--space-5); }
+.region-crumb { margin-right: auto; padding-left: var(--space-5); font-size: var(--text-xs); color: var(--color-text-muted); }
+.font-open-row { width: 100%; border: none; background: transparent; text-align: left; cursor: pointer; border-radius: 0; }
+.font-open-row:hover { background: var(--color-hover); }
+.font-row-val { display: inline-flex; align-items: center; gap: 6px; color: var(--color-text-muted); max-width: 60%; }
+.font-sum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); }
+.p-levels { display: flex; flex-direction: column; gap: 5px; }
+.p-level-row { display: flex; align-items: center; gap: 8px; }
+.p-level-name { width: 52px; flex: none; font-size: var(--text-xs); color: var(--color-text-muted); }
+.p-level-row input { flex: 1; min-width: 0; height: 30px; font-size: var(--text-xs); }
 .body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 32px var(--space-6); }
 .panel { max-width: 680px; width: 100%; margin: 0 auto; }
 .panel-root .sec:first-child { padding-top: 0; }
