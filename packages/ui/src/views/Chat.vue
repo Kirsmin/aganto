@@ -643,10 +643,10 @@ onUnmounted(() => {
               <button class="menu-item" type="button" @click="startHeaderRename"><Icon class="mi-icon" name="pencil" size="sm" />重命名会话</button>
               <button class="menu-item" type="button" @click="kebab = false; store.modal = 'context'"><Icon class="mi-icon" name="layers" size="sm" />上下文裁切</button>
               <button class="menu-item" type="button" @click="kebab = false; forkLatest()"><Icon class="mi-icon" name="git-fork" size="sm" />从最新处分叉会话</button>
-              <button class="menu-item" type="button" @click="kebab = false; forkLatest('worktree')"><Icon class="mi-icon" name="git-fork" size="sm" />分叉会话（worktree 隔离）</button>
+              <button class="menu-item" type="button" @click="kebab = false; forkLatest('worktree')"><Icon class="mi-icon" name="git-fork" size="sm" />分叉会话</button>
               <button class="menu-item" type="button" @click="undoLastRun"><Icon class="mi-icon" name="undo" size="sm" />撤销最近回合的文件修改</button>
               <div class="menu-sep"></div>
-              <button class="menu-item" type="button" @click="copyAll"><Icon class="mi-icon" name="copy" size="sm" />复制全部对话为 Markdown</button>
+              <button class="menu-item" type="button" @click="copyAll"><Icon class="mi-icon" name="copy" size="sm" />复制全部对话</button>
               <SessionExportMenuItem :session-id="store.sessionId" side="left" @done="kebab = false" />
               <button class="menu-item" type="button" @click="copySessionId"><Icon class="mi-icon" name="copy" size="sm" />复制 Session ID</button>
               <button class="menu-item" type="button" @click="copyLink"><Icon class="mi-icon" name="link" size="sm" />复制新设备登录链接</button>
@@ -742,7 +742,7 @@ onUnmounted(() => {
             <div v-if="store.queueHold && !running" class="q-stack">
               <div class="q-head q-hold">
                 <Icon name="pause" size="sm" />
-                <span>队列已暂停（停止后不会自动推进）</span>
+                <span>队列已暂停</span>
                 <button class="lnk" type="button" @click="resumeQueueNow">继续队列</button>
               </div>
             </div>
