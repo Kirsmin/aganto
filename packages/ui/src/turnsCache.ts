@@ -56,6 +56,18 @@ function lastBoundaryIndex(events: any[]): number {
   return -1
 }
 
+/** 拼接前缀与尾部：跨边界的连续 permission.change 提示只保留最后一条（前缀缓存不可变，只在结果中去掉前一条） */
+function concatItems(prefix: TimelineItem[], tail: TimelineItem[]): TimelineItem[] {
+  if (prefix.length && tail.length) {
+    const a = prefix[prefix.length - 1]
+    const b = tail[0]
+    if (a.kind === 'divider' && a.source === 'permission.change' && b.kind === 'divider' && b.source === 'permission.change') {
+      return prefix.slice(0, -1).concat(tail)
+    }
+  }
+  return prefix.concat(tail)
+}
+
 function fullBuild(events: any[], running: boolean): TimelineItem[] {
   turnsCacheStats.fullBuilds++
   const result = buildTurns(events, running)
@@ -100,14 +112,14 @@ export function buildTurnsCached(events: any[], running: boolean): TimelineItem[
   let prefixLastTs = cache.prefixLastTs
   if (nb > cache.prefixCount) {
     const delta = events.slice(cache.prefixCount, nb)
-    stableItems = stableItems.concat(buildTurns(delta, running, { ordinalBase: prefixOrdinal, initialTs: prefixLastTs }))
+    stableItems = concatItems(stableItems, buildTurns(delta, running, { ordinalBase: prefixOrdinal, initialTs: prefixLastTs }))
     prefixOrdinal += countMsgOrdinals(delta)
     prefixLastTs = Math.max(prefixLastTs, maxTs(delta))
   }
   // 2) 边界后尾部（当前 live 回合 / 未结束部分）重建，与稳定前缀拼接
   const tail = events.slice(nb)
   const tailItems = buildTurns(tail, running, { ordinalBase: prefixOrdinal, initialTs: prefixLastTs })
-  const result = stableItems.concat(tailItems)
+  const result = concatItems(stableItems, tailItems)
   cache = {
     ref: events, prefixCount: nb, prefixOrdinal, prefixLastTs, stableItems,
     lastSeq: tailSeq, runActive: running, result, resultLen: len,
