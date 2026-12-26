@@ -68,6 +68,10 @@ export const store = reactive({
   ctxWindow: 0,
   usageBase: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 } as UsageSum,
   usageSeq: 0,
+  // 子代理用量/上下文：sessionState 基线 + WS llm.response 增量；ctx 来自 context/estimate
+  agentUsage: {} as Record<string, UsageSum>,
+  agentUsageSeq: {} as Record<string, number>,
+  agentCtx: {} as Record<string, { tokens: number; window: number }>,
 
   // 计划模式 / 结构化提问（服务端全量投影基准 + 其后增量事件）
   planModeBase: { enabled: false, seq: 0 } as { enabled: boolean; seq: number },
@@ -236,6 +240,24 @@ export const sessionUsage = computed<UsageSum>(() => {
   }
   return u
 })
+
+/** 子代理会话的 WS llm.response 增量累加（基线水位之后的事件才计入；当前会话走 sessionUsage） */
+export function applyAgentUsageEvents(evs: any[]) {
+  for (const ev of evs || []) {
+    if (ev?.t !== 'llm.response') continue
+    const sid = ev.sessionId
+    const u = ev.payload?.usage
+    if (!sid || !u || sid === store.sessionId) continue
+    const base = store.agentUsage[sid]
+    const baseSeq = store.agentUsageSeq[sid]
+    if (!base || baseSeq === undefined || (ev.seq ?? 0) <= baseSeq) continue
+    base.inputTokens += u.inputTokens || 0
+    base.outputTokens += u.outputTokens || 0
+    base.cacheHitTokens += u.cacheHitTokens || 0
+    base.cacheMissTokens += u.cacheMissTokens ?? Math.max(0, (u.inputTokens || 0) - (u.cacheHitTokens || 0))
+    store.agentUsageSeq[sid] = ev.seq
+  }
+}
 
 // ---------- 派生：会话树（当前会话 + children）----------
 export interface TreeNode { id: string; name: string; label: string; status: string; mode: string; depth: number; retired: boolean }

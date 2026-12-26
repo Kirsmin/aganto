@@ -68,6 +68,9 @@ function clearSessionState() {
   store.serverTodos = []
   store.ctxTokens = 0
   store.ctxWindow = 0
+  store.agentUsage = {}
+  store.agentUsageSeq = {}
+  store.agentCtx = {}
   store.planModeBase = { enabled: false, seq: 0 }
   store.serverPendingPlan = null
   store.serverPendingQuestion = null
@@ -120,9 +123,19 @@ export async function bootstrap() {
       timer = setTimeout(() => {
         refreshAllSessions()
         refreshProjectUsage()
-        refreshContextEstimate()
         void refreshAgents()
       }, 500)
+    })
+    // 上下文占用：事件驱动 + 每会话 300ms 节流（工具结果/模型响应落地后立刻跟进，不再等 500ms 共享防抖）
+    const ctxRefreshTimers = new Map<string, any>()
+    window.addEventListener('aganto:context-changed', (ev: Event) => {
+      const sid = (ev as CustomEvent).detail?.sessionId
+      if (!sid || ctxRefreshTimers.has(sid)) return
+      ctxRefreshTimers.set(sid, setTimeout(() => {
+        ctxRefreshTimers.delete(sid)
+        if (sid === store.sessionId) void refreshContextEstimate()
+        else if ((store.agents || []).some((a: any) => (a.id || a.childId) === sid)) void refreshAgentContext(sid)
+      }, 300))
     })
     // 子代理目录变化：刷新 agents 并把新增子会话加进 ws 订阅
     let agentTimer: any = null
@@ -136,9 +149,14 @@ export async function bootstrap() {
     window.addEventListener('aganto:ws-open', () => {
       if (!store.ready) return
       // 重连后不能只靠广播：主动拉一次会话列表 / 子代理 / 当前运行状态
+      // 子代理用量基线作废重取（断线期间的增量事件已丢失）
+      store.agentUsage = {}
+      store.agentUsageSeq = {}
+      store.agentCtx = {}
       void refreshAllSessions()
       void refreshAgents().then(resubscribe)
       void refreshRunState()
+      void refreshContextEstimate()
     })
     window.addEventListener('aganto:session-deleted', (ev: Event) => {
       const sid = (ev as CustomEvent).detail?.sessionId
@@ -422,6 +440,39 @@ export async function refreshAgents() {
     store.agents = r?.agents || []
     // 新出现的子会话立刻进入订阅，否则它的运行状态永远看不到
     if (store.agents.length) resubscribe()
+    // 新子代理拉一次用量/上下文基线，之后靠 WS 增量与事件驱动刷新
+    for (const a of store.agents) {
+      const id = a?.id || a?.childId
+      if (id && store.agentUsageSeq[id] === undefined) void refreshAgentBaseline(id)
+    }
+  } catch { /* ignore */ }
+}
+
+/** 子代理用量基线（sessionState 全量 usage + 水位）与上下文占用初值 */
+async function refreshAgentBaseline(id: string) {
+  try { await api.grant(id) } catch { /* ignore */ }
+  try {
+    const st = await api.sessionState(id, 0, 1)
+    if (store.agentUsageSeq[id] === undefined && (store.agents || []).some((a: any) => (a.id || a.childId) === id)) {
+      store.agentUsage[id] = {
+        inputTokens: st?.usage?.inputTokens || 0,
+        outputTokens: st?.usage?.outputTokens || 0,
+        cacheHitTokens: st?.usage?.cacheHitTokens || 0,
+        cacheMissTokens: st?.usage?.cacheMissTokens || 0,
+      }
+      store.agentUsageSeq[id] = typeof st?.usageSeq === 'number' ? st.usageSeq : 0
+    }
+  } catch { /* ignore */ }
+  void refreshAgentContext(id)
+}
+
+/** 子代理上下文占用（与主会话同一 estimate 接口） */
+export async function refreshAgentContext(id: string) {
+  try {
+    const r = await api.contextEstimate(id)
+    if ((store.agents || []).some((a: any) => (a.id || a.childId) === id)) {
+      store.agentCtx[id] = { tokens: r?.estimateTokens || 0, window: r?.contextWindow || 0 }
+    }
   } catch { /* ignore */ }
 }
 

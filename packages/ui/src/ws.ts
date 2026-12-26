@@ -1,4 +1,10 @@
-import { store, pushEvents, applyDelta, clearDelta, toast } from './store'
+import { store, pushEvents, applyDelta, clearDelta, toast, applyAgentUsageEvents } from './store'
+
+// 会改变上下文占用的事件（工具结果也计入：长工具阶段上下文持续增长，不能只等 llm.response）
+const CTX_AFFECTING = new Set([
+  'user.msg', 'llm.response', 'tool.finished', 'ctx.edit', 'ctx.compact',
+  'run.finished', 'session.config', 'session.plan_mode',
+])
 
 let ws: WebSocket | null = null
 let retry = 1000
@@ -105,6 +111,11 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
       for (const e of evs) if (e?.t === 'approval.decided' && e.payload?.approvalId) delete store.approvalGrace[e.payload.approvalId]
       applyRunEvents(evs)
       pushEvents(evs)
+      applyAgentUsageEvents(evs)
+      // 事件驱动的上下文占用刷新：按会话去重后通知（actions 里做短节流）
+      const ctxSids = new Set<string>()
+      for (const e of evs) if (e?.sessionId && CTX_AFFECTING.has(e?.t)) ctxSids.add(e.sessionId)
+      for (const sid of ctxSids) window.dispatchEvent(new CustomEvent('aganto:context-changed', { detail: { sessionId: sid } }))
       const mine = store.sessionId ? evs.filter((e: any) => e.sessionId === store.sessionId) : []
       if (mine.some((e: any) => e.t === 'llm.response' || e.t === 'llm.request')) clearDelta()
       if (mine.some((e: any) => e.t === 'llm.request')) store.llmRetry = null
