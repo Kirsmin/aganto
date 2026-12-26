@@ -319,7 +319,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const body = RunRequest.parse(await c.req.json())
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
     try {
-      const r = host.enqueueOrStart(body.sessionId, body.text, body.mode, body.providerIdOverride, body.attachments, body.contextRefs, body.model)
+      const r = host.enqueueOrStart(body.sessionId, body.text, body.mode, body.providerIdOverride, body.attachments, body.contextRefs, body.model, body.thinking)
       return c.json(r)
     } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
@@ -330,8 +330,8 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     if (body.level === 'hard' && body.text) {
       // 空闲时直接发新 run；运行中用持久化 abort-insert 队列项，run 结束后最高优先消费
       const rt = host.runtime(body.sessionId)
-      if (rt.activeRun) host.enqueueOrStart(body.sessionId, body.text, 'abort-insert')
-      else host.enqueueOrStart(body.sessionId, body.text, 'queue')
+      if (rt.activeRun) host.enqueueOrStart(body.sessionId, body.text, 'abort-insert', body.providerIdOverride, undefined, undefined, body.model, body.thinking)
+      else host.enqueueOrStart(body.sessionId, body.text, 'queue', body.providerIdOverride, undefined, undefined, body.model, body.thinking)
       return c.json({ ok: true })
     }
     host.interrupt(body.sessionId, body.level)

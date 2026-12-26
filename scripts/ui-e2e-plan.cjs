@@ -118,6 +118,13 @@ async function waitRunIdle(page, timeout = 20000) {
 
     await page.click('.btn-new-chat')
     await page.waitForTimeout(300)
+    const profileOutsideCard = await page.evaluate(() => {
+      const pill = document.querySelector('.profile-pill')
+      const card = document.querySelector('.composer-card')
+      if (!pill || !card) return false
+      return !card.contains(pill) && pill.getBoundingClientRect().bottom <= card.getBoundingClientRect().top + 1
+    })
+    ok('profile selector is placed above composer card', profileOutsideCard)
     await page.click('.profile-pill')
     await page.waitForSelector('.prof-menu [data-profile-id="executor"]')
     await page.click('.prof-menu [data-profile-id="executor"]')
@@ -215,6 +222,7 @@ async function waitRunIdle(page, timeout = 20000) {
 
     await page.click('[data-testid="plan-mode-toggle"]')
     await page.waitForFunction(() => document.querySelector('[data-testid="plan-mode-toggle"]')?.getAttribute('aria-pressed') === 'true')
+    ok('plan mode enabled without composer notice banner', await page.locator('.plan-active-note').count() === 0)
     await page.fill('.ph', 'E2E_PLAN_FLOW 开始计划任务')
     await page.click('.send')
 

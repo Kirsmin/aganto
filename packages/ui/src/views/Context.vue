@@ -387,7 +387,7 @@ onUnmounted(() => clearTimeout(quoteTimer))
 
         <!-- 模型视图 -->
         <div v-else class="ctx-pane">
-          <div class="model-hint">投影裁切、角色整理与工具配对后，模型下一次实际收到的消息（共 {{ filteredMessages.length }} 条）。</div>
+          <div class="model-hint">共 {{ filteredMessages.length }} 条</div>
           <div class="model-list">
             <div v-for="(m, i) in filteredMessages" :key="i" class="m-block">
               <div class="m-head">

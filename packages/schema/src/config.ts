@@ -8,6 +8,7 @@ export const ThinkingLevelsMap = z.record(z.string(), z.record(z.string(), z.any
 // 同一 Provider 下的单个模型配置：未填字段继承 Provider 级默认
 export const ModelEntry = z.object({
   model: z.string(),
+  label: z.string().optional(),
   thinking: ThinkingLevel.optional(),
   thinkingLevels: ThinkingLevelsMap.optional(),
   reasoningPassback: z.enum(['always', 'when-tools', 'never']).optional(),

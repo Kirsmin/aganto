@@ -775,11 +775,9 @@ onUnmounted(() => {
               <template v-if="store.projectId">
                 <div class="hero-ws">{{ projName }}</div>
                 <div class="hero-path mono" :title="proj?.path">{{ proj?.path }}</div>
-                <div class="hero-hint">在下方输入需求开始任务，输入 <span class="hero-slash">/</span> 使用命令</div>
               </template>
               <template v-else>
-                <div class="hero-ws">开始使用 Aganto</div>
-                <div class="hero-hint">请先在左侧添加一个项目工作目录。</div>
+                <div class="hero-ws">Aganto</div>
                 <button class="btn sm pri hero-add" type="button" @click="store.modal = 'project'">添加项目目录</button>
               </template>
             </div>
@@ -849,7 +847,7 @@ onUnmounted(() => {
                       <button class="btn xs pri" type="button" :disabled="!msgAgentText.trim() || msgSending" @click="sendAgentMsg(n.id)">发送</button>
                     </div>
                   </div>
-                  <div v-if="!childAgents.length" class="meta-line">当前会话还没有子代理</div>
+                  <div v-if="!childAgents.length" class="meta-line">暂无子代理</div>
                 </template>
                 <template v-else>
                   <div v-for="j in jobs" :key="j.id" class="jb-row">
@@ -862,7 +860,7 @@ onUnmounted(() => {
                     </div>
                     <pre v-if="jobDetailId === j.id && jobDetail" class="jb-out mono">{{ jobDetail.output || (jobDetail.outputUnavailable ? '（宿主重启，输出不可用）' : '（暂无输出）') }}</pre>
                   </div>
-                  <div v-if="!jobs.length" class="meta-line">当前会话没有后台任务</div>
+                  <div v-if="!jobs.length" class="meta-line">暂无后台任务</div>
                 </template>
               </div>
             </div>
@@ -897,7 +895,7 @@ onUnmounted(() => {
     <ConfirmDialog
       v-if="deleteDlg"
       title="删除会话"
-      :desc="`将永久删除「${sessionTitle(store.session?.name)}」的全部对话记录，无法恢复。项目里的文件和代码改动不受影响。`"
+      :desc="`永久删除「${sessionTitle(store.session?.name)}」的记录，不影响项目文件。`"
       confirm-text="永久删除"
       cancel-text="取消"
       danger

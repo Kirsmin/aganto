@@ -18,10 +18,6 @@ const TARGET_OPTS = [
   { value: 'ui', label: '界面与正文' },
   { value: 'mono', label: '代码与等宽' },
 ]
-const MODE_OPTS = [
-  { value: 'default', label: '默认字体' },
-  { value: 'custom', label: '自定义字体与优先级' },
-]
 
 const mode = computed(() => fontPrefs.value[target.value].mode)
 const families = computed(() => fontPrefs.value[target.value].families)
@@ -36,10 +32,9 @@ const previewStack = computed(() => {
   if (mode.value === 'custom' && families.value.length) return buildFontStack(families.value, target.value)
   return `var(${TARGET_CSS_VAR[target.value]})`
 })
-const stackText = computed(() => buildFontStack(families.value, target.value) || '（默认样式表字体栈）')
 const sampleText = computed(() => target.value === 'mono'
-  ? 'const answer = 42; // 永和九年，岁在癸丑 { a: [1, 2, 3] }'
-  : '敏捷的棕色狐狸跳过懒狗。永和九年，岁在癸丑，暮春之初。AaGg 0123456789')
+  ? 'const answer = 42; 永和九年 { a: [1, 2, 3] }'
+  : '敏捷的棕色狐狸跳过懒狗。AaGg 0123456789')
 
 const importedFonts = ref<string[]>([])
 const importLoading = ref(false)
@@ -48,13 +43,8 @@ const importStateText = ref('')
 async function runAutoImport() {
   try {
     const r = await autoImportLocalFonts()
-    if (r.families.length) {
-      importedFonts.value = mergeSorted(importedFonts.value, r.families)
-      importStateText.value = r.viaApi
-        ? `已自动导入 ${r.families.length} 个本机字体（系统完整列表）`
-        : (r.families.length ? `已自动检测 ${r.families.length} 个本机可用字体` : '')
-    }
-  } catch { /* 静默导入失败不打扰用户 */ }
+    if (r.families.length) importedFonts.value = mergeSorted(importedFonts.value, r.families)
+  } catch { /* 静默失败 */ }
 }
 
 function mergeSorted(a: string[], b: string[]): string[] {
@@ -67,21 +57,16 @@ onMounted(runAutoImport)
 async function onImportFull() {
   if (importLoading.value) return
   importLoading.value = true
+  importStateText.value = ''
   try {
     const r = await requestFullLocalFonts()
     importedFonts.value = mergeSorted(importedFonts.value, r.families)
-    if (r.viaApi) {
-      importStateText.value = `已导入 ${r.families.length} 个本机字体（系统完整列表）`
-      toast(`已导入 ${r.families.length} 个本机字体`)
-    } else if (r.state === 'denied') {
-      importStateText.value = `未授予字体读取权限；当前显示 ${importedFonts.value.length} 个探测可用字体，也可直接输入字体名添加`
-    } else {
-      importStateText.value = `当前浏览器不支持完整字体列表接口，已列出 ${importedFonts.value.length} 个可用字体，可手动输入添加`
-    }
+    if (r.viaApi) toast(`已导入 ${r.families.length} 个字体`)
+    else if (r.state === 'denied') importStateText.value = '未授权字体读取'
+    else if (r.state === 'unsupported') importStateText.value = '仅显示探测可用字体'
   } finally { importLoading.value = false }
 }
 
-// ---------- 组合框：搜索 / 候选 / 自由添加 ----------
 const draftText = ref('')
 const comboOpen = ref(false)
 const activeIdx = ref(-1)
@@ -168,7 +153,6 @@ function onFocusOut() {
   }, 120)
 }
 
-// ---------- 拖拽与按钮调整顺序 ----------
 const dragIndex = ref<number | null>(null)
 function onDrop(targetIdx: number) {
   const from = dragIndex.value
@@ -182,88 +166,78 @@ function onDrop(targetIdx: number) {
 </script>
 
 <template>
-  <div class="subpage font-page" data-testid="font-settings-page">
-    <div class="sub-head">
-      <button class="btn sm sec" type="button" @click="emit('back')"><Icon name="arrow-left" size="sm" />返回设置</button>
-      <div class="sub-titles">
-        <h3 class="sub-title">字体设置</h3>
-        <p class="sub-desc">配置界面/正文与代码字体的字体列表和 fallback（回退）优先级，更改立即生效并保存在当前浏览器。</p>
-      </div>
+  <div class="font-page" data-testid="font-settings-page">
+    <div class="fp-top-row">
+      <span class="fp-label">应用范围</span>
+      <SegmentedControl :model-value="target" :options="TARGET_OPTS" size="sm" @update:model-value="changeTarget" />
     </div>
 
-    <div class="sec">
-      <div class="sg-row">
-        <span class="rlabel">应用范围<span class="hint">分别设置界面正文与代码/等宽内容的字体</span></span>
-        <SegmentedControl :model-value="target" :options="TARGET_OPTS" size="sm" @update:model-value="changeTarget" />
+    <div class="fp-preview-card">
+      <div class="fp-preview-bar">
+        <Icon name="folder" size="xs" /><span>{{ target === 'mono' ? 'main.ts' : 'aganto' }}</span>
       </div>
-      <div class="sg-row">
-        <span class="rlabel">字体模式<span class="hint">默认使用内置字体栈；自定义按下方列表顺序回退</span></span>
-        <SegmentedControl :model-value="mode" :options="MODE_OPTS" size="sm" @update:model-value="(v: string) => setFontMode(target, v === 'custom' ? 'custom' : 'default')" />
-      </div>
-    </div>
-
-    <div class="sec">
-      <h4 class="sec-title">效果预览</h4>
       <div class="fp-preview" :style="{ fontFamily: previewStack }">{{ sampleText }}</div>
-      <p class="meta-line mono fp-stack">{{ stackText }}</p>
     </div>
 
-    <div class="sec">
-      <div class="sec-line">
-        <h4 class="sec-title">字体优先级列表（{{ families.length }}）</h4>
-        <span class="meta-line">从上到下依次回退；可拖拽或用箭头调整</span>
-      </div>
+    <div class="fp-modes">
+      <button type="button" class="fp-mode-default" :class="{ on: mode === 'default' }" data-testid="font-mode-default" @click="setFontMode(target, 'default')">
+        <span class="fp-radio" aria-hidden="true"></span><span>默认字体</span>
+      </button>
 
-      <div class="fp-list" data-testid="font-family-list">
-        <div
-          v-for="(f, i) in families" :key="f" class="fp-row" :class="{ dragging: dragIndex === i }"
-          draggable="true" @dragstart="dragIndex = i" @dragend="dragIndex = null"
-          @dragover.prevent @drop.prevent="onDrop(i)"
-        >
-          <span class="fp-rank">{{ i + 1 }}</span>
-          <div class="fp-info">
-            <span class="fp-name" :style="{ fontFamily: quoteFontFamily(f) }">{{ f }}</span>
-            <span class="fp-sample" :style="{ fontFamily: quoteFontFamily(f) }">{{ target === 'mono' ? 'AaBb 0123 永和九年' : 'AaGg 永和九年 0123' }}</span>
-          </div>
-          <button class="icon-btn xs" type="button" title="提高优先级" :disabled="i === 0" :data-font-move-up="f" @click="setFontFamilies(target, moveFamilyInList(families, i, -1))"><Icon name="arrow-up" size="sm" /></button>
-          <button class="icon-btn xs" type="button" title="降低优先级" :disabled="i === families.length - 1" :data-font-move-down="f" @click="setFontFamilies(target, moveFamilyInList(families, i, 1))"><Icon name="arrow-down" size="sm" /></button>
-          <button class="icon-btn xs danger" type="button" :title="`移除字体 ${f}`" :data-font-remove="f" @click="setFontFamilies(target, removeFamilyFromList(families, i))"><Icon name="close" size="sm" /></button>
-        </div>
-        <div v-if="!families.length" class="fp-empty">自定义列表为空，请从下方添加字体。</div>
-      </div>
-
-      <p class="meta-line">Fallback 说明：浏览器先尝试第 1 个字体，若该字体不包含某个字形（如中文汉字），会自动用后续字体补位；末尾始终附带通用回退（sans-serif / monospace）。常见做法：把英文字体放前面、中文字体放后面。</p>
-    </div>
-
-    <div class="sec">
-      <div class="sec-line">
-        <h4 class="sec-title">添加字体</h4>
-        <button class="btn xs sec" type="button" :disabled="importLoading" data-testid="import-local-fonts-btn" @click="onImportFull">
-          <Icon name="refresh" size="sm" />{{ importLoading ? '读取中…' : '导入本机字体列表' }}
-        </button>
-      </div>
-      <p v-if="importStateText" class="meta-line">{{ importStateText }}</p>
-
-      <div ref="comboRef" class="fp-combo" @focusout="onFocusOut">
-        <div class="fp-input-wrap">
-          <input
-            type="text" v-model="draftText" class="fp-input" data-testid="font-add-input"
-            placeholder="输入或搜索字体名称（从下拉选择或回车直接添加）"
-            role="combobox" :aria-expanded="comboOpen" aria-autocomplete="list"
-            @focus="comboOpen = true; activeIdx = -1" @input="comboOpen = true; activeIdx = -1" @keydown="onKeydown"
-          />
-          <button class="btn sm outline" type="button" :disabled="!draftText.trim()" @click="addOne(draftText)">添加</button>
-        </div>
-        <div v-if="comboOpen && candidateRows.length" class="fp-menu" role="listbox">
+      <div class="fp-mode-card" :class="{ on: mode === 'custom' }">
+        <div class="fp-mode-head">
           <button
-            v-for="(c, i) in candidateRows" :key="c.family + (c.custom ? ':custom' : '')" type="button" role="option"
-            class="fp-option" :class="{ active: i === activeIdx }" :aria-selected="i === activeIdx"
-            :data-font-option="c.family" @mousedown.prevent="addOne(c.family)" @mouseenter="activeIdx = i"
+            type="button" class="fp-mode-pick" :aria-pressed="mode === 'custom'"
+            data-testid="font-mode-custom" @click="setFontMode(target, 'custom')"
           >
-            <span class="fp-opt-name" :style="{ fontFamily: quoteFontFamily(c.family) }">{{ c.family }}</span>
-            <span v-if="c.custom" class="meta-line">手动添加该名称</span>
-            <span v-else class="meta-line">{{ importedFonts.includes(c.family) ? '本机字体' : '常见字体' }}</span>
+            <span class="fp-radio" aria-hidden="true"></span><span class="fp-mode-title">自定义</span>
           </button>
+          <span class="sp"></span>
+          <button v-if="mode === 'custom' && families.length" class="lnk fp-clear" type="button" data-testid="clear-fonts" @click="setFontFamilies(target, [])">清空</button>
+          <span v-if="mode === 'custom'" class="fp-count">{{ families.length }}</span>
+        </div>
+
+        <div v-if="mode === 'custom'" class="fp-custom-body">
+          <div class="fp-chips" data-testid="font-family-list">
+            <div
+              v-for="(f, i) in families" :key="f" class="fp-chip" :class="{ dragging: dragIndex === i }"
+              draggable="true" @dragstart="dragIndex = i" @dragend="dragIndex = null"
+              @dragover.prevent @drop.prevent="onDrop(i)"
+            >
+              <span class="fp-grip" aria-hidden="true"></span>
+              <span class="fp-idx">{{ i + 1 }}</span>
+              <span class="fp-name" :style="{ fontFamily: quoteFontFamily(f) }" :title="f">{{ f }}</span>
+              <span class="fp-tag">{{ importedFonts.includes(f) ? '本机' : (COMMON_FONT_CANDIDATES.includes(f) ? '预设' : '手动') }}</span>
+              <button class="fp-chip-btn" type="button" title="前移" :disabled="i === 0" :data-font-move-up="f" @click="setFontFamilies(target, moveFamilyInList(families, i, -1))"><Icon name="arrow-left" size="xs" /></button>
+              <button class="fp-chip-btn" type="button" title="后移" :disabled="i === families.length - 1" :data-font-move-down="f" @click="setFontFamilies(target, moveFamilyInList(families, i, 1))"><Icon name="arrow-right" size="xs" /></button>
+              <button class="fp-chip-btn danger" type="button" title="移除" :data-font-remove="f" @click="setFontFamilies(target, removeFamilyFromList(families, i))"><Icon name="close" size="xs" /></button>
+            </div>
+          </div>
+
+          <div ref="comboRef" class="fp-combo" @focusout="onFocusOut">
+            <div class="fp-input-wrap">
+              <input
+                type="text" v-model="draftText" class="fp-input" data-testid="font-add-input"
+                placeholder="字体名称" role="combobox" :aria-expanded="comboOpen" aria-autocomplete="list"
+                @focus="comboOpen = true; activeIdx = -1" @input="comboOpen = true; activeIdx = -1" @keydown="onKeydown"
+              />
+              <button class="btn sm outline" type="button" :disabled="!draftText.trim()" @click="addOne(draftText)">添加</button>
+              <button class="btn sm sec" type="button" :disabled="importLoading" title="读取本机字体列表" data-testid="import-local-fonts-btn" @click="onImportFull">
+                <Icon name="refresh" size="xs" />{{ importLoading ? '读取中' : '本机字体' }}
+              </button>
+            </div>
+            <p v-if="importStateText" class="fp-status">{{ importStateText }}</p>
+            <div v-if="comboOpen && candidateRows.length" class="fp-menu" role="listbox">
+              <button
+                v-for="(c, i) in candidateRows" :key="c.family + (c.custom ? ':custom' : '')" type="button" role="option"
+                class="fp-option" :class="{ active: i === activeIdx }" :aria-selected="i === activeIdx"
+                :data-font-option="c.family" @mousedown.prevent="addOne(c.family)" @mouseenter="activeIdx = i"
+              >
+                <span class="fp-opt-name" :style="{ fontFamily: quoteFontFamily(c.family) }">{{ c.family }}</span>
+                <span v-if="!c.custom && importedFonts.includes(c.family)" class="fp-tag">本机</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -271,39 +245,72 @@ function onDrop(targetIdx: number) {
 </template>
 
 <style scoped>
-.subpage { display: flex; flex-direction: column; gap: var(--space-4); padding-top: var(--space-1); }
-.sub-head { display: flex; align-items: flex-start; gap: var(--space-3); }
-.sub-head .btn { flex: none; margin-top: 2px; }
-.sub-titles { flex: 1; min-width: 0; }
-.sub-title { font-size: var(--text-lg); font-weight: var(--weight-medium); color: var(--color-text); }
-.sub-desc { margin-top: 4px; font-size: var(--text-xs); color: var(--color-text-muted); line-height: var(--leading-normal); }
-.sec { display: flex; flex-direction: column; gap: var(--space-2); }
-.sec-title { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--color-text); margin: 0; }
-.sec-line { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+.font-page { display: flex; flex-direction: column; gap: 14px; }
+.fp-top-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.fp-label { font-size: var(--text-xs); font-weight: var(--weight-medium); color: var(--color-text); }
 
-.fp-preview { padding: 16px; border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-md); background: var(--color-surface); font-size: var(--text-lg); line-height: 1.7; overflow-wrap: anywhere; }
-.fp-stack { overflow-wrap: anywhere; }
+.fp-preview-card { border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-lg); background: var(--color-surface); overflow: hidden; }
+.fp-preview-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: var(--p-hairline) solid var(--color-line); color: var(--color-text-faint); font-size: var(--text-2xs); }
+.fp-preview { padding: 12px 14px; font-size: var(--text-sm); line-height: 1.6; color: var(--color-text); overflow-wrap: anywhere; }
 
-.fp-list { display: flex; flex-direction: column; border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-md); overflow: hidden; }
-.fp-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--color-bg); cursor: grab; }
-.fp-row + .fp-row { border-top: var(--p-hairline) solid var(--color-line); }
-.fp-row.dragging { opacity: 0.5; }
-.fp-rank { flex: none; width: 22px; height: 22px; border-radius: var(--radius-full); background: var(--color-fill-1); color: var(--color-text-muted); font-size: var(--text-xs); display: inline-flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; }
-.fp-info { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 12px; }
-.fp-name { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fp-sample { font-size: var(--text-xs); color: var(--color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fp-empty { padding: 14px; text-align: center; font-size: var(--text-xs); color: var(--color-text-faint); }
+.fp-modes { display: flex; flex-direction: column; gap: 8px; }
+.fp-mode-default {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 8px 12px;
+  border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-lg);
+  background: var(--color-surface); color: var(--color-text); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; text-align: left;
+}
+.fp-mode-default:hover { background: var(--color-hover); }
+.fp-mode-default.on, .fp-mode-card.on { border-color: var(--color-accent); box-shadow: 0 0 0 1px var(--color-accent-bd); }
+
+.fp-mode-card { border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-lg); background: var(--color-surface); overflow: visible; }
+.fp-mode-head { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 8px 12px; user-select: none; border-radius: var(--radius-lg); font-size: var(--text-xs); color: var(--color-text); }
+.fp-mode-pick { display: inline-flex; align-items: center; gap: 8px; padding: 0; border: none; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.fp-clear { font-size: var(--text-2xs); }
+.fp-mode-card.on .fp-mode-head { border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+.fp-mode-title { font-weight: var(--weight-medium); }
+.fp-count { font-size: var(--text-2xs); color: var(--color-text-faint); font-variant-numeric: tabular-nums; }
+
+.fp-radio { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 1.5px solid var(--color-text-faint); box-sizing: border-box; position: relative; }
+.on > .fp-radio, .fp-mode-default.on .fp-radio, .fp-mode-head .fp-radio { border-color: var(--color-accent); }
+.fp-mode-default.on .fp-radio::after, .fp-mode-card.on .fp-mode-head .fp-radio::after {
+  content: ''; position: absolute; inset: 2px; border-radius: 50%; background: var(--color-accent);
+}
+
+.fp-custom-body { display: flex; flex-direction: column; gap: 10px; padding: 0 12px 12px 32px; }
+.fp-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fp-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 28px; padding: 0 5px 0 7px;
+  border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-md);
+  background: var(--color-bg); font-size: var(--text-xs); cursor: grab;
+}
+.fp-chip.dragging { opacity: 0.5; }
+.fp-grip { width: 7px; height: 11px; flex: none; color: var(--color-text-faint); background-image: radial-gradient(circle, currentColor 1px, transparent 1.2px); background-size: 3.5px 3.5px; }
+.fp-idx { color: var(--color-text-faint); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.fp-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text); }
+.fp-tag { flex: none; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: var(--radius-sm); background: var(--color-fill-1); color: var(--color-text-muted); }
+.fp-chip-btn { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 20px; padding: 0; border: none; border-radius: var(--radius-xs); background: transparent; color: var(--color-text-faint); cursor: pointer; }
+.fp-chip-btn:hover:not(:disabled) { background: var(--color-hover); color: var(--color-text); }
+.fp-chip-btn.danger:hover { color: var(--color-danger); }
+.fp-chip-btn:disabled { opacity: 0.35; cursor: default; }
 
 .fp-combo { position: relative; }
-.fp-input-wrap { display: flex; gap: 8px; }
-.fp-input { flex: 1; min-width: 0; height: 34px; font-size: var(--text-sm); }
+.fp-input-wrap { display: flex; align-items: center; gap: 6px; }
+.fp-input { flex: 1; min-width: 0; height: 32px; font-size: var(--text-xs); }
+.fp-input-wrap .btn { flex: none; height: 32px; }
+.fp-status { margin: -4px 0 0; font-size: var(--text-2xs); color: var(--color-text-muted); }
 .fp-menu {
   position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
-  max-height: 230px; overflow-y: auto; padding: 4px;
-  background: var(--color-bg); border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-md);
-  box-shadow: var(--shadow-pop, 0 8px 24px rgba(0, 0, 0, 0.14));
+  max-height: 220px; overflow-y: auto; padding: 4px;
+  background: var(--color-menu-bg); border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-md);
+  box-shadow: var(--shadow-menu);
 }
-.fp-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 6px 8px; border: none; border-radius: var(--radius-sm); background: transparent; text-align: left; cursor: pointer; }
+.fp-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 5px 8px; border: none; border-radius: var(--radius-sm); background: transparent; text-align: left; cursor: pointer; }
 .fp-option:hover, .fp-option.active { background: var(--color-hover); }
-.fp-opt-name { font-size: var(--text-sm); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fp-opt-name { font-size: var(--text-xs); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 600px) {
+  .fp-custom-body { padding-left: 12px; }
+  .fp-input-wrap { flex-wrap: wrap; }
+  .fp-input { flex-basis: 100%; }
+}
 </style>

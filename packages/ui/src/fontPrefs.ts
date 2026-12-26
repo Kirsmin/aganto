@@ -176,9 +176,10 @@ export function setFontMode(target: FontTarget, mode: FontMode) {
 }
 
 export function setFontFamilies(target: FontTarget, families: string[]) {
+  const mode = fontPrefs.value[target].mode === 'custom' || families.length > 0 ? 'custom' : 'default'
   saveFontPrefs({
     ...fontPrefs.value,
-    [target]: { mode: families.length ? 'custom' : 'default', families: cleanFamilyList(families) },
+    [target]: { mode, families: cleanFamilyList(families) },
   })
 }
 

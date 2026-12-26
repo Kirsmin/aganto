@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { Event, QueueItem, UserAttachment } from './events.js'
+import { ThinkingLevel } from './config.js'
 
 // ---------- WebSocket 协议 ----------
 // client → server
@@ -48,6 +49,7 @@ export const RunRequest = z.object({
   mode: z.enum(['queue', 'insert', 'abort-insert']).default('queue'),
   providerIdOverride: z.string().optional(),
   model: z.string().optional(),
+  thinking: ThinkingLevel.optional(),
   attachments: z.array(UserAttachment).max(20).optional(),
   contextRefs: z.array(z.string().min(1).max(1024)).max(20).optional(),
 })
@@ -55,6 +57,9 @@ export const InterruptRequest = z.object({
   sessionId: z.string(),
   level: z.enum(['soft', 'hard']),
   text: z.string().optional(),
+  providerIdOverride: z.string().optional(),
+  model: z.string().optional(),
+  thinking: ThinkingLevel.optional(),
 })
 // 用户 API 不接受 modifiedPlan：修改计划只允许来自审核模型，且必须由 Host 重算资源键并重新过门。
 // （未知字段被 zod 剥离；即便客户端伪造 modifiedPlan 也不会改变待执行计划。）

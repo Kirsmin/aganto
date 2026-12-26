@@ -7,7 +7,7 @@ import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   NewEvent, JournalEntry, SessionHeader, SessionWorktree, QueueItem, PlanItem,
   PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, EventSchemas, newId, isUntitledSessionName, resolveProviderModel, type ProviderProfile,
-  type Event, type UserAttachment, type QuestionItem,
+  type Event, type UserAttachment, type QuestionItem, type ThinkingLevel,
 } from '@aganto/schema'
 import { Store, type JobRecord } from '@aganto/store'
 import { Folder, emptyProjection, seedEvents, renderContext, type SessionProjection } from '@aganto/core'
@@ -449,7 +449,7 @@ export class Host {
   }
 
   /** 解析会话当前应使用的模型（Provider + 模型条目覆盖）：显式参数 > 会话已记录模型 > 最近 run 模型 > 首个 Provider 默认模型 */
-  resolveSessionProvider(sessionId: string, opts: { providerIdOverride?: string; modelOverride?: string } = {}): ProviderProfile | null {
+  resolveSessionProvider(sessionId: string, opts: { providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel } = {}): ProviderProfile | null {
     const rt = this.runtime(sessionId)
     const header = this.store.getSession(sessionId) ?? rt.header
     const explicitPid = String(opts.providerIdOverride ?? '').trim()
@@ -462,7 +462,8 @@ export class Host {
       || (header.modelProviderId === base.id ? header.modelName : undefined)
       || (rt.lastProvider?.id === base.id ? rt.lastProvider.model : undefined)
       || undefined
-    return resolveProviderModel(base, modelName)
+    const resolved = resolveProviderModel(base, modelName)
+    return opts.thinkingOverride ? { ...resolved, thinking: opts.thinkingOverride } : resolved
   }
 
   /** 记录会话最近一次解析出的模型（写会话头并广播元信息，供跨轮/重开/子代理继承保持一致） */
@@ -762,7 +763,7 @@ export class Host {
   onPermissionModeChanged(projectId: string, mode: PermissionMode) {
     this.approvalGate.onPermissionModeChanged(projectId, mode)
   }
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
     return this.runLoop.startRun(sessionId, text, opts)
   }
 
@@ -920,15 +921,14 @@ export class Host {
   }
 
   // ---------- 队列与运行入口 ----------
-  enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string, attachmentsIn?: UserAttachment[], contextRefs?: string[], modelOverride?: string): { runId?: string; queued?: QueueItem } {
+  enqueueOrStart(sessionId: string, text: string, mode: 'queue' | 'insert' | 'abort-insert', providerIdOverride?: string, attachmentsIn?: UserAttachment[], contextRefs?: string[], modelOverride?: string, thinkingOverride?: ThinkingLevel): { runId?: string; queued?: QueueItem } {
     const rt = this.runtime(sessionId)
     if (rt.header.retiredAt || this.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
     const attachments = this.runLoop.prepareAttachments(attachmentsIn)
     const cleanRefs = contextRefs?.length ? contextRefs.slice(0, 20) : undefined
-    // 显式指定模型时立即校验并记忆到会话，空闲后续轮次/投递/子代理沿用同一选择
-    if (providerIdOverride || modelOverride) {
-      const resolved = this.resolveSessionProvider(sessionId, { providerIdOverride, modelOverride })
-      if (resolved) {
+    if (providerIdOverride || modelOverride || thinkingOverride) {
+      const resolved = this.resolveSessionProvider(sessionId, { providerIdOverride, modelOverride, thinkingOverride })
+      if (resolved && (providerIdOverride || modelOverride)) {
         this.recordSessionModel(sessionId, resolved.id, resolved.model)
         rt.header = this.store.getSession(sessionId) ?? rt.header
       }
@@ -936,9 +936,9 @@ export class Host {
     const modelFields = {
       ...(providerIdOverride ? { providerIdOverride } : {}),
       ...(modelOverride ? { modelOverride } : {}),
+      ...(thinkingOverride ? { thinkingOverride } : {}),
     }
     if (mode === 'abort-insert' && rt.activeRun) {
-      // 持久化为 abort-insert 队列项，再中断当前 run；run 结束后由 drainQueue 最高优先消费
       const item: QueueItem = {
         id: newId('q'), projectId: rt.header.projectId, sessionId, text, mode: 'abort-insert', createdAt: Date.now(),
         ...(attachments?.length ? { attachments } : {}),
@@ -948,7 +948,6 @@ export class Host {
       this.store.queuePush(item)
       this.broadcastQueue(rt.header.projectId)
       this.interrupt(sessionId, 'hard', { tree: false })
-      // 中断并发送语义是 hard + 注入 + 继续：不进入 queueHold 暂停，确保 run 收尾后 drainQueue 消费该项
       rt.queueHold = false
       return { queued: item }
     }
@@ -964,7 +963,7 @@ export class Host {
       return { queued: item }
     }
     rt.queueHold = false
-    const runId = this.startRun(sessionId, text, { providerIdOverride, modelOverride, attachments, contextRefs: cleanRefs })
+    const runId = this.startRun(sessionId, text, { providerIdOverride, modelOverride, thinkingOverride, attachments, contextRefs: cleanRefs })
     return { runId }
   }
 
@@ -986,6 +985,7 @@ export class Host {
     const runId = this.startRun(item.sessionId, item.text, {
       providerIdOverride: item.providerIdOverride,
       modelOverride: item.modelOverride,
+      thinkingOverride: item.thinkingOverride,
       attachments: item.attachments,
       contextRefs: item.contextRefs,
       queueDeleteIds: [id],
@@ -1014,6 +1014,7 @@ export class Host {
         this.startRun(sessionId, abortInsert.text, {
           providerIdOverride: abortInsert.providerIdOverride,
           modelOverride: abortInsert.modelOverride,
+          thinkingOverride: abortInsert.thinkingOverride,
           attachments: abortInsert.attachments,
           contextRefs: abortInsert.contextRefs,
           queueDeleteIds: [abortInsert.id],
@@ -1037,6 +1038,7 @@ export class Host {
         this.startRun(sessionId, next.text, {
           providerIdOverride: next.providerIdOverride,
           modelOverride: next.modelOverride,
+          thinkingOverride: next.thinkingOverride,
           attachments: next.attachments,
           contextRefs: next.contextRefs,
           queueDeleteIds: [next.id],

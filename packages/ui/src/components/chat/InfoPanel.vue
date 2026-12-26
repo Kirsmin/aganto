@@ -135,7 +135,7 @@ async function confirmDelete() {
           </div>
           <div class="ctx-ring-line">
             <ContextRing :pct="ctxPct" :size="32" :stroke="2.8" class="ctx-panel-ring" />
-            <span class="ctx-ring-label"><template v-if="ctxWindow">已占用 {{ ctxPctText }} · 剩余约 {{ fmtTok(Math.max(0, ctxWindow - store.ctxTokens)) }} Token</template><template v-else>可在模型服务高级设置中配置上下文窗口</template></span>
+            <span class="ctx-ring-label"><template v-if="ctxWindow">剩余约 {{ fmtTok(Math.max(0, ctxWindow - store.ctxTokens)) }} Token</template><template v-else>未设置窗口上限</template></span>
           </div>
         </div>
       </section>
@@ -196,23 +196,23 @@ async function confirmDelete() {
         <h3 class="sec-title">操作</h3>
         <div class="settings-group">
           <button class="sg-row compact sg-btn" type="button" @click="copyMarkdownAll">
-            <span class="rlabel row-label"><Icon name="copy" size="sm" />复制全部对话为 Markdown</span>
+            <span class="rlabel row-label"><Icon name="copy" size="sm" />复制对话</span>
           </button>
           <div class="exp-wrap">
             <button class="sg-row compact sg-btn" type="button" :aria-expanded="exportMenuOpen" @click="exportMenuOpen = !exportMenuOpen">
-              <span class="rlabel row-label"><Icon name="download" size="sm" />复制/下载会话数据</span>
+              <span class="rlabel row-label"><Icon name="download" size="sm" />导出数据</span>
               <span class="row-tail"><Icon :name="exportMenuOpen ? 'chevron-down' : 'chevron-right'" size="sm" /></span>
             </button>
             <div v-if="exportMenuOpen" class="exp-sub" @click.stop>
-              <div class="exp-sub-title">复制，超出剪贴板自动下载</div>
+              <div class="exp-sub-title">复制</div>
               <div class="exp-sub-row">
                 <button type="button" class="btn xs sec" @click="runExport('json')">JSON</button>
                 <button type="button" class="btn xs sec" @click="runExport('markdown')">Markdown</button>
               </div>
-              <div class="exp-sub-title">直接下载文件</div>
+              <div class="exp-sub-title">下载</div>
               <div class="exp-sub-row">
-                <button type="button" class="btn xs outline" @click="runDownload('json')">下载 JSON</button>
-                <button type="button" class="btn xs outline" @click="runDownload('markdown')">下载 Markdown</button>
+                <button type="button" class="btn xs outline" @click="runDownload('json')">JSON</button>
+                <button type="button" class="btn xs outline" @click="runDownload('markdown')">Markdown</button>
               </div>
             </div>
           </div>
@@ -227,7 +227,7 @@ async function confirmDelete() {
             <span class="rlabel row-label"><Icon name="archive" size="sm" />归档会话</span>
           </button>
           <button class="sg-row compact sg-btn" type="button" @click="copyLink">
-            <span class="rlabel row-label"><Icon name="link" size="sm" />复制新设备登录链接</span>
+            <span class="rlabel row-label"><Icon name="link" size="sm" />复制登录链接</span>
           </button>
           <button class="sg-row compact sg-btn danger-row" type="button" @click="deleteDlg = true">
             <span class="rlabel row-label"><Icon name="trash" size="sm" />删除会话</span>
@@ -257,7 +257,7 @@ async function confirmDelete() {
     <ConfirmDialog
       v-if="deleteDlg"
       title="删除会话"
-      :desc="`将永久删除「${store.session?.name || '无会话'}」的全部对话记录，无法恢复。项目里的文件和代码改动不受影响。`"
+      :desc="`永久删除「${store.session?.name || '无会话'}」的记录，不影响项目文件。`"
       confirm-text="永久删除"
       cancel-text="取消"
       danger

@@ -37,12 +37,12 @@ async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name
   // + 菜单：附件入口与运行中发送方式
   await page.locator('.icon-btn[title="添加附件 / 发送方式"]').click()
   await page.waitForTimeout(200)
-  ok('add menu with send modes', (await page.locator('.add-menu').textContent()).includes('运行中发送消息时'))
-  await page.locator('.add-menu .menu-item', { hasText: '立即插入' }).click()
+  ok('add menu with send modes', await page.locator('.add-menu [data-mode]').count() === 3)
+  await page.locator('.add-menu [data-mode="insert"]').click()
   await page.waitForTimeout(150)
   await page.locator('.icon-btn[title="添加附件 / 发送方式"]').click()
   await page.waitForTimeout(150)
-  ok('send mode persists in menu selection', await page.locator('.add-menu .menu-item.sel', { hasText: '立即插入' }).count() === 1)
+  ok('send mode persists in menu selection', await page.locator('.add-menu .menu-item.sel[data-mode="insert"]').count() === 1)
   await page.keyboard.press('Escape')
 
   // 新建会话草稿：发送前不创建会话

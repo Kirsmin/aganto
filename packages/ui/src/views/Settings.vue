@@ -103,8 +103,8 @@ watch(active, () => { if (subpage.value) subpage.value = '' })
 function fontSummary(t: FontTarget): string {
   const pref = fontPrefs.value[t]
   if (pref.mode !== 'custom' || !pref.families.length) return '默认字体'
-  const names = pref.families
-  return names.length <= 3 ? names.join(' → ') : `${names.slice(0, 2).join(' → ')} 等 ${names.length} 个`
+  const first = pref.families[0]
+  return pref.families.length > 1 ? `${first} 等 ${pref.families.length} 个` : first
 }
 
 const providers = ref<PRow[]>([])
@@ -190,9 +190,9 @@ function intOr(v: any, opts: { min?: number; max?: number } = {}): number | null
   return n
 }
 
-function providerErrors(): string[] {
+function providerErrors(targets: PRow[] = providers.value): string[] {
   const errs: string[] = []
-  providers.value.forEach((p, i) => {
+  targets.forEach((p, i) => {
     const tag = `模型服务 #${i + 1}（${p.id || '未命名'}）`
     if (!p.id.trim()) errs.push(`${tag}：服务标识不能为空`)
     if (!p.baseURL.trim()) errs.push(`${tag}：接口地址不能为空`)
@@ -327,6 +327,7 @@ async function load() {
       api.plugins().catch(() => ({ plugins: store.plugins })),
     ])
     providers.value = (pv.providers || []).map(normProvider)
+    selProviderIdx.value = Math.min(selProviderIdx.value, Math.max(0, providers.value.length - 1))
     profiles.value = (pf.profiles || []).map(normProf)
     settings.value = st.settings ? ensureSettingsShape(JSON.parse(JSON.stringify(st.settings))) : null
     devices.value = dv.devices || []
@@ -347,11 +348,17 @@ function requestClose() {
 }
 
 async function saveProvidersInner() {
+  const prev = providers.value.map(p => ({ id: p.id, models: p.models.map(m => !!m._open) }))
   const list = providers.value.map(forSaveProvider)
   const r = await api.putProviders(list)
   const saved = r.providers || list
-  const open = new Set(providers.value.filter(p => p._open).map(p => p.id))
-  providers.value = saved.map((p: any) => ({ ...normProvider(p), _open: open.has(p.id) }))
+  providers.value = saved.map((p: any, i: number) => {
+    const row = normProvider(p)
+    const old = prev[i]?.id === row.id ? prev[i] : prev.find(x => x.id === row.id)
+    if (old) row.models.forEach((m, mi) => { m._open = !!old.models[mi] })
+    return row
+  })
+  if (selProviderIdx.value >= providers.value.length) selProviderIdx.value = Math.max(0, providers.value.length - 1)
   store.providers = saved
   takeSnapSlice('providers')
 }
@@ -387,7 +394,7 @@ async function saveAll() {
   if (!dirty.value || saving.value) return
   const errs = validateAll()
   if (errs.length) {
-    toast(`有 ${errs.length} 处填写不合法：${errs[0]}${errs.length > 1 ? ` 等` : ''}`, true)
+    toast(errs[0] + (errs.length > 1 ? ` 等 ${errs.length} 处` : ''), true)
     return
   }
   busy.value = 'save'
@@ -397,50 +404,53 @@ async function saveAll() {
     if (profilesDirty.value) await saveProfilesInner().catch(e => { ok = false; toast('工作模式保存失败：' + e.message, true) })
     if (settingsDirty.value) await saveSettingsInner().catch(e => { ok = false; toast('设置保存失败：' + e.message, true) })
     if (pluginsDirty.value) await savePluginsInner().catch(e => { ok = false; toast('插件保存失败：' + e.message, true) })
-    if (ok) toast('设置已保存')
+    if (ok) toast('已保存')
   } finally { busy.value = '' }
 }
+
+const selProviderIdx = ref(0)
+const curProvider = computed(() => providers.value[selProviderIdx.value] || null)
 
 // ---------- 模型服务 ----------
 function addProvider() {
   providers.value.push({ ...normProvider({ id: 'provider-' + (providers.value.length + 1), model: '' }), _new: true, _open: true })
+  selProviderIdx.value = providers.value.length - 1
 }
 function addTier(p: PRow) { p.tiers.push({ name: '', model: '', thinking: '', maxTokens: '' }) }
 function delProvider(i: number) {
   providers.value.splice(i, 1)
+  if (selProviderIdx.value > i) selProviderIdx.value--
+  if (selProviderIdx.value >= providers.value.length) selProviderIdx.value = Math.max(0, providers.value.length - 1)
 }
 
 async function onAssistedApply(payload: { providerId: string; patches: Record<string, AssistedModelPatch>; autoSave: boolean }) {
-  const p = providers.value.find(x => x.id === payload.providerId)
-  if (!p) { toast('目标模型服务不存在', true); return }
+  const pIdx = providers.value.findIndex(x => x.id === payload.providerId)
+  const p = pIdx >= 0 ? providers.value[pIdx] : null
+  if (!p) { toast('模型服务不存在', true); return }
+  selProviderIdx.value = pIdx
   let updated = 0
   for (const [modelName, patch] of Object.entries(payload.patches)) {
     const row = p.models.find(r => r.model.trim() === modelName)
     if (row) { applyAssistedPatch(row, patch); updated++ }
   }
-  if (!updated) { toast('没有匹配到可更新的模型行', true); return }
+  if (!updated) { toast('没有可更新的模型', true); return }
   if (!payload.autoSave) {
-    p._open = true
     active.value = 'providers'
     subpage.value = ''
-    toast(`已将 ${updated} 个模型配置应用到表单，确认后点击底部「保存」`)
+    toast(`已应用 ${updated} 个模型`)
     return
   }
-  const errs = providerErrors()
-  if (errs.length) {
-    toast(`模型服务有 ${errs.length} 处未通过校验：${errs[0]}`, true)
-    return
-  }
+  const errs = providerErrors([p])
+  if (errs.length) { toast(errs[0], true); return }
   busy.value = 'save'
   try {
     await saveProvidersInner()
-    const fresh = providers.value.find(x => x.id === payload.providerId)
-    if (fresh) fresh._open = true
     subpage.value = ''
     active.value = 'providers'
-    toast(`已应用并保存 ${updated} 个模型的配置`)
+    selProviderIdx.value = Math.min(pIdx, Math.max(0, providers.value.length - 1))
+    toast('已保存')
   } catch (e: any) {
-    toast('保存模型服务失败：' + e.message, true)
+    toast('保存失败：' + e.message, true)
   } finally { busy.value = '' }
 }
 function onKeyInput(p: PRow, e: Event) {
@@ -448,10 +458,10 @@ function onKeyInput(p: PRow, e: Event) {
   p._keyDirty = true
 }
 async function probe(row: PRow) {
-  row._probe = { ok: true, report: '正在测试连接…' }
+  row._probe = { ok: true, report: '测试中…' }
   try {
     const r = await api.probeProvider(forSaveProvider(row))
-    row._probe = { ok: !!r.ok, report: r.report || (r.ok ? '连接成功，模型可用。' : '连接失败') }
+    row._probe = { ok: !!r.ok, report: r.report || (r.ok ? '连接正常' : '连接失败') }
   } catch (e: any) { row._probe = { ok: false, report: e.message } }
 }
 
@@ -573,8 +583,6 @@ function pluginStatusLabel(s: string): string {
 }
 function pluginRestarts(p: any): number { return p.restarts ?? p.restartCount ?? 0 }
 
-const msgModeDesc = computed(() => MESSAGE_MODE_OPTIONS.find(o => o.id === (settings.value?.messaging?.defaultMode || 'queue'))?.desc || '')
-
 const allModelOptions = computed(() => listModelOptions(providers.value.map(p => ({
   id: p.id, model: p.model, models: serializeModelRows(p.models).filter(m => m.model),
 }))))
@@ -641,11 +649,16 @@ const FONT_OPTS = [
 
       <section class="settings-region">
         <header class="region-header">
-          <span v-if="subpage" class="region-crumb">{{ subpage === 'assisted' ? '模型服务 · 辅助配置模式' : '通用 · 字体设置' }}</span>
-          <button class="icon-btn" type="button" title="关闭设置" @click="requestClose"><Icon name="close" size="md" /></button>
+          <template v-if="subpage">
+            <button class="sub-back-btn" type="button" title="返回设置" data-testid="subpage-back" @click="closeSubpage">
+              <Icon name="arrow-left" size="sm" /><span>返回</span>
+            </button>
+            <span class="region-crumb">{{ subpage === 'assisted' ? '辅助配置' : '字体设置' }}</span>
+          </template>
+          <button class="icon-btn region-close" type="button" title="关闭设置" @click="requestClose"><Icon name="close" size="md" /></button>
         </header>
 
-        <div v-if="!loaded" class="empty-state" style="margin-top:60px"><Icon name="settings" />正在加载设置…</div>
+        <div v-if="!loaded" class="empty-state" style="margin-top:60px"><Icon name="settings" />加载中…</div>
 
         <div v-else-if="!subpage" class="body">
           <div class="panel">
@@ -655,29 +668,29 @@ const FONT_OPTS = [
                 <h3 class="sec-title">外观</h3>
                 <div class="settings-group">
                   <div class="sg-row">
-                    <span class="rlabel">主题<span class="hint">切换浅色、深色或跟随系统外观</span></span>
+                    <span class="rlabel">主题</span>
                     <SegmentedControl :model-value="colorScheme" :options="THEME_OPTS" size="sm" @update:model-value="v => applyScheme(v as ColorScheme)" />
                   </div>
                   <div class="sg-row">
-                    <span class="rlabel">界面字号<span class="hint">调整界面与对话文字大小</span></span>
+                    <span class="rlabel">界面字号</span>
                     <SegmentedControl :model-value="fontScale" :options="FONT_OPTS" size="sm" @update:model-value="v => applyFontScale(v as FontScale)" />
                   </div>
                   <button type="button" class="sg-row font-open-row" data-testid="open-ui-font-settings" @click="openFonts('ui')">
-                    <span class="rlabel">界面与正文字体<span class="hint">导入本机字体并调整 fallback 优先级顺序</span></span>
+                    <span class="rlabel">界面与正文字体</span>
                     <span class="row-ctl font-row-val"><span class="font-sum">{{ fontSummary('ui') }}</span><Icon name="chevron-right" size="sm" /></span>
                   </button>
                   <button type="button" class="sg-row font-open-row" data-testid="open-mono-font-settings" @click="openFonts('mono')">
-                    <span class="rlabel">代码与等宽字体<span class="hint">代码块、diff 与等宽文本的字体回退链</span></span>
+                    <span class="rlabel">代码与等宽字体</span>
                     <span class="row-ctl font-row-val"><span class="font-sum">{{ fontSummary('mono') }}</span><Icon name="chevron-right" size="sm" /></span>
                   </button>
                 </div>
               </div>
 
               <div v-if="settings" class="sec">
-                <h3 class="sec-title">消息与运行</h3>
+                <h3 class="sec-title">消息</h3>
                 <div class="settings-group">
-                  <div class="sg-row sg-col">
-                    <span class="rlabel">运行中发送消息时<span class="hint">{{ msgModeDesc }}</span></span>
+                  <div class="sg-row">
+                    <span class="rlabel">运行中发送</span>
                     <SegmentedControl
                       :model-value="settings.messaging.defaultMode"
                       :options="MESSAGE_MODE_OPTIONS.map(o => ({ value: o.id, label: o.short }))"
@@ -686,8 +699,8 @@ const FONT_OPTS = [
                     />
                   </div>
                   <div class="sg-row">
-                    <span class="rlabel">重启后自动续跑<span class="hint">host 重启后自动继续队列与未投递消息（默认关闭）</span></span>
-                    <Switch v-model="settings.recovery.autoResume" label="重启后自动续跑" />
+                    <span class="rlabel">重启后续跑</span>
+                    <Switch v-model="settings.recovery.autoResume" label="重启后续跑" />
                   </div>
                 </div>
               </div>
@@ -696,14 +709,14 @@ const FONT_OPTS = [
                 <h3 class="sec-title">子代理</h3>
                 <div class="settings-group">
                   <div class="sg-row">
-                    <span class="rlabel">子代理模型<span class="hint">独立指定子代理默认使用的模型；主代理派生任务时仍可临时指定其他模型</span></span>
+                    <span class="rlabel">模型</span>
                     <select v-model="subagentModelKey" class="ctl-select" data-testid="subagent-model-select">
-                      <option value="">使用主会话当前模型</option>
+                      <option value="">跟随会话模型</option>
                       <option v-for="o in subagentOptionsWithMissing" :key="o.key" :value="o.key">{{ o.model }}（{{ o.providerId }}）</option>
                     </select>
                   </div>
-                  <div class="sg-row"><span class="rlabel">子代理最大层级</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxDepth" class="ctl-num" /><span class="dim unit">层</span></span></div>
-                  <div class="sg-row"><span class="rlabel">子代理并发上限</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxActive" class="ctl-num" /><span class="dim unit">个</span></span></div>
+                  <div class="sg-row"><span class="rlabel">最大层级</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxDepth" class="ctl-num" /><span class="dim unit">层</span></span></div>
+                  <div class="sg-row"><span class="rlabel">并发上限</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.subagent.maxActive" class="ctl-num" /><span class="dim unit">个</span></span></div>
                 </div>
               </div>
             </section>
@@ -711,91 +724,105 @@ const FONT_OPTS = [
             <!-- ============ 模型服务 ============ -->
             <section v-else-if="active === 'providers'" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">模型服务</div><p class="panel-desc">兼容 OpenAI Chat Completions / Responses API 的模型提供方</p></div>
+                <div class="panel-title">模型服务</div>
                 <div class="row-ctl">
-                  <button class="btn sm outline" type="button" data-testid="open-assisted-top" @click="openAssisted()"><Icon name="sparkles" size="sm" />辅助配置</button>
+                  <button class="btn sm outline" type="button" data-testid="open-assisted-top" @click="openAssisted(curProvider?.id || '')"><Icon name="sparkles" size="sm" />辅助配置</button>
                   <button class="btn sm sec" type="button" @click="addProvider"><Icon name="plus" size="sm" />添加服务</button>
                 </div>
               </div>
 
-              <div v-if="!providers.length" class="empty-state"><Icon name="cpu" />还没有配置模型服务，点击「添加服务」开始。</div>
+              <div v-if="providers.length" class="prov-tabs" role="tablist" aria-label="提供商">
+                <button
+                  v-for="(p, i) in providers" :key="i" type="button" role="tab" class="prov-tab"
+                  :class="{ on: selProviderIdx === i }" :aria-selected="selProviderIdx === i"
+                  :data-provider-tab="p.id" @click="selProviderIdx = i"
+                >
+                  <span class="prov-tab-name">{{ p.id || '未命名服务' }}</span>
+                  <span class="prov-tab-count">{{ p.models.filter(m => m.model.trim()).length }}</span>
+                </button>
+              </div>
 
-              <div class="prov-list">
-                <div v-for="(p, i) in providers" :key="i" class="settings-group prov-group">
+              <div v-if="!providers.length" class="empty-state">暂无模型服务</div>
+
+              <div v-else-if="curProvider" class="prov-list">
+                <div class="settings-group prov-group" :key="selProviderIdx">
                   <div class="prov-head">
-                    <span class="prov-title">{{ p.id || '未命名服务' }}</span>
-                    <span class="prov-model mono">{{ p.models.filter(m => m.model.trim()).length }} 个模型<template v-if="p.models.find(m => m.model.trim())"> · {{ p.models.find(m => m.model.trim())?.model }}</template></span>
-                    <span v-if="p._probe && p._probe.report !== '正在测试连接…'" class="tag" :class="p._probe.ok ? 'ok' : 'err'">
-                      {{ p._probe.ok ? '连接正常' : '连接异常' }}
+                    <span class="prov-title">{{ curProvider.id || '未命名服务' }}</span>
+                    <span v-if="curProvider._probe && curProvider._probe.report !== '测试中…'" class="tag" :class="curProvider._probe.ok ? 'ok' : 'err'">
+                      {{ curProvider._probe.ok ? '连接正常' : '连接异常' }}
                     </span>
                     <span class="sp"></span>
-                    <button class="lnk muted" type="button" @click="probe(p)">测试</button>
-                    <button class="lnk muted" type="button" @click="p._open = !p._open">{{ p._open ? '收起' : '编辑' }}</button>
-                    <button class="icon-btn xs danger" type="button" title="删除服务" @click="delProvider(i)"><Icon name="trash" size="sm" /></button>
+                    <button class="lnk muted" type="button" @click="probe(curProvider)">测试</button>
+                    <button class="icon-btn xs danger" type="button" title="删除服务" @click="delProvider(selProviderIdx)"><Icon name="trash" size="sm" /></button>
                   </div>
 
-                  <div v-if="p._probe" class="probe-box">
-                    <StatusDot v-if="p._probe.report !== '正在测试连接…'" :status="p._probe.ok ? 'ok' : 'error'" size="sm" />
-                    <span>{{ p._probe.report }}</span>
+                  <div v-if="curProvider._probe && !curProvider._probe.ok && curProvider._probe.report !== '测试中…'" class="probe-box">
+                    <StatusDot status="error" size="sm" />
+                    <span>{{ curProvider._probe.report.split('\n').filter(Boolean).slice(0, 2).join(' ') }}</span>
                   </div>
 
-                  <div v-if="p._open" class="prov-edit">
+                  <div class="prov-edit">
                     <div class="field-grid">
                       <div class="field">
                         <label>服务标识</label>
-                        <input type="text" v-model="p.id" :readonly="!p._new" :title="p._new ? '用于工作模式引用的唯一标识' : '已保存的服务标识不可修改'" placeholder="例如 deepseek" />
+                        <input type="text" v-model="curProvider.id" :readonly="!curProvider._new" :title="curProvider._new ? '唯一标识' : '保存后不可修改'" placeholder="例如 deepseek" />
                       </div>
-                      <div class="field span2"><label>接口地址</label><input type="text" v-model="p.baseURL" placeholder="https://api.example.com/v1" /></div>
-                      <div class="field span2"><label>API 密钥</label><input type="password" :value="p._keyDirty ? p.apiKey : ''" :placeholder="p._keyMask || 'sk-…'" autocomplete="new-password" @input="onKeyInput(p, $event)" /></div>
+                      <div class="field">
+                        <label>API 密钥</label>
+                        <input type="password" :value="curProvider._keyDirty ? curProvider.apiKey : ''" :placeholder="curProvider._keyMask || 'sk-…'" autocomplete="new-password" @input="onKeyInput(curProvider, $event)" />
+                      </div>
+                      <div class="field span2"><label>接口地址</label><input type="text" v-model="curProvider.baseURL" placeholder="https://api.example.com/v1" /></div>
                     </div>
 
-                    <ProviderModelsEditor :p="p" :to-payload="forSaveProvider" @open-assisted="openAssisted(p.id)" />
+                    <ProviderModelsEditor
+                      :key="selProviderIdx" :p="curProvider" :to-payload="forSaveProvider"
+                      @open-assisted="openAssisted(curProvider.id)"
+                    />
 
                     <details class="adv">
-                      <summary>高级设置（思考档位、回传、API 方言与请求体）</summary>
+                      <summary>高级设置</summary>
                       <div class="adv-grid field-grid">
-                        <div class="field"><label>思考强度</label>
-                          <select v-model="p.thinking"><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                        <div class="field"><label>默认思考档位</label>
+                          <select v-model="curProvider.thinking"><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
                         </div>
-                        <div class="field"><label>思考内容回传</label>
-                          <select v-model="p.reasoningPassback"><option v-for="o in PASSBACK_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                        <div class="field"><label>思考回传</label>
+                          <select v-model="curProvider.reasoningPassback"><option v-for="o in PASSBACK_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
                         </div>
-                        <div class="field"><label>API 方言</label>
-                          <select v-model="p.apiStyle"><option v-for="o in API_STYLE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                        <div class="field"><label>接口格式</label>
+                          <select v-model="curProvider.apiStyle"><option v-for="o in API_STYLE_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
                         </div>
-                        <div class="field"><label>忽略的参数</label><input type="text" v-model="p.ignored" placeholder="逗号分隔，如 temperature, top_p" /></div>
-                        <div class="field"><label>上下文窗口（Token）</label><input type="number" min="0" v-model="p.contextWindow" placeholder="如 128000" /></div>
-                        <div class="field"><label>默认输出上限（Token）</label><input type="number" min="0" v-model="p.defaultMaxTokens" placeholder="如 8192" /></div>
-                        <div class="field span2"><label>自定义请求头<span class="hint">每行一个 Key: value，随请求发送</span></label><textarea v-model="p.headers" rows="2" class="kv-ta mono" placeholder="X-Custom-Header: value"></textarea></div>
-                        <div class="field span2"><label>自定义 URL 参数<span class="hint">每行一个 Key: value，附加到接口 URL query（如 api-version）</span></label><textarea v-model="p.query" rows="2" class="kv-ta mono" placeholder="api-version: 2024-06-01"></textarea></div>
-                        <div class="field"><label>输出上限字段名<span class="hint">留空默认 max_tokens / max_output_tokens</span></label><input type="text" v-model="p.maxTokensParam" class="mono" placeholder="max_tokens" /></div>
-                        <div class="field span2"><label>额外请求体 JSON<span class="hint">始终合并进请求体（按服务商文档自行填写）</span></label><textarea v-model="p.extraBody" rows="2" class="kv-ta mono" placeholder='{"top_p": 0.9}'></textarea></div>
+                        <div class="field"><label>忽略参数</label><input type="text" v-model="curProvider.ignored" placeholder="temperature, top_p" /></div>
+                        <div class="field"><label>上下文窗口</label><input type="number" min="0" v-model="curProvider.contextWindow" placeholder="128000" /></div>
+                        <div class="field"><label>默认输出上限</label><input type="number" min="0" v-model="curProvider.defaultMaxTokens" placeholder="8192" /></div>
+                        <div class="field span2"><label>请求头</label><textarea v-model="curProvider.headers" rows="2" class="kv-ta mono" placeholder="Key: value"></textarea></div>
+                        <div class="field span2"><label>URL 参数</label><textarea v-model="curProvider.query" rows="2" class="kv-ta mono" placeholder="api-version: 2024-06-01"></textarea></div>
+                        <div class="field"><label>上限字段名</label><input type="text" v-model="curProvider.maxTokensParam" class="mono" placeholder="max_tokens" /></div>
+                        <div class="field"><label>能力</label>
+                          <div class="chk-row">
+                            <label class="chk"><input type="checkbox" v-model="curProvider.supportsTools" /><span>工具</span></label>
+                            <label class="chk"><input type="checkbox" v-model="curProvider.vision" /><span>图片</span></label>
+                          </div>
+                        </div>
+                        <div class="field span2"><label>额外请求体</label><textarea v-model="curProvider.extraBody" rows="2" class="kv-ta mono" placeholder='{"top_p": 0.9}'></textarea></div>
                         <div class="field span2">
-                          <label>思考档位独立映射（服务级）<span class="hint">每个档位单独填写合并进请求体的 JSON 对象；模型未配置对应档位时使用此处，优先于下方旧版开关字段</span></label>
+                          <label>思考映射</label>
                           <div class="p-levels">
                             <div v-for="k in LEVEL_KEYS" :key="k" class="p-level-row">
                               <span class="p-level-name mono">{{ k }}</span>
-                              <input type="text" v-model="p.thinkingLevels[k]" class="mono" :placeholder="k === 'off' ? '{&quot;thinking&quot;:{&quot;type&quot;:&quot;disabled&quot;}}（可留空）' : '{&quot;reasoning_effort&quot;:&quot;' + k + '&quot;}（可留空）'" />
+                              <input type="text" v-model="curProvider.thinkingLevels[k]" class="mono" :placeholder="k === 'off' ? '{&quot;thinking&quot;:{&quot;type&quot;:&quot;disabled&quot;}}' : '{&quot;reasoning_effort&quot;:&quot;' + k + '&quot;}'" />
                             </div>
                           </div>
                         </div>
-                        <div class="field span2"><label>思考开启附加字段 JSON（兼容回退）<span class="hint">当对应档位未在「思考档位独立映射」中填写时合并</span></label><textarea v-model="p.thinkingOn" rows="2" class="kv-ta mono" placeholder='{"reasoning_effort": "high"}'></textarea></div>
-                        <div class="field span2"><label>思考关闭附加字段 JSON（兼容回退）<span class="hint">当 off 档位未在「思考档位独立映射」中填写时合并</span></label><textarea v-model="p.thinkingOff" rows="2" class="kv-ta mono" placeholder='{"enable_thinking": false}'></textarea></div>
+                        <div class="field span2"><label>兼容开启字段</label><textarea v-model="curProvider.thinkingOn" rows="2" class="kv-ta mono" placeholder='{"reasoning_effort": "high"}'></textarea></div>
+                        <div class="field span2"><label>兼容关闭字段</label><textarea v-model="curProvider.thinkingOff" rows="2" class="kv-ta mono" placeholder='{"enable_thinking": false}'></textarea></div>
                         <div class="field span2">
-                          <label class="sp-between"><span>旧版模型档位（兼容保留）</span><button class="lnk" type="button" @click="addTier(p)">添加档位</button></label>
-                          <div v-for="(t, ti) in p.tiers" :key="ti" class="tier-row">
+                          <label class="sp-between"><span>自定义档位</span><button class="lnk" type="button" @click="addTier(curProvider)">添加</button></label>
+                          <div v-for="(t, ti) in curProvider.tiers" :key="ti" class="tier-row">
                             <input type="text" v-model="t.name" placeholder="档位名" />
                             <input type="text" v-model="t.model" class="mono" placeholder="模型名" />
-                            <select v-model="t.thinking"><option value="">沿用思考强度</option><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
-                            <input type="number" min="1" v-model="t.maxTokens" placeholder="上限 Token" />
-                            <button class="icon-btn xs danger" type="button" title="删除档位" @click="p.tiers.splice(ti, 1)"><Icon name="trash" size="sm" /></button>
-                          </div>
-                          <span v-if="!p.tiers.length" class="hint">兼容旧版数据；新模型建议直接在上方模型列表中添加并独立配置思考档位</span>
-                        </div>
-                        <div class="field"><label>能力开关</label>
-                          <div class="chk-row">
-                            <label class="chk"><input type="checkbox" v-model="p.supportsTools" /><span>工具调用</span></label>
-                            <label class="chk"><input type="checkbox" v-model="p.vision" /><span>图片输入</span></label>
+                            <select v-model="t.thinking"><option value="">沿用默认</option><option v-for="o in THINKING_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option></select>
+                            <input type="number" min="1" v-model="t.maxTokens" placeholder="Token" />
+                            <button class="icon-btn xs danger" type="button" title="删除档位" @click="curProvider.tiers.splice(ti, 1)"><Icon name="trash" size="sm" /></button>
                           </div>
                         </div>
                       </div>
@@ -808,14 +835,14 @@ const FONT_OPTS = [
             <!-- ============ 工作模式 ============ -->
             <section v-else-if="active === 'profiles'" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">工作模式</div><p class="panel-desc">定义系统提示词与工具集，不包含模型配置；模型在输入框右侧独立选择，草稿与空闲会话可切换模式</p></div>
-                <button class="btn sm outline" type="button" @click="restoreBuiltinProfiles">恢复内置模式</button>
+                <div class="panel-title">工作模式</div>
+                <button class="btn sm outline" type="button" @click="restoreBuiltinProfiles">恢复内置</button>
               </div>
               <div class="profile-layout">
                 <div class="profile-list">
                   <button class="btn sm outline new-prof-btn" type="button" @click="addProfile"><Icon name="plus" size="sm" />新建模式</button>
                   <button v-for="(p, i) in profiles" :key="p.id + i" type="button" class="profile-item" :class="{ on: p.id === selProfile }" @click="selProfile = p.id">
-                    <span class="pi-main"><span class="pi-name">{{ p.name || p.id }}</span><span class="pi-sub">{{ p.tools.length }} 个工具</span></span>
+                    <span class="pi-main"><span class="pi-name">{{ p.name || p.id }}</span></span>
                     <span class="icon-btn xs danger pi-del" title="删除模式" @click.stop="delProfile(i)"><Icon name="trash" size="sm" /></span>
                   </button>
                 </div>
@@ -832,16 +859,14 @@ const FONT_OPTS = [
                       <textarea v-model="curProfile.systemPrompt" rows="6" class="prompt-ta"></textarea>
                     </div>
 
-                    <p class="meta-line">提示：开启计划模式时，系统会自动为该会话额外提供 <span class="mono">present_plan</span> 工具（无需勾选）。</p>
-
                     <div class="sg-row prof-agents-md">
-                      <span class="rlabel">注入 AGENTS.md<span class="hint">将项目 AGENTS.md 约定文件附带进系统提示词</span></span>
+                      <span class="rlabel">注入 AGENTS.md</span>
                       <Switch v-model="curProfile.injectAgentsMd" label="注入 AGENTS.md" />
                     </div>
 
                     <div class="field">
                       <label class="sp-between">
-                        <span>可用工具（已选 {{ curProfile.tools.filter(t => t !== '*').length }} 项）</span>
+                        <span>工具（{{ curProfile.tools.filter(t => t !== '*').length }}）</span>
                         <span class="tool-links"><button class="lnk" type="button" @click="curProfile.tools = [...BUILTIN_TOOL_NAMES]">全选</button><button class="lnk muted" type="button" @click="curProfile.tools = []">清空</button></span>
                       </label>
                       <div class="tool-groups">
@@ -856,9 +881,9 @@ const FONT_OPTS = [
                           </div>
                         </div>
                         <div v-if="pluginToolChips.length || mcpToolChips.length" class="tool-group">
-                          <div class="tg-label">插件 / MCP 工具（来自已配置扩展）</div>
+                          <div class="tg-label">插件 / MCP</div>
                           <div class="tool-chip-grid">
-                            <button type="button" class="tool-chip" :class="{ on: curProfile.tools.includes('*') }" title="放行所有插件/MCP 工具（*）" @click="toggleTool(curProfile, '*')">* 全部</button>
+                            <button type="button" class="tool-chip" :class="{ on: curProfile.tools.includes('*') }" title="全部扩展工具" @click="toggleTool(curProfile, '*')">* 全部</button>
                             <button
                               v-for="t in pluginToolChips" :key="t" type="button" class="tool-chip"
                               :class="{ on: curProfile.tools.includes('*') || curProfile.tools.includes(t) }" :title="'插件工具 ' + t"
@@ -876,7 +901,7 @@ const FONT_OPTS = [
 
                   </div>
                 </div>
-                <div v-else class="empty-state" style="flex:1">请选择或新建一个工作模式</div>
+                <div v-else class="empty-state" style="flex:1">选择工作模式</div>
               </div>
             </section>
 
@@ -886,25 +911,25 @@ const FONT_OPTS = [
                 <h3 class="sec-title">确认与超时</h3>
                 <div class="settings-group">
                   <div class="sg-row">
-                    <span class="rlabel">新项目默认确认方式<span class="hint">当前项目的确认方式可在输入框下方单独切换</span></span>
+                    <span class="rlabel">新项目默认确认</span>
                     <select v-model="settings.permission.mode" class="ctl-select">
                       <option v-for="p in PERMISSION_OPTIONS" :key="p.id" :value="p.id">{{ p.label }}</option>
                     </select>
                   </div>
                   <div class="sg-row">
-                    <span class="rlabel">确认超时时间<span class="hint">0 为不超时</span></span>
+                    <span class="rlabel">确认超时</span>
                     <span class="row-ctl"><input type="number" min="0" v-model.number="settings.approval.timeoutSec" class="ctl-num" /><span class="dim unit">秒</span></span>
                   </div>
                   <div class="sg-row">
-                    <span class="rlabel">超时后处理</span>
+                    <span class="rlabel">超时处理</span>
                     <select v-model="settings.approval.onTimeout" class="ctl-select">
                       <option v-for="o in TIMEOUT_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option>
                     </select>
                   </div>
                   <div class="sg-row">
-                    <span class="rlabel">辅助审核服务<span class="hint">超时后可交由辅助模型审核</span></span>
+                    <span class="rlabel">辅助审核模型</span>
                     <select v-model="settings.approval.reviewerProviderId" class="ctl-select">
-                      <option value="">不使用辅助审核</option>
+                      <option value="">不启用</option>
                       <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.id }}（{{ p.model }}）</option>
                     </select>
                   </div>
@@ -926,23 +951,23 @@ const FONT_OPTS = [
               </div>
 
               <details class="adv adv-block">
-                <summary>高级限制（历史保留、插件与工具超时）</summary>
+                <summary>高级限制</summary>
                 <div class="settings-group adv-group">
                   <div class="sg-row"><span class="rlabel">单文件历史保留</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.journal.retainPerPath" class="ctl-num" /><span class="dim unit">份</span></span></div>
-                  <div class="sg-row"><span class="rlabel">修改历史保留时间</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.journal.ttlDays" class="ctl-num" /><span class="dim unit">天</span></span></div>
-                  <div class="sg-row"><span class="rlabel">插件闲置关闭时间</span><span class="row-ctl"><input type="number" min="10" v-model.number="settings.plugin.idleKillSec" class="ctl-num" /><span class="dim unit">秒</span></span></div>
-                  <div class="sg-row"><span class="rlabel">插件内存上限<span class="hint">仅 Node 运行的插件生效（Bun 运行时忽略）</span></span><span class="row-ctl"><input type="number" min="64" v-model.number="settings.plugin.maxHeapMB" class="ctl-num" /><span class="dim unit">MB</span></span></div>
-                  <div class="sg-row"><span class="rlabel">单次工具执行超时</span><span class="row-ctl"><input type="number" min="5" v-model.number="settings.tool.deadlineSec" class="ctl-num" /><span class="dim unit">秒</span></span></div>
+                  <div class="sg-row"><span class="rlabel">修改历史保留</span><span class="row-ctl"><input type="number" min="1" v-model.number="settings.journal.ttlDays" class="ctl-num" /><span class="dim unit">天</span></span></div>
+                  <div class="sg-row"><span class="rlabel">插件闲置关闭</span><span class="row-ctl"><input type="number" min="10" v-model.number="settings.plugin.idleKillSec" class="ctl-num" /><span class="dim unit">秒</span></span></div>
+                  <div class="sg-row"><span class="rlabel">插件内存上限</span><span class="row-ctl"><input type="number" min="64" v-model.number="settings.plugin.maxHeapMB" class="ctl-num" /><span class="dim unit">MB</span></span></div>
+                  <div class="sg-row"><span class="rlabel">工具超时</span><span class="row-ctl"><input type="number" min="5" v-model.number="settings.tool.deadlineSec" class="ctl-num" /><span class="dim unit">秒</span></span></div>
                 </div>
               </details>
 
-              <p class="meta-line bind-line">监听地址由启动参数决定：<span class="mono">{{ store.runtime?.bind || settings.bind }}:{{ store.runtime?.port || settings.port }}</span></p>
+              <p class="meta-line bind-line"><span class="mono">{{ store.runtime?.bind || settings.bind }}:{{ store.runtime?.port || settings.port }}</span></p>
             </section>
 
             <!-- ============ 敏感规则 ============ -->
             <section v-else-if="active === 'rules' && settings" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">敏感规则</div><p class="panel-desc">「敏感操作确认」模式下，命中以下规则的操作需要人工确认</p></div>
+                <div class="panel-title">敏感规则</div>
                 <button class="btn sm sec" type="button" @click="addRule"><Icon name="plus" size="sm" />添加规则</button>
               </div>
               <div class="settings-group">
@@ -950,7 +975,7 @@ const FONT_OPTS = [
                   <select v-model="r.kind" class="rule-kind" :title="ruleHint(r.kind)">
                     <option v-for="o in RULE_KIND_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option>
                   </select>
-                  <input type="text" class="rule-pat mono" v-model="r.pattern" :disabled="r.kind !== 'path-glob'" :placeholder="r.kind === 'path-glob' ? '例如 **/.ssh/**' : ruleHint(r.kind)" />
+                  <input type="text" class="rule-pat mono" v-model="r.pattern" :disabled="r.kind !== 'path-glob'" :placeholder="r.kind === 'path-glob' ? '**/.ssh/**' : ''" />
                   <Switch v-model="r.enabled" label="启用规则" />
                   <button class="icon-btn xs danger" type="button" title="删除规则" @click="delRule(Number(i))"><Icon name="trash" size="sm" /></button>
                 </div>
@@ -961,31 +986,31 @@ const FONT_OPTS = [
             <!-- ============ 设备管理 ============ -->
             <section v-else-if="active === 'devices'" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">设备管理</div><p class="panel-desc">已授权的浏览器设备，撤销后立即断开实时连接</p></div>
+                <div class="panel-title">设备管理</div>
                 <div class="row-ctl">
                   <button class="btn sm sec" type="button" @click="copyLink"><Icon name="link" size="sm" />登录链接</button>
                   <button class="btn sm danger" type="button" @click="confirmRevokeAll = true">全部撤销</button>
                 </div>
               </div>
               <div v-if="linkUrl" class="field link-field">
-                <label>新设备登录链接（已尝试复制）</label>
+                <label>登录链接</label>
                 <input type="text" readonly :value="linkUrl" class="mono" @click="(e: any) => e.target.select()" />
               </div>
               <div class="settings-group">
                 <div v-for="d in devices" :key="d.id" class="sg-row">
-                  <span class="rlabel">{{ d.label || d.id }}<span class="hint mono">授权 {{ fmtDate(d.createdAt) }} · 最近活跃 {{ fmtDate(d.lastSeen) }}</span></span>
+                  <span class="rlabel">{{ d.label || d.id }}<span class="hint mono">{{ fmtDate(d.lastSeen) }}</span></span>
                   <button class="btn xs danger" type="button" @click="revokeDevice(d.id)">撤销</button>
                 </div>
-                <div v-if="!devices.length" class="empty-state">暂无已授权设备</div>
+                <div v-if="!devices.length" class="empty-state">暂无设备</div>
               </div>
             </section>
 
             <!-- ============ 插件 ============ -->
             <section v-else-if="active === 'plugins'" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">插件</div><p class="panel-desc">独立运行的扩展工具进程（JSON-RPC over stdio）</p></div>
+                <div class="panel-title">插件</div>
                 <div class="row-ctl">
-                  <button class="btn sm sec" type="button" @click="refreshPlugins"><Icon name="refresh" size="sm" />刷新状态</button>
+                  <button class="btn sm sec" type="button" @click="refreshPlugins"><Icon name="refresh" size="sm" />刷新</button>
                   <button class="btn sm sec" type="button" @click="addPluginRow"><Icon name="plus" size="sm" />添加插件</button>
                 </div>
               </div>
@@ -996,71 +1021,70 @@ const FONT_OPTS = [
                       <StatusDot :status="pluginDot(pluginInfo(row))" size="sm" />
                       <span class="mono pl-id">{{ row.id || '未命名插件' }}</span>
                       <span class="pl-status">{{ pluginStatusLabel(pluginStatus(pluginInfo(row))) }}</span>
-                      <span class="pl-restarts">重启 {{ pluginRestarts(pluginInfo(row)) }} 次</span>
+                      <span class="pl-restarts">重启 {{ pluginRestarts(pluginInfo(row)) }}</span>
                     </span>
                     <span class="row-ctl">
-                      <button class="btn xs sec" type="button" :disabled="!row.id" @click="reloadPlugin(row.id)">重新加载</button>
+                      <button class="btn xs sec" type="button" :disabled="!row.id" @click="reloadPlugin(row.id)">重载</button>
                       <button class="icon-btn xs danger" type="button" title="删除插件" @click="delPluginRow(i)"><Icon name="trash" size="sm" /></button>
                     </span>
                   </div>
                   <div class="plugin-edit field-grid">
-                    <div class="field"><label>插件标识</label><input type="text" v-model="row.id" placeholder="例如 my-plugin" /></div>
+                    <div class="field"><label>插件标识</label><input type="text" v-model="row.id" placeholder="my-plugin" /></div>
                     <div class="field"><label>启动命令</label><input type="text" v-model="row.command" placeholder="bun" /></div>
-                    <div class="field span2"><label>参数<span class="hint">空白分隔；含空格的参数用引号</span></label><input type="text" v-model="row.argsText" class="mono" placeholder="path/to/plugin.ts --flag" /></div>
-                    <div class="field span2"><label>环境变量<span class="hint">每行一个 KEY=VALUE</span></label><textarea v-model="row.envText" rows="2" class="kv-ta mono" placeholder="API_KEY=..."></textarea></div>
-                    <div class="field"><label>工作目录</label><input type="text" v-model="row.cwd" class="mono" placeholder="可选，默认当前目录" /></div>
-                    <div class="field"><label>启动选项</label>
-                      <div class="chk-row"><label class="chk"><input type="checkbox" v-model="row.autoStart" /><span>启动时自动预热</span></label></div>
+                    <div class="field span2"><label>参数</label><input type="text" v-model="row.argsText" class="mono" placeholder="path/to/plugin.ts --flag" /></div>
+                    <div class="field span2"><label>环境变量</label><textarea v-model="row.envText" rows="2" class="kv-ta mono" placeholder="KEY=VALUE"></textarea></div>
+                    <div class="field"><label>工作目录</label><input type="text" v-model="row.cwd" class="mono" placeholder="默认当前目录" /></div>
+                    <div class="field"><label>启动</label>
+                      <div class="chk-row"><label class="chk"><input type="checkbox" v-model="row.autoStart" /><span>自动预热</span></label></div>
                     </div>
                   </div>
                 </div>
-                <div v-if="!pluginRows.length" class="empty-state">未配置工具插件，点击「添加插件」开始。</div>
+                <div v-if="!pluginRows.length" class="empty-state">暂无插件</div>
               </div>
-              <p class="meta-line bind-line">保存后工具将在下次会话调用时可用（工具名格式 <span class="mono">插件标识_工具名</span>），已在工作模式中启用对应工具或 <span class="mono">*</span>。</p>
             </section>
 
             <!-- ============ MCP 服务 ============ -->
             <section v-else-if="active === 'mcp' && settings" class="panel-root">
               <div class="panel-head">
-                <div><div class="panel-title">MCP 服务</div><p class="panel-desc">Model Context Protocol 服务（stdio 或 streamable HTTP）；工具以 mcp_服务标识_工具名 暴露并受工作模式白名单控制</p></div>
+                <div class="panel-title">MCP 服务</div>
                 <button class="btn sm sec" type="button" @click="addMcpServer"><Icon name="plus" size="sm" />添加服务</button>
               </div>
               <div class="settings-group">
                 <div v-for="(m, i) in settings.mcpServers" :key="i" class="plugin-card">
                   <div class="sg-row pl-head">
-                    <span class="pl-label"><span class="mono pl-id">{{ m.id || '未命名服务' }}</span><span class="pl-status">{{ m.transport === 'http' ? 'Streamable HTTP' : 'stdio' }}</span></span>
+                    <span class="pl-label"><span class="mono pl-id">{{ m.id || '未命名服务' }}</span><span class="pl-status">{{ m.transport === 'http' ? 'HTTP' : 'stdio' }}</span></span>
                     <span class="row-ctl">
                       <label class="chk"><input type="checkbox" v-model="m.enabled" /><span>启用</span></label>
                       <button class="icon-btn xs danger" type="button" title="删除服务" @click="delMcpServer(Number(i))"><Icon name="trash" size="sm" /></button>
                     </span>
                   </div>
                   <div class="plugin-edit field-grid">
-                    <div class="field"><label>服务标识</label><input type="text" v-model="m.id" placeholder="例如 fs" /></div>
+                    <div class="field"><label>服务标识</label><input type="text" v-model="m.id" placeholder="fs" /></div>
                     <div class="field"><label>传输方式</label>
                       <select v-model="m.transport"><option value="stdio">stdio</option><option value="http">streamable HTTP</option></select>
                     </div>
                     <template v-if="m.transport !== 'http'">
                       <div class="field"><label>启动命令</label><input type="text" v-model="m.command" class="mono" placeholder="npx / bun / 绝对路径" /></div>
                       <div class="field"><label>工作目录</label><input type="text" v-model="m.cwd" class="mono" placeholder="可选" /></div>
-                      <div class="field span2"><label>参数<span class="hint">空白分隔；含空格用引号</span></label><textarea rows="2" class="kv-ta mono" :value="formatArgs(m.args)" @change="setMcpArgs(m, $event)"></textarea></div>
-                      <div class="field span2"><label>环境变量<span class="hint">每行一个 KEY=VALUE</span></label><textarea rows="2" class="kv-ta mono" :value="formatEnvText(m.env)" @change="setMcpEnv(m, $event)"></textarea></div>
+                      <div class="field span2"><label>参数</label><textarea rows="2" class="kv-ta mono" placeholder="每行一个参数" :value="formatArgs(m.args)" @change="setMcpArgs(m, $event)"></textarea></div>
+                      <div class="field span2"><label>环境变量</label><textarea rows="2" class="kv-ta mono" :value="formatEnvText(m.env)" @change="setMcpEnv(m, $event)" placeholder="KEY=VALUE"></textarea></div>
                     </template>
                     <template v-else>
-                      <div class="field span2"><label>服务 URL</label><input type="text" v-model="m.url" class="mono" placeholder="https://example.com/mcp" /></div>
-                      <div class="field span2"><label>自定义请求头<span class="hint">每行一个 Key: value</span></label><textarea rows="2" class="kv-ta mono" :value="formatKeyValueLines(m.headers)" @change="setMcpHeaders(m, $event)"></textarea></div>
+                      <div class="field span2"><label>URL</label><input type="text" v-model="m.url" class="mono" placeholder="https://example.com/mcp" /></div>
+                      <div class="field span2"><label>请求头</label><textarea rows="2" class="kv-ta mono" :value="formatKeyValueLines(m.headers)" @change="setMcpHeaders(m, $event)" placeholder="Key: value"></textarea></div>
                     </template>
                     <div class="field"><label>超时（秒）</label><input type="number" min="1" v-model.number="m.timeoutSec" /></div>
                   </div>
                 </div>
-                <div v-if="!settings.mcpServers.length" class="empty-state">未配置 MCP 服务，点击「添加服务」开始。</div>
+                <div v-if="!settings.mcpServers.length" class="empty-state">暂无 MCP 服务</div>
               </div>
-              <p class="meta-line bind-line">状态：<span v-for="s in store.mcp" :key="s.id" class="mono">{{ s.id }}={{ s.status }}<template v-if="s.tools?.length">（{{ s.tools.join(', ') }}）</template>　</span>保存后重启服务或重新打开设置后生效。</p>
+              <p v-if="store.mcp.length" class="meta-line bind-line"><span v-for="s in store.mcp" :key="s.id" class="mono mcp-stat">{{ s.id }}={{ s.status }}</span></p>
             </section>
           </div>
         </div>
 
         <div v-else class="body sub-body">
-          <div class="panel" style="max-width: 680px">
+          <div class="sub-panel" :class="{ 'is-assisted': subpage === 'assisted' }">
             <AssistedConfigPage
               v-if="subpage === 'assisted'" :providers="providers" :initial-provider-id="assistedProviderId"
               @back="closeSubpage" @apply="onAssistedApply"
@@ -1069,12 +1093,11 @@ const FONT_OPTS = [
           </div>
         </div>
 
-        <div v-if="loaded && dirty" class="save-bar">
-          <span class="sb-dot"></span>
-          <span class="sb-text">有未保存的修改</span>
+        <div v-if="loaded && (dirty || (active === 'providers' && !subpage))" class="save-bar">
+          <template v-if="dirty"><span class="sb-dot"></span><span class="sb-text">未保存</span></template>
           <span class="sp"></span>
-          <button class="btn sm sec" type="button" :disabled="saving" @click="load">放弃</button>
-          <button class="btn sm pri" type="button" :disabled="saving" @click="saveAll">{{ saving ? '保存中…' : '保存' }}</button>
+          <button class="btn sm sec" type="button" :disabled="saving" @click="requestClose">取消</button>
+          <button class="btn sm pri" type="button" :disabled="saving || !dirty" @click="saveAll">{{ saving ? '保存中' : '保存' }}</button>
         </div>
       </section>
     </div>
@@ -1083,8 +1106,7 @@ const FONT_OPTS = [
   <ConfirmDialog
     v-if="confirmClose"
     title="放弃未保存的修改？"
-    desc="当前有尚未保存到服务端的设置改动。"
-    confirm-text="放弃修改"
+    confirm-text="放弃"
     cancel-text="继续编辑"
     danger
     @cancel="confirmClose = false"
@@ -1093,7 +1115,7 @@ const FONT_OPTS = [
   <ConfirmDialog
     v-if="confirmRevokeAll"
     title="撤销全部已授权设备？"
-    desc="所有浏览器（包括当前窗口）的访问授权都会失效并断开连接。"
+    desc="当前连接也会断开。"
     confirm-text="全部撤销"
     cancel-text="取消"
     danger
@@ -1129,8 +1151,18 @@ const FONT_OPTS = [
 .st-tab.on { background: var(--color-hover); color: var(--color-text); }
 
 .settings-region { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.region-header { flex: none; display: flex; align-items: center; justify-content: flex-end; height: 52px; padding-right: var(--space-5); }
-.region-crumb { margin-right: auto; padding-left: var(--space-5); font-size: var(--text-xs); color: var(--color-text-muted); }
+.region-header { flex: none; display: flex; align-items: center; height: 46px; padding: 0 var(--space-4) 0 var(--space-5); }
+.region-close { margin-left: auto; flex: none; }
+.sub-back-btn {
+  display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px; flex: none;
+  border: none; border-radius: var(--radius-md); background: transparent;
+  color: var(--color-text-muted); font-size: var(--text-xs); white-space: nowrap; cursor: pointer;
+}
+.sub-back-btn:hover { background: var(--color-hover); color: var(--color-text); }
+.region-crumb { margin-left: 6px; font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--color-text); white-space: nowrap; }
+.sd :deep(.sg-row) { min-height: 42px; padding: 8px 14px; }
+.sd .sec { padding: 12px 0; }
+.sd .sec-title { margin-bottom: 8px; font-size: var(--text-sm); }
 .font-open-row { width: 100%; border: none; background: transparent; text-align: left; cursor: pointer; border-radius: 0; }
 .font-open-row:hover { background: var(--color-hover); }
 .font-row-val { display: inline-flex; align-items: center; gap: 6px; color: var(--color-text-muted); max-width: 60%; }
@@ -1139,29 +1171,39 @@ const FONT_OPTS = [
 .p-level-row { display: flex; align-items: center; gap: 8px; }
 .p-level-name { width: 52px; flex: none; font-size: var(--text-xs); color: var(--color-text-muted); }
 .p-level-row input { flex: 1; min-width: 0; height: 30px; font-size: var(--text-xs); }
-.body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 32px var(--space-6); }
+.body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 24px 20px; }
 .panel { max-width: 680px; width: 100%; margin: 0 auto; }
+.sub-body { padding-top: 2px; }
+.sub-panel { width: 100%; max-width: 600px; margin: 0 auto; }
+.sub-panel.is-assisted { max-width: 520px; }
 .panel-root .sec:first-child { padding-top: 0; }
 
-.panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-4); padding-top: var(--space-1); }
-.panel-title { font-size: var(--text-lg); font-weight: var(--weight-medium); color: var(--color-text); }
-.panel-desc { margin-top: 4px; font-size: var(--text-xs); color: var(--color-text-muted); line-height: var(--leading-normal); max-width: 480px; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: 12px; padding-top: 0; }
+.panel-title { font-size: var(--text-base); font-weight: var(--weight-medium); color: var(--color-text); }
 
 .chg-ok { color: var(--color-text-muted); }
 .unit { font-size: var(--text-xs); }
-.ctl-select { width: 216px; max-width: 100%; height: 32px; font-size: var(--text-xs); }
-.ctl-num { width: 110px; height: 32px; font-size: var(--text-xs); text-align: right; }
-.chk-row { display: flex; align-items: center; gap: var(--space-4); min-height: 34px; }
+.ctl-select { width: 216px; max-width: 100%; height: 30px; font-size: var(--text-xs); }
+.ctl-num { width: 96px; height: 30px; font-size: var(--text-xs); text-align: right; }
+.chk-row { display: flex; align-items: center; gap: var(--space-3); min-height: 30px; }
 
-/* 模型服务 */
-.prov-list { display: flex; flex-direction: column; gap: var(--space-3); }
-.prov-head { display: flex; align-items: center; gap: var(--space-2); padding: 12px var(--space-4); flex-wrap: wrap; }
+.prov-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.prov-tab {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 220px; padding: 0 10px;
+  border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-full);
+  background: transparent; color: var(--color-text-muted); cursor: pointer;
+}
+.prov-tab:hover { background: var(--color-hover); color: var(--color-text); }
+.prov-tab.on { background: var(--color-accent-soft); border-color: var(--color-accent-bd); color: var(--color-accent); }
+.prov-tab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.prov-tab-count { font-size: var(--text-2xs); color: var(--color-text-faint); font-variant-numeric: tabular-nums; }
+.prov-list { display: flex; flex-direction: column; }
+.prov-head { display: flex; align-items: center; gap: var(--space-2); padding: 9px 14px; }
 .prov-title { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--color-text); }
-.prov-model { font-size: var(--text-xs); color: var(--color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prov-edit {
   border-top: var(--p-hairline) solid var(--color-line);
-  padding: var(--space-3) var(--space-4) var(--space-4);
-  display: flex; flex-direction: column; gap: var(--space-3);
+  padding: 12px 14px 14px;
+  display: flex; flex-direction: column; gap: 14px;
   background: var(--color-surface);
 }
 .probe-box {
