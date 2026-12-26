@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { store, sessionTree, findProfile, toast } from '../store'
+import { store, sessionTree, toast } from '../store'
 import {
   openSession, startNewSession, retireSession, restoreSession, deleteSession,
-  renameSession, selectProject, setProfile, openSettings,
+  renameSession, selectProject,
 } from '../actions'
 import { api } from '../api'
 import { sessionTitle, fmtRelative } from '../utils'
@@ -27,7 +27,6 @@ const searchEl = ref<HTMLInputElement | null>(null)
 const kbId = ref('')
 const collapsedProjects = reactive<Record<string, boolean>>({})
 
-const prof = computed(() => findProfile(store.profileId))
 const archivedCount = computed(() => store.allSessions.filter(s => !!s.retiredAt && !s.parentSession).length)
 
 function togglePop(id: string, e?: Event) {
@@ -55,10 +54,6 @@ const THEMES: Array<{ id: ColorScheme; label: string; icon: string }> = [
 ]
 function pickTheme(id: ColorScheme) { applyScheme(id); openPop.value = '' }
 
-function onPickProfile(id: string) {
-  setProfile(id)
-  openPop.value = ''
-}
 
 // ---------- 会话与项目分组（归档会话移入「已归档会话」面板） ----------
 interface SideItem {
@@ -483,28 +478,10 @@ onUnmounted(() => {
     </div>
 
     <div class="side-footer" @click.stop>
-      <div class="prof-wrap pop-pos">
-        <button class="prof-trigger" :class="{ open: openPop === 'profile' }" type="button"
-                :title="(store.wsState === 'open' ? '实时已连接 · ' : '实时连接状态：' + store.wsState + ' · ') + '新建会话默认工作模式'"
-                @click="togglePop('profile')">
-          <StatusDot v-if="store.wsState !== 'open'" :status="store.wsState === 'revoked' ? 'error' : 'warn'" size="sm" />
-          <Icon v-else name="sliders" size="sm" class="pf-ic" />
-          <span class="pf-name">{{ prof?.name || '选择工作模式' }}</span>
-          <Icon name="chevron-up" size="xs" class="pf-cv" />
-        </button>
-        <div v-if="openPop === 'profile'" class="menu up left prof-menu">
-          <div class="menu-title">新会话默认工作模式</div>
-          <button v-for="p in store.profiles" :key="p.id" type="button" class="menu-item" :class="{ sel: store.profileId === p.id }" @click="onPickProfile(p.id)">
-            <Icon class="mi-check" name="check" size="sm" />
-            <span class="mi-main"><span class="mi-name">{{ p.name }}</span><span class="mi-sub">{{ p.providerId || '未指定服务' }} · {{ p.tools.length }} 个工具</span></span>
-          </button>
-          <div v-if="!store.profiles.length" class="menu-empty">暂无工作模式，请先在设置中创建</div>
-          <div class="menu-sep"></div>
-          <button type="button" class="menu-item" @click="openPop = ''; openSettings('profiles')">
-            <Icon class="mi-icon" name="settings" size="sm" /><span>管理工作模式</span>
-          </button>
-        </div>
-      </div>
+      <span v-if="store.wsState !== 'open'" class="side-conn" :title="'实时连接：' + store.wsState">
+        <StatusDot :status="store.wsState === 'revoked' ? 'error' : 'warn'" size="sm" />
+      </span>
+      <span class="side-spacer"></span>
 
       <div class="pop-pos">
         <button class="icon-btn" :class="{ on: openPop === 'theme' }" type="button" :title="'外观：' + schemeLabel(colorScheme)" @click="togglePop('theme')">
@@ -743,17 +720,8 @@ onUnmounted(() => {
   flex: none; display: flex; align-items: center; gap: var(--space-1);
   padding: var(--space-2); min-height: 48px; border-top: var(--p-hairline) solid var(--color-line);
 }
-.prof-wrap { flex: 1; min-width: 0; }
-.prof-trigger {
-  display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: 32px;
-  padding: 0 var(--space-2); border: none; border-radius: var(--radius-sm); background: transparent;
-  color: var(--color-text-muted); font-size: var(--text-xs); cursor: pointer; text-align: left;
-}
-.prof-trigger:hover, .prof-trigger.open { background: var(--color-hover); color: var(--color-text); }
-.pf-ic { color: var(--color-text-faint); flex: none; }
-.pf-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text); }
-.pf-cv { color: var(--color-text-faint); flex: none; }
-.prof-menu { width: 250px; max-width: calc(100vw - 32px); }
+.side-spacer { flex: 1; min-width: 0; }
+.side-conn { display: inline-flex; align-items: center; padding: 0 6px; }
 
 .ctx-menu { width: 228px; min-width: 0; }
 .ctx-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }

@@ -256,6 +256,7 @@ export class Store {
     const metaObj: Record<string, unknown> = {}
     if (item.providerIdOverride) metaObj.providerIdOverride = item.providerIdOverride
     if (item.modelOverride) metaObj.modelOverride = item.modelOverride
+    if (item.thinkingOverride) metaObj.thinkingOverride = item.thinkingOverride
     if (item.contextRefs?.length) metaObj.contextRefs = item.contextRefs
     const meta = Object.keys(metaObj).length ? JSON.stringify(metaObj) : null
     this.db.query('INSERT INTO queue(id,project_id,session_id,text,mode,created_at,ord,attachments,meta) VALUES(?,?,?,?,?,?,?,?,?)')
@@ -469,6 +470,7 @@ export class Store {
         const meta = JSON.parse(r.meta)
         if (typeof meta?.providerIdOverride === 'string') item.providerIdOverride = meta.providerIdOverride
         if (typeof meta?.modelOverride === 'string') item.modelOverride = meta.modelOverride
+        if (typeof meta?.thinkingOverride === 'string' && ['off', 'low', 'medium', 'high', 'max'].includes(meta.thinkingOverride)) item.thinkingOverride = meta.thinkingOverride as QueueItem['thinkingOverride']
         if (Array.isArray(meta?.contextRefs) && meta.contextRefs.every((x: unknown) => typeof x === 'string')) {
           item.contextRefs = meta.contextRefs
         }
@@ -485,6 +487,7 @@ export class Store {
       const metaObj: Record<string, unknown> = {}
       if (providerIdOverride) metaObj.providerIdOverride = providerIdOverride
       if (prev?.modelOverride) metaObj.modelOverride = prev.modelOverride
+      if (prev?.thinkingOverride) metaObj.thinkingOverride = prev.thinkingOverride
       if (prev?.contextRefs?.length) metaObj.contextRefs = prev.contextRefs
       this.db.query('UPDATE queue SET mode=?, meta=? WHERE id=?').run(mode, Object.keys(metaObj).length ? JSON.stringify(metaObj) : null, id)
     } else {

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { QuestionListSchema } from './tools.js'
+import { ThinkingLevel } from './config.js'
 
 export const SCHEMA_VERSION = 1
 
@@ -295,6 +296,7 @@ export const QueueItem = z.object({
   attachments: z.array(UserAttachment).optional(),
   providerIdOverride: z.string().optional(),
   modelOverride: z.string().optional(),
+  thinkingOverride: ThinkingLevel.optional(),
   contextRefs: z.array(z.string()).optional(),
 })
 export type QueueItem = z.infer<typeof QueueItem>

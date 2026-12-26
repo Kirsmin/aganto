@@ -1,6 +1,6 @@
 // RunLoop：主循环（无步数上限）+ 环境上下文 + 注入排空。
 import * as os from 'node:os'
-import { newId, type NewEvent, type UserAttachment, type WorkProfile } from '@aganto/schema'
+import { newId, type NewEvent, type UserAttachment, type WorkProfile, type ThinkingLevel } from '@aganto/schema'
 import { renderContext } from '@aganto/core'
 import { discoverSkills, formatSkillsIndex } from '@aganto/tools'
 import { buildRequestBody, inlineBlobImages, streamChat } from './llm.js'
@@ -107,7 +107,7 @@ export class RunLoop {
   }
 
   // ---------- 主循环 ----------
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
     const host = this.host
     const rt = host.runtime(sessionId)
     if (rt.header.retiredAt || host.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
@@ -115,7 +115,7 @@ export class RunLoop {
     const attachments = this.prepareAttachments(opts.attachments)
     const runId = newId('run')
     const profile = host.profileFor(sessionId)
-    const provider = host.resolveSessionProvider(sessionId, { providerIdOverride: opts.providerIdOverride, modelOverride: opts.modelOverride })
+    const provider = host.resolveSessionProvider(sessionId, { providerIdOverride: opts.providerIdOverride, modelOverride: opts.modelOverride, thinkingOverride: opts.thinkingOverride })
     if (provider) {
       rt.lastProvider = provider
       host.recordSessionModel(sessionId, provider.id, provider.model)

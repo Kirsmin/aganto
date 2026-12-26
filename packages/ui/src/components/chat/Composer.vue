@@ -4,15 +4,15 @@ import { store, toast, draftCache, draftAttachmentsCache, planModeActive, pendin
 import { api, type FsSuggestItem } from '../../api'
 import {
   createSession, setPermission, startNewSession, retireSession, restoreSession, refreshContextEstimate,
-  setProfile, setSessionProfile, togglePlanMode, openSettings, forkLatestSession, undoLatestRun, setModelSelection,
+  setProfile, setSessionProfile, togglePlanMode, openSettings, forkLatestSession, undoLatestRun, setModelSelection, setThinkingLevel,
 } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
-import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, permissionLabel } from '../../utils'
+import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, permissionLabel } from '../../utils'
 import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
 import { mentionTokenAt, insertMentionAt } from '../../mention'
 import { loadInputHistory, appendInputHistory, createHistoryBrowser } from '../../inputHistory'
-import { providerModels, type UserAttachment } from '@aganto/schema'
-import { listModelOptions, resolveEffectiveModelSelection } from '../../modelOptions'
+import { providerModels, type UserAttachment, type ThinkingLevel } from '@aganto/schema'
+import { listModelOptions, resolveEffectiveModelSelection, resolveEffectiveThinkingLevel } from '../../modelOptions'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
 import Spinner from '../ui/Spinner.vue'
@@ -71,11 +71,25 @@ async function pickProfile(id: string) {
   if (store.sessionId) await setSessionProfile(id)
   else setProfile(id)
 }
-const modelLabel = computed(() => curModelSel.value?.model || '选择模型')
+const modelLabel = computed(() => {
+  const sel = curModelSel.value
+  if (!sel) return '选择模型'
+  const p = store.providers.find(x => x.id === sel.providerId)
+  const entry = p ? providerModels(p).find(m => m.model === sel.model) : undefined
+  return entry?.label?.trim() || sel.model
+})
+const THINKING_SHORT: Record<ThinkingLevel, string> = { off: 'Off', low: 'Low', medium: 'Medium', high: 'High', max: 'Max' }
+const curThinkingLevel = computed<ThinkingLevel>(() => resolveEffectiveThinkingLevel(
+  store.providers,
+  curModelSel.value,
+  store.thinkingBySession[store.sessionId || ''] ?? null,
+))
+const thinkingBadge = computed(() => curThinkingLevel.value === 'off' ? '' : THINKING_SHORT[curThinkingLevel.value])
 function pickModel(providerId: string, model: string) {
   setModelSelection({ providerId, model })
   closeMenus()
 }
+function pickThinking(level: ThinkingLevel) { setThinkingLevel(level) }
 const permIcon = computed(() => store.permission === 'manual' ? 'shield' : store.permission === 'full' ? 'zap' : 'shield-check')
 const permissionLabelShort = computed(() => permissionLabel(store.permission))
 
@@ -86,21 +100,26 @@ async function togglePlan() {
 }
 
 const placeholder = computed(() => {
-  if (isRetired.value) return '该会话已归档'
+  if (isRetired.value) return '会话已归档'
   if (awaitingApproval.value) {
-    if (pendingPlan.value) return '等待你确认计划（可点击卡片按钮同意或退回）…'
-    if (pendingQuestion.value) return '等待你回答问题…'
-    return '等待操作确认中，可继续输入（消息将排队）…'
+    if (pendingPlan.value) return '等待确认计划…'
+    if (pendingQuestion.value) return '等待回答问题…'
+    return '等待确认，可继续输入…'
   }
   if (running.value) {
-    if (mode.value === 'insert') return '运行中，消息将在当前步骤结束后插入…'
-    if (mode.value === 'abort-insert') return '运行中，发送将中断当前任务…'
-    return '运行中，消息将加入发送队列…'
+    if (mode.value === 'insert') return '当前步骤后插入…'
+    if (mode.value === 'abort-insert') return '发送将中断当前任务…'
+    return '消息将加入队列…'
   }
-  return '输入消息，输入 / 查看命令'
+  return '输入消息，/ 查看命令'
 })
 type MenuKind = '' | 'add' | 'perm' | 'model' | 'profile' | 'stop'
 const openMenu = ref<MenuKind>('')
+const menuProviderId = ref('')
+const menuModelOptions = computed(() => modelOptions.value.filter(o => !menuProviderId.value || o.providerId === menuProviderId.value))
+watch(openMenu, (m) => {
+  if (m === 'model') menuProviderId.value = curModelSel.value?.providerId || store.providers[0]?.id || ''
+})
 function toggleMenu(m: MenuKind) { openMenu.value = openMenu.value === m ? '' : m }
 function closeMenus() { openMenu.value = '' }
 function onDocClick() { closeMenus(); closeMention() }
@@ -342,6 +361,7 @@ async function send(forceMode?: 'queue' | 'insert' | 'abort-insert') {
     const r = await api.run({
       sessionId: store.sessionId, text: t, mode: usedMode,
       ...(sel ? { providerIdOverride: sel.providerId, model: sel.model } : {}),
+      thinking: curThinkingLevel.value,
       ...(wireAtts.length ? { attachments: wireAtts } : {}),
       ...(refs.length ? { contextRefs: refs } : {}),
     })
@@ -428,6 +448,8 @@ watch(() => store.sessionId, (newId, oldId) => {
   if (newId && !oldId) {
     const draftSel = store.modelSelectionBySession['']
     if (draftSel && !store.modelSelectionBySession[newId]) setModelSelection(draftSel, newId)
+    const draftThinking = store.thinkingBySession['']
+    if (draftThinking && !store.thinkingBySession[newId]) setThinkingLevel(draftThinking, newId)
   }
   clearAttachments()
   clearMentionRefs()
@@ -549,16 +571,21 @@ async function doInterrupt(level: 'soft' | 'hard') {
 async function stopAndSendDraft() {
   const t = draft.value.trim()
   if (!t || !store.sessionId) return
+  const sel = curModelSel.value
   try {
-    await api.interrupt({ sessionId: store.sessionId, level: 'hard', text: t })
+    await api.interrupt({
+      sessionId: store.sessionId, level: 'hard', text: t,
+      ...(sel ? { providerIdOverride: sel.providerId, model: sel.model } : {}),
+      thinking: curThinkingLevel.value,
+    })
     draft.value = ''
     clearAttachments()
     clearMentionRefs()
     closeMenus()
     store.stopArmed = false
     autosize()
-    toast('已停止并发送输入内容')
-  } catch (e: any) { toast('停止并发送失败：' + e.message, true) }
+    toast('已发送')
+  } catch (e: any) { toast('发送失败：' + e.message, true) }
 }
 
 const ctxWindow = computed(() => {
@@ -571,8 +598,8 @@ const ctxWindow = computed(() => {
 })
 const ctxWindowPct = computed(() => ctxWindow.value ? Math.min(100, store.ctxTokens / ctxWindow.value * 100) : 0)
 const ctxTitle = computed(() => {
-  const base = `上下文 ≈${Math.round(store.ctxTokens)} Token`
-  return ctxWindow.value ? `${base} / ${Math.round(ctxWindow.value / 1000)}k（${ctxWindowPct.value.toFixed(1)}%）· 点击裁切上下文` : `${base} · 点击裁切上下文`
+  const base = `≈${Math.round(store.ctxTokens)} Token`
+  return ctxWindow.value ? `${base} / ${Math.round(ctxWindow.value / 1000)}k（${ctxWindowPct.value.toFixed(1)}%）` : base
 })
 
 function closeArchExp() { openArchExp.value = false }
@@ -593,19 +620,18 @@ onUnmounted(() => {
 <template>
   <div v-if="isRetired" class="archived-bar" @click.stop>
     <Icon name="archive" size="sm" />
-    <span class="ab-text">该会话已归档，仅可查看历史</span>
+    <span class="ab-text">已归档</span>
     <span class="sp"></span>
     <div class="pop-pos">
       <button class="btn sm sec ab-exp" type="button" @click="openArchExp = !openArchExp">
         <Icon name="download" size="sm" />导出
       </button>
       <div v-if="openArchExp" class="menu up right ab-exp-menu" @click.stop>
-        <div class="menu-title">导出会话文件</div>
         <button type="button" class="menu-item" @click="exportArchived('json')">JSON</button>
         <button type="button" class="menu-item" @click="exportArchived('markdown')">Markdown</button>
       </div>
     </div>
-    <button class="btn sm pri ab-restore" type="button" @click="store.sessionId && restoreSession(store.sessionId)">恢复会话</button>
+    <button class="btn sm pri ab-restore" type="button" @click="store.sessionId && restoreSession(store.sessionId)">恢复</button>
     <button class="btn sm sec" type="button" @click="startNewSession()">新建会话</button>
   </div>
 
@@ -620,11 +646,33 @@ onUnmounted(() => {
     @drop.prevent="onDrop"
   >
     <div v-if="dragActive" class="drop-hint" aria-hidden="true">松开鼠标添加附件</div>
-    <div v-if="planOn" class="plan-active-note">
-      <Icon name="layers" size="sm" />
-      <span>计划模式已开启：AI 先只读调研并用 present_plan 呈递计划，经你同意后才会执行变更</span>
-      <span class="sp"></span>
-      <button class="lnk muted" type="button" @click="togglePlan">关闭</button>
+    <div class="composer-context-bar">
+      <div class="pop-pos profile-wrap">
+        <button
+          class="profile-pill" :class="{ open: openMenu === 'profile' }" type="button"
+          :data-current-profile="activeProfileId" :data-profile-name="curProfile?.name || ''"
+          title="工作模式" @click="toggleMenu('profile')"
+        >
+          <Icon name="layers" size="sm" class="pf-ic" />
+          <span class="pf-label">{{ curProfile?.name || '工作模式' }}</span>
+          <Icon class="cv" name="chevron-down" size="sm" />
+        </button>
+        <div v-if="openMenu === 'profile'" class="menu down left prof-menu" @click.stop>
+          <button
+            v-for="p in store.profiles" :key="p.id" type="button" class="menu-item"
+            :class="{ sel: activeProfileId === p.id }" :data-profile-id="p.id"
+            :disabled="profileSwitchLocked" @click="pickProfile(p.id)"
+          >
+            <Icon class="mi-check" name="check" size="sm" />
+            <span class="mi-name">{{ p.name }}</span>
+          </button>
+          <div v-if="profileSwitchLocked" class="menu-empty">运行中不可切换</div>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" @click="closeMenus(); openSettings('profiles')">
+            <Icon class="mi-icon" name="settings" size="sm" /><span>工作模式设置</span>
+          </button>
+        </div>
+      </div>
     </div>
     <div class="composer-card" :class="{ 'has-media': attachments.length }">
       <!-- 斜杠补全菜单（Kimi §8.3） -->
@@ -634,7 +682,7 @@ onUnmounted(() => {
                   role="option" :aria-selected="i === slashIdx" :data-cmd-id="c.id" @mousedown.prevent="runSlash(c)" @mouseenter="slashIdx = i">
             <span class="slash-icon"><Icon :name="c.icon" size="sm" /></span>
             <span class="slash-name">/{{ c.id }}</span>
-            <span class="slash-desc">{{ c.title }} · {{ c.hint }}</span>
+            <span class="slash-desc">{{ c.title }}</span>
           </button>
           <div v-if="!slashItems.length" class="slash-empty">无匹配命令</div>
         </div>
@@ -709,15 +757,14 @@ onUnmounted(() => {
             </button>
             <div v-if="openMenu === 'add'" class="menu up left add-menu" @click.stop>
               <button class="menu-item" type="button" @click="openFilePicker">
-                <Icon class="mi-icon" name="paperclip" size="sm" />
-                <span class="mi-main"><span class="mi-name">添加文件或图片</span><span class="mi-sub">也可直接拖入或粘贴到输入框</span></span>
+                <Icon class="mi-icon" name="paperclip" size="sm" /><span class="mi-name">文件或图片</span>
               </button>
               <div class="menu-sep"></div>
-              <div class="menu-title">运行中发送消息时</div>
+              <div class="menu-title">运行中发送</div>
               <button v-for="o in MESSAGE_MODE_OPTIONS" :key="o.id" type="button" class="menu-item" :class="{ sel: mode === o.id }"
-                      @click="mode = o.id as any; closeMenus()">
+                      :data-mode="o.id" @click="mode = o.id as any; closeMenus()">
                 <Icon class="mi-check" name="check" size="sm" />
-                <span class="mi-main"><span class="mi-name">{{ o.short }}</span><span class="mi-desc">{{ o.desc }}</span></span>
+                <span class="mi-name">{{ o.short }}</span>
               </button>
             </div>
           </div>
@@ -727,42 +774,11 @@ onUnmounted(() => {
               <Icon :name="permIcon" size="md" class="perm-ic" />
               <span class="perm-label">{{ permissionLabelShort }}</span>
             </button>
-            <div v-if="openMenu === 'perm'" class="menu up left" style="width:300px" @click.stop>
-              <div class="menu-title">执行操作时的确认方式（当前项目）</div>
+            <div v-if="openMenu === 'perm'" class="menu up left" style="width:220px" @click.stop>
               <button v-for="m in PERMISSION_OPTIONS" :key="m.id" type="button" class="menu-item" :class="{ sel: m.id === store.permission }" @click="pickPermission(m.id)">
                 <Icon class="mi-check" name="check" size="sm" />
                 <span class="mi-icon"><Icon :name="m.id === 'manual' ? 'shield' : m.id === 'full' ? 'zap' : 'shield-check'" size="sm" /></span>
-                <span class="mi-main"><span class="mi-name">{{ m.label }}</span><span class="mi-desc">{{ m.desc }}</span></span>
-              </button>
-            </div>
-          </div>
-
-          <div class="pop-pos profile-wrap">
-            <button
-              class="profile-pill" :class="{ open: openMenu === 'profile' }" type="button"
-              :data-current-profile="activeProfileId" :data-profile-name="curProfile?.name || ''"
-              title="工作模式（草稿默认模式 / 空闲会话模式）" @click="toggleMenu('profile')"
-            >
-              <span class="pf-label">{{ curProfile?.name || '工作模式' }}</span>
-              <Icon class="cv" name="chevron-down" size="sm" />
-            </button>
-            <div v-if="openMenu === 'profile'" class="menu up left prof-menu" @click.stop>
-              <div class="menu-title">{{ store.sessionId ? '当前会话工作模式（空闲时切换）' : '新会话工作模式' }}</div>
-              <button
-                v-for="p in store.profiles" :key="p.id" type="button" class="menu-item"
-                :class="{ sel: activeProfileId === p.id }" :data-profile-id="p.id"
-                :disabled="profileSwitchLocked" @click="pickProfile(p.id)"
-              >
-                <Icon class="mi-check" name="check" size="sm" />
-                <span class="mi-main">
-                  <span class="mi-name">{{ p.name }}</span>
-                  <span class="mi-sub">{{ p.tools.length }} 个工具</span>
-                </span>
-              </button>
-              <div v-if="profileSwitchLocked" class="menu-empty">运行中或待确认时不可切换工作模式</div>
-              <div class="menu-sep"></div>
-              <button type="button" class="menu-item" @click="closeMenus(); openSettings('profiles')">
-                <Icon class="mi-icon" name="settings" size="sm" /><span>管理工作模式</span>
+                <span class="mi-name">{{ m.label }}</span>
               </button>
             </div>
           </div>
@@ -770,7 +786,7 @@ onUnmounted(() => {
           <button
             class="plan-pill" :class="{ on: planOn }" type="button" data-testid="plan-mode-toggle"
             :aria-pressed="planOn" :disabled="isRetired"
-            title="计划模式：先只读调研并调用 present_plan 呈递计划，经你同意后执行（快捷键 Shift+Tab）"
+            title="计划模式（Shift+Tab）"
             @click="togglePlan"
           >
             <Icon name="layers" size="sm" class="pl-ic" />
@@ -779,26 +795,48 @@ onUnmounted(() => {
         </div>
 
         <div class="toolbar-right">
-          <button class="model-pill" :class="{ open: openMenu === 'model' }" type="button" title="本次发送使用的模型" data-testid="model-select-pill" @click="toggleMenu('model')">
-            <span class="mp-name">{{ modelLabel }}</span>
-            <Icon class="cv" name="chevron-down" size="sm" />
-          </button>
-          <div v-if="openMenu === 'model'" class="menu up right model-menu" style="width:270px" @click.stop>
-            <div class="menu-title">本次发送使用的模型</div>
-            <div class="model-menu-scroll">
-              <button v-for="opt in modelOptions" :key="opt.key" type="button" class="menu-item"
-                :class="{ sel: curModelSel?.providerId === opt.providerId && curModelSel?.model === opt.model }"
-                :data-provider-id="opt.providerId" :data-model="opt.model"
-                @click="pickModel(opt.providerId, opt.model)">
-                <Icon class="mi-check" name="check" size="sm" />
-                <span class="mi-main"><span class="mi-name">{{ opt.model }}</span><span class="mi-sub">{{ opt.providerId }}</span></span>
-              </button>
-              <div v-if="!modelOptions.length" class="menu-empty">暂无可用模型，请先在设置中添加模型服务</div>
-            </div>
-            <div class="menu-sep"></div>
-            <button type="button" class="menu-item" @click="closeMenus(); openSettings('providers')">
-              <Icon class="mi-icon" name="settings" size="sm" /><span>管理模型服务</span>
+          <div class="pop-pos model-pop">
+            <button
+              class="model-pill" :class="{ open: openMenu === 'model' }" type="button" title="模型与思考档位"
+              data-testid="model-select-pill" :data-provider-id="curModelSel?.providerId || ''"
+              :data-model="curModelSel?.model || ''" :data-thinking="curThinkingLevel" @click="toggleMenu('model')"
+            >
+              <span class="mp-name">{{ modelLabel }}</span>
+              <span v-if="thinkingBadge" class="mp-thinking">· {{ thinkingBadge }}</span>
+              <Icon class="cv" name="chevron-down" size="sm" />
             </button>
+            <div v-if="openMenu === 'model'" class="menu up right model-menu" style="width:280px" @click.stop>
+              <div class="mm-provider-row">
+                <select v-model="menuProviderId" class="mm-provider-select" aria-label="提供商" data-testid="model-provider-select">
+                  <option v-for="p in store.providers" :key="p.id" :value="p.id">{{ p.id }}</option>
+                </select>
+              </div>
+              <div class="model-menu-scroll">
+                <button v-for="opt in menuModelOptions" :key="opt.key" type="button" class="menu-item model-option"
+                  :class="{ sel: curModelSel?.providerId === opt.providerId && curModelSel?.model === opt.model }"
+                  :data-provider-id="opt.providerId" :data-model="opt.model"
+                  @click="pickModel(opt.providerId, opt.model)">
+                  <Icon class="mi-check" name="check" size="sm" />
+                  <span class="mm-model-name" :title="opt.model">{{ opt.label }}</span>
+                </button>
+                <div v-if="!menuModelOptions.length" class="menu-empty">暂无模型</div>
+              </div>
+              <div class="menu-sep"></div>
+              <div class="mm-thinking-block">
+                <span class="mm-thinking-title">思考档位</span>
+                <div class="mm-thinking-row">
+                  <button
+                    v-for="o in THINKING_OPTIONS" :key="o.id" type="button" class="mm-th-btn"
+                    :class="{ on: curThinkingLevel === o.id }" :data-thinking="o.id"
+                    :data-testid="'thinking-' + o.id" @click.stop="pickThinking(o.id as ThinkingLevel)"
+                  >{{ o.label }}</button>
+                </div>
+              </div>
+              <div class="menu-sep"></div>
+              <button type="button" class="menu-item" @click="closeMenus(); openSettings('providers')">
+                <Icon class="mi-icon" name="settings" size="sm" /><span>管理模型服务</span>
+              </button>
+            </div>
           </div>
 
           <button v-if="store.sessionId" class="ctx-btn" type="button" :title="ctxTitle" @click="store.modal = 'context'">
@@ -806,30 +844,30 @@ onUnmounted(() => {
           </button>
 
           <div v-if="running" class="stop-wrap">
-            <button class="stop" :class="{ 'is-armed': store.stopArmed }" type="button" :title="store.stopArmed ? '再点一次立即中断' : '停止（Esc）'" @click="doInterrupt('hard')">
+            <button class="stop" :class="{ 'is-armed': store.stopArmed }" type="button" :title="store.stopArmed ? '再次点击立即中断' : '停止（Esc）'" @click="doInterrupt('hard')">
               <span v-if="store.stopArmed" class="stop-esc">ESC</span>
               <Icon v-else name="stop" size="md" />
             </button>
-            <button class="stop-caret" type="button" title="更多停止方式" @click="toggleMenu('stop')">
+            <button class="stop-caret" type="button" title="停止方式" @click="toggleMenu('stop')">
               <Icon name="chevron-up" size="xs" />
             </button>
-            <div v-if="openMenu === 'stop'" class="menu up right stop-menu" style="width:260px" @click.stop>
+            <div v-if="openMenu === 'stop'" class="menu up right stop-menu" style="width:200px" @click.stop>
               <button class="menu-item" type="button" @click="doInterrupt('soft')">
                 <span class="mi-icon"><Icon name="clock" size="sm" /></span>
-                <span class="mi-main"><span class="mi-name">完成后停止</span><span class="mi-sub">等待当前工具调用完成后停止</span></span>
+                <span class="mi-name">完成后停止</span>
               </button>
               <button class="menu-item" type="button" @click="doInterrupt('hard')">
                 <span class="mi-icon"><Icon name="power" size="sm" /></span>
-                <span class="mi-main"><span class="mi-name">立即停止</span><span class="mi-sub">立即中止请求并结束进程</span></span>
+                <span class="mi-name">立即停止</span>
               </button>
               <button v-if="draft.trim()" class="menu-item stop-send-draft" type="button" @click="stopAndSendDraft">
                 <span class="mi-icon"><Icon name="send" size="sm" /></span>
-                <span class="mi-main"><span class="mi-name">停止并发送输入内容</span><span class="mi-sub">中止当前任务，接着发送输入框中的文字</span></span>
+                <span class="mi-name">停止并发送</span>
               </button>
             </div>
           </div>
 
-          <button class="send" type="button" :disabled="!canSend" :title="running ? '发送（加入队列 / 按所选方式处理）' : '发送（Enter）'" @click="send()">
+          <button class="send" type="button" :disabled="!canSend" :title="running ? '发送' : '发送（Enter）'" @click="send()">
             <Icon name="arrow-up" size="md" />
           </button>
         </div>
@@ -843,13 +881,10 @@ onUnmounted(() => {
 .composer { position: relative; width: 100%; }
 .composer.drag-over { background: transparent; }
 
-.plan-active-note {
-  display: flex; align-items: center; gap: var(--space-2);
-  margin: 0 0 var(--space-2); padding: 5px 12px; border-radius: var(--radius-lg);
-  background: var(--color-accent-soft); color: var(--color-text-muted); font-size: var(--text-xs);
+.composer-context-bar {
+  position: relative; z-index: 4; display: flex; align-items: center; gap: 6px;
+  min-height: 28px; margin: 0 0 6px; padding: 0 2px;
 }
-.plan-active-note :deep(.kw-icon) { color: var(--color-accent); flex: none; }
-.plan-active-note .sp { flex: 1; }
 
 .composer-card {
   --composer-control-size: 32px;
@@ -940,10 +975,12 @@ onUnmounted(() => {
 .perm-ic { flex: none; }
 .perm-label { flex: none; white-space: nowrap; line-height: 1.2; }
 
-.profile-pill { max-width: 120px; }
+.profile-pill { max-width: 160px; background: var(--color-fill-1); }
+.profile-pill:hover { background: var(--color-hover); }
+.profile-pill .pf-ic { color: var(--color-text-muted); flex: none; }
 .pf-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .profile-pill .cv, .model-pill .cv { color: var(--color-text-faint); flex: none; }
-.prof-menu { width: 270px; max-width: calc(100vw - 32px); }
+.prof-menu { width: 210px; max-width: calc(100vw - 32px); z-index: var(--z-dropdown); }
 
 .plan-pill { color: var(--color-text-muted); }
 .plan-pill .pl-ic { color: var(--color-text-faint); flex: none; }
@@ -951,8 +988,22 @@ onUnmounted(() => {
 .plan-pill.on .pl-ic { color: var(--color-accent); }
 .plan-pill:disabled { opacity: 0.5; cursor: not-allowed; }
 
-.model-pill { max-width: 180px; }
+.model-pop { position: relative; display: inline-flex; min-width: 0; }
+.model-pill { max-width: min(260px, 48vw); }
 .mp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-thinking { flex: none; color: var(--color-accent); font-weight: var(--weight-medium); }
+.model-menu { z-index: var(--z-dropdown); }
+.model-menu-scroll { max-height: 236px; overflow-y: auto; }
+.model-option { min-height: 30px; padding-top: 5px; padding-bottom: 5px; }
+.mm-model-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mm-provider-row { padding: 2px 4px 4px; }
+.mm-provider-select { width: 100%; height: 28px; padding: 0 8px; font-size: var(--text-xs); border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-sm); background: var(--color-surface); }
+.mm-thinking-block { display: flex; flex-direction: column; gap: 5px; padding: 2px 6px 4px; }
+.mm-thinking-title { font-size: var(--text-xs); color: var(--color-text-muted); }
+.mm-thinking-row { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
+.mm-th-btn { height: 26px; padding: 0 2px; border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-sm); background: transparent; color: var(--color-text-muted); font-size: var(--text-xs); cursor: pointer; }
+.mm-th-btn:hover { background: var(--color-hover); color: var(--color-text); }
+.mm-th-btn.on { background: var(--color-accent-soft); border-color: var(--color-accent-bd); color: var(--color-accent); }
 
 .ctx-btn {
   display: inline-flex; align-items: center; justify-content: center;
@@ -1049,10 +1100,7 @@ onUnmounted(() => {
   .composer-card, .composer-card::after { border-radius: var(--radius-xl); }
   .perm-pill { padding: 0 var(--space-2); }
   .perm-pill > span { display: none; }
-  .model-pill { max-width: 110px; }
-  .profile-pill { max-width: 84px; }
+  .model-pill { max-width: 170px; }
+  .profile-pill { max-width: 140px; }
 }
-</style>
-<style scoped>
-.model-menu-scroll { max-height: 300px; overflow-y: auto; }
 </style>

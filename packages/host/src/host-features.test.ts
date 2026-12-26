@@ -168,3 +168,43 @@ describe('PATCH 会话工作模式/目录与上下文接口口径', () => {
     expect(r.body.compactedCount).toBeGreaterThanOrEqual(3)
   }, 15000)
 })
+
+describe('思考档位运行覆盖', () => {
+  test('/api/run 的 thinking 覆盖作用于立即运行与持久化队列项，未指定时沿用模型/服务默认', async () => {
+    const { host, http, mock } = await setup((body) => {
+      const lastUser = [...body.messages].reverse().find((m: any) => m.role === 'user')?.content || ''
+      return { content: 'ok', delayMs: String(lastUser).includes('THINK_SLOW_FIRST') ? 200 : 0 }
+    })
+    const p = host.config.providers[0]
+    host.config.saveProviders([{
+      ...p, thinking: 'high',
+      thinkingLevels: {
+        off: { enable_thinking: false },
+        low: { reasoning_effort: 'low' },
+        high: { reasoning_effort: 'high' },
+      },
+    }])
+
+    const r1 = await http('/api/run', 'POST', { sessionId: 's1', text: 'THINK_SLOW_FIRST', mode: 'queue', thinking: 'off' })
+    expect(r1.status).toBe(200)
+    const r2 = await http('/api/run', 'POST', { sessionId: 's1', text: 'THINK_QUEUED_SECOND', mode: 'queue', thinking: 'low' })
+    expect(r2.status).toBe(200)
+    expect(r2.body.queued).toBeTruthy()
+    expect(host.store.queueGet(r2.body.queued.id)?.thinkingOverride).toBe('low')
+
+    await waitFor(() => host.projection('s1').runs.filter((r) => r.finishedSeq !== undefined).length >= 2 && host.store.queueList('p1').length === 0, 10000)
+    const r3 = await http('/api/run', 'POST', { sessionId: 's1', text: 'THINK_DEFAULT_THIRD', mode: 'queue' })
+    expect(r3.status).toBe(200)
+    await waitFor(() => host.projection('s1').runs.filter((r) => r.finishedSeq !== undefined).length >= 3, 10000)
+
+    const lastUserText = (b: any) => String([...(b.messages || [])].reverse().find((m: any) => m.role === 'user')?.content || '')
+    const streamBodies = mock.requests.filter((b) => b.stream === true)
+    const b1 = streamBodies.find((b) => lastUserText(b).includes('THINK_SLOW_FIRST'))
+    const b2 = streamBodies.find((b) => lastUserText(b).includes('THINK_QUEUED_SECOND'))
+    const b3 = streamBodies.find((b) => lastUserText(b).includes('THINK_DEFAULT_THIRD'))
+    expect(b1?.enable_thinking).toBe(false)
+    expect(b1?.reasoning_effort).toBeUndefined()
+    expect(b2?.reasoning_effort).toBe('low')
+    expect(b3?.reasoning_effort).toBe('high')
+  }, 20000)
+})

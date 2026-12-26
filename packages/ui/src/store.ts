@@ -9,7 +9,7 @@ import type { ToolPair } from './toolsMeta'
 import type { ModelSelection } from './modelOptions'
 import type {
   Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
-  QueueItem, PermissionMode, SessionHeader,
+  QueueItem, PermissionMode, SessionHeader, ThinkingLevel,
 } from '@aganto/schema'
 
 export type ModalId = '' | 'settings' | 'context' | 'project' | 'archived'
@@ -75,6 +75,7 @@ export const store = reactive({
   serverPendingQuestion: null as PendingQuestionItem | null,
   draftPlanMode: false,
   modelSelectionBySession: {} as Record<string, ModelSelection>,
+  thinkingBySession: {} as Record<string, ThinkingLevel>,
   settingsTab: '',
 
   // streaming deltas

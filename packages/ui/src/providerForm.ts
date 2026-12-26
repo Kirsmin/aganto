@@ -89,6 +89,7 @@ export const LEVEL_KEYS: LevelKey[] = [...THINKING_LEVELS]
 
 export interface ModelFormRow {
   model: string
+  label: string
   thinking: string
   reasoningPassback: string
   contextWindow: any
@@ -123,6 +124,7 @@ export function normModelRow(m: any): ModelFormRow {
   const src = typeof m === 'string' ? { model: m } : (m ?? {})
   return {
     model: String(src.model ?? ''),
+    label: String(src.label ?? ''),
     thinking: src.thinking ? String(src.thinking) : '',
     reasoningPassback: src.reasoningPassback ? String(src.reasoningPassback) : '',
     contextWindow: src.contextWindow ?? '',
@@ -161,6 +163,8 @@ export function serializeModelRows(rows: ModelFormRow[]): ModelEntry[] {
     }
     const extra = parseJsonObject(r.extraBody)
     const out: ModelEntry = { model: String(r.model ?? '').trim() }
+    const label = String(r.label ?? '').trim()
+    if (label) out.label = label
     if (r.thinking) out.thinking = r.thinking as ThinkingLevel
     if (Object.keys(levels).length) out.thinkingLevels = levels
     if (r.reasoningPassback) out.reasoningPassback = r.reasoningPassback as ModelEntry['reasoningPassback']
@@ -184,7 +188,7 @@ function posIntErr(v: any): boolean {
 
 export function modelRowErrors(rows: ModelFormRow[]): string[] {
   const errs: string[] = []
-  if (!rows.length) errs.push('模型列表至少需要 1 个模型，可批量添加或点击「获取模型列表」')
+  if (!rows.length) errs.push('至少添加 1 个模型')
   const seen = new Set<string>()
   rows.forEach((r, i) => {
     const tag = `模型 #${i + 1}（${String(r.model || '').trim() || '未命名'}）`
@@ -266,26 +270,27 @@ export function buildAssistedPrompt(modelNames: string[]): string {
   const tpl: Record<string, any> = {}
   for (const n of names) tpl[n] = exampleBody
   const lines = [
-    `我正在配置模型 ${names.join('、')} ，需要使用 Json 格式的配置文件，配置文件的要求格式如下`,
+    `请联网查询以下模型的官方 API 参数并返回 JSON 配置：${names.join('、')}`,
+    '',
+    '要求：',
+    `1. 顶层为 JSON 对象，key 只能是上述模型名（${names.join('、')}），value 为对应模型的配置对象。`,
+    '2. 仅按需填写以下字段（省略不需要覆盖的字段）：',
+    '   - thinking："off" | "low" | "medium" | "high" | "max"',
+    '   - thinkingLevels：对象，key 为 "off"/"low"/"medium"/"high"/"max"，value 为该档位合并进请求体的 JSON 对象（按官方文档填写，如 {"reasoning_effort":"high"} 或 {"thinking":{"type":"enabled"}}）',
+    '   - reasoningPassback："always" | "when-tools" | "never"',
+    '   - contextWindow：正整数',
+    '   - defaultMaxTokens：正整数',
+    '   - maxTokensParam：字符串（如 "max_tokens"）',
+    '   - supportsTools：布尔值',
+    '   - vision：布尔值',
+    '   - extraBody：JSON 对象',
+    '3. 不包含 temperature、注释或未列出的字段；数字和布尔值不加引号。',
+    '4. 仅输出一个 Markdown JSON 代码块。',
+    '',
+    '占位模板（请替换为各模型真实参数）：',
     '```json',
     JSON.stringify(tpl, null, 2),
     '```',
-    '',
-    '格式要求：',
-    `1. 顶层必须是 JSON 对象，key 为模型名称（必须是上面列出的名称：${names.join('、')}），每个模型对应一个配置对象。上面模板为每个模型列出了相同占位结构，请替换为各模型自己的真实参数值。`,
-    '2. 每个模型支持的字段（只写该模型实际支持或需要覆盖的字段，不需要的字段直接省略；字段值类型必须正确）：',
-    '   - thinking：默认思考档位，字符串，取值只能是 "off" | "low" | "medium" | "high" | "max"。',
-    '   - thinkingLevels：各思考档位独立对应的 API 请求体附加字段映射（对象），key 只能是 "off"/"low"/"medium"/"high"/"max"，每个 value 是合并进请求体的 JSON 对象（按该模型厂商官方文档的真实参数填写，例如 {"reasoning_effort":"high"}、{"thinking":{"type":"enabled"}}、{"enable_thinking":true} 等；档位参数名各厂商不同，请查证后填写）。',
-    '   - reasoningPassback：思考内容回传方式，字符串，取值 "always" | "when-tools" | "never"。',
-    '   - contextWindow：上下文窗口 token 数，正整数（如 128000）。',
-    '   - defaultMaxTokens：默认最大输出 token 数，正整数（如 8192）。',
-    '   - maxTokensParam：输出上限请求字段名，非空字符串（如 "max_tokens" 或 "max_completion_tokens"）。',
-    '   - supportsTools：是否支持工具调用，布尔值 true/false。',
-    '   - vision：是否支持图片输入，布尔值 true/false。',
-    '   - extraBody：始终合并进请求体的额外 JSON 对象（不要放 temperature）。',
-    '3. 不要输出 temperature 字段，不要输出上面未列出的字段，不要写注释，所有值使用合法 JSON 类型（不要用字符串代替数字或布尔值）。',
-    '',
-    '你需要通过联网搜索收集这些模型的具体信息，输出 Json 格式的配置文件，置于 Markdown 代码块中',
   ]
   return lines.join('\n')
 }

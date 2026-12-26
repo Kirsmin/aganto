@@ -1,5 +1,5 @@
 import { store, toast } from './store'
-import type { PermissionMode, UserAttachment } from '@aganto/schema'
+import type { PermissionMode, UserAttachment, ThinkingLevel } from '@aganto/schema'
 
 async function parseRes<T>(res: Response): Promise<T> {
   if (res.status === 401) {
@@ -93,9 +93,9 @@ export const api = {
 
   run: (body: {
     sessionId: string; text: string; mode: 'queue' | 'insert' | 'abort-insert'
-    providerIdOverride?: string; model?: string; attachments?: UserAttachment[]; contextRefs?: string[]
+    providerIdOverride?: string; model?: string; thinking?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]
   }) => req('POST', '/api/run', body),
-  interrupt: (body: { sessionId: string; level: 'soft' | 'hard'; text?: string }) =>
+  interrupt: (body: { sessionId: string; level: 'soft' | 'hard'; text?: string; providerIdOverride?: string; model?: string; thinking?: ThinkingLevel }) =>
     req('POST', '/api/interrupt', body),
   patchQueue: (id: string, text: string) => req('PATCH', `/api/queue/${encodeURIComponent(id)}`, { text }),
   deleteQueue: (id: string) => req('DELETE', `/api/queue/${encodeURIComponent(id)}`),

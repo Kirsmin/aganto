@@ -24,7 +24,7 @@ describe('斜杠命令', () => {
     expect(running).toContain('archive')
   })
 
-  test('按 id / 标题 / 说明匹配', () => {
+  test('按 id / 标题 / 关键词匹配', () => {
     expect(matchCommands('sto', { session: true, running: true }).map(c => c.id)).toContain('stop')
     expect(matchCommands('停止', { session: true, running: true }).map(c => c.id)).toContain('stop')
     // 新增 /compact 后「上下文」会同时命中裁切与压缩两个命令

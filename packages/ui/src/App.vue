@@ -95,7 +95,7 @@ onUnmounted(() => {
     <div class="auth-icon"><Icon :name="store.revokedMsg ? 'shield' : 'link'" :size="24" /></div>
     <h1 class="auth-title">{{ store.revokedMsg ? '设备授权已失效' : '需要访问授权' }}</h1>
     <p v-if="store.revokedMsg" class="auth-desc">{{ store.revokedMsg }}</p>
-    <p v-else class="auth-desc">请在终端中运行 <code>./aganto link</code>，复制输出的完整链接在浏览器中打开。</p>
+    <p v-else class="auth-desc">运行 <code>./aganto link</code> 获取登录链接</p>
     <button class="btn pri" type="button" @click="() => { store.authFailed = false; store.revokedMsg = ''; bootstrap() }">重新尝试连接</button>
   </div>
 

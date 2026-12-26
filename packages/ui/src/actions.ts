@@ -3,7 +3,7 @@ import { api } from './api'
 import { connect, subscribe } from './ws'
 import { permissionLabel, sessionTitle } from './utils'
 import { pickRestorableSessionId } from './sessionRestore'
-import { providerModels } from '@aganto/schema'
+import { providerModels, THINKING_LEVELS, type ThinkingLevel } from '@aganto/schema'
 import type { ModelSelection } from './modelOptions'
 
 const LS = {
@@ -11,6 +11,7 @@ const LS = {
   session: (pid: string) => `aganto.session.${pid}`,
   profile: 'aganto.profileId',
   modelSelection: 'aganto.modelSelection',
+  thinkingSelection: 'aganto.thinkingSelection',
   providerOverrides: 'aganto.providerOverrides', // 旧键：仅用于一次性迁移
 }
 
@@ -173,6 +174,16 @@ export async function bootstrap() {
     store.modelSelectionBySession = next
     localStorage.setItem(LS.modelSelection, JSON.stringify(next))
     localStorage.removeItem(LS.providerOverrides)
+  } catch { /* ignore */ }
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS.thinkingSelection) || '{}')
+    const next: Record<string, ThinkingLevel> = {}
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        if (THINKING_LEVELS.includes(v as ThinkingLevel)) next[k] = v as ThinkingLevel
+      }
+    }
+    store.thinkingBySession = next
   } catch { /* ignore */ }
   await refreshAllSessions()
 
@@ -511,6 +522,12 @@ export function setModelSelection(sel: ModelSelection, key = store.sessionId || 
 
 export function explicitModelSelection(sessionId = store.sessionId): ModelSelection | null {
   return store.modelSelectionBySession[sessionId || ''] ?? null
+}
+
+export function setThinkingLevel(level: ThinkingLevel, key = store.sessionId || '') {
+  if (!THINKING_LEVELS.includes(level)) return
+  store.thinkingBySession = { ...store.thinkingBySession, [key]: level }
+  try { localStorage.setItem(LS.thinkingSelection, JSON.stringify(store.thinkingBySession)) } catch { /* ignore */ }
 }
 
 export async function syncPlanStateFromServer(id: string) {

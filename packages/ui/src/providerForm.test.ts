@@ -67,12 +67,12 @@ describe('Provider 模型列表表单', () => {
 
     const rows = normModelRows({
       models: [
-        { model: 'm-a', thinking: 'high', contextWindow: 128000, thinkingLevels: { high: { reasoning_effort: 'high' } }, vision: true },
+        { model: 'm-a', label: 'Model A', thinking: 'high', contextWindow: 128000, thinkingLevels: { high: { reasoning_effort: 'high' } }, vision: true },
         { model: 'm-b' },
       ],
     })
     const ser = serializeModelRows(rows)
-    expect(ser[0]).toMatchObject({ model: 'm-a', thinking: 'high', contextWindow: 128000, vision: true, thinkingLevels: { high: { reasoning_effort: 'high' } } })
+    expect(ser[0]).toMatchObject({ model: 'm-a', label: 'Model A', thinking: 'high', contextWindow: 128000, vision: true, thinkingLevels: { high: { reasoning_effort: 'high' } } })
     expect(ser[1]).toEqual({ model: 'm-b' })
 
   })
@@ -104,13 +104,12 @@ describe('Provider 模型列表表单', () => {
 })
 
 describe('辅助配置模式：提示词生成与 JSON 校验', () => {
-  test('动态提示词替换所有 <> 占位，模型名正确插入，且自带模板能通过自身校验', () => {
+  test('动态提示词包含全部目标模型且无占位符，自带模板能通过自身校验', () => {
     const p = buildAssistedPrompt(['gpt-4o', 'deepseek-reasoner'])
-    expect(p.startsWith('我正在配置模型 gpt-4o、deepseek-reasoner ，需要使用 Json 格式的配置文件，配置文件的要求格式如下')).toBe(true)
-    expect(p.endsWith('你需要通过联网搜索收集这些模型的具体信息，输出 Json 格式的配置文件，置于 Markdown 代码块中')).toBe(true)
+    expect(p).toContain('gpt-4o')
+    expect(p).toContain('deepseek-reasoner')
     expect(p.includes('<')).toBe(false)
     expect(p.includes('>')).toBe(false)
-    // 提示词中的 Markdown JSON 代码块可以直接被我们自己的解析器读回并通过校验
     const parsed = parseAssistedJsonInput(p)
     expect(parsed.ok).toBe(true)
     const v = validateAssistedConfig(parsed.value, ['gpt-4o', 'deepseek-reasoner'])

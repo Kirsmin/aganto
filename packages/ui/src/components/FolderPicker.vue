@@ -350,7 +350,6 @@ defineExpose({ currentPath, selectedPaths, loading, navigate, submitPick, canSub
         v-for="r in recentRoots.slice(0, 5)" :key="r" type="button" class="fp-chip mono"
         :title="r" :class="{ on: currentPath === r }" @click="goQuick(r)"
       ><span class="fp-chip-txt">{{ r.split('/').filter(Boolean).pop() || r }}</span></button>
-      <span v-if="isSearchMode" class="fp-hint">在当前目录 {{ currentPath }} 中搜索</span>
     </div>
 
     <div v-if="creating" class="fp-createbar" @keydown.stop="onCreateKeydown">
@@ -416,7 +415,6 @@ defineExpose({ currentPath, selectedPaths, loading, navigate, submitPick, canSub
     </div>
 
     <div v-if="showFooter" class="fp-footer">
-      <span class="fp-browse-hint">点击文件夹进入，勾选可同时添加多个目录</span>
       <span class="sp"></span>
       <button class="btn sec" type="button" :disabled="creatingBusy" @click="emit('cancel')">取消</button>
       <button class="btn pri fp-submit" type="button" :disabled="!canSubmit" :title="currentPath" @click="submitPick">{{ primaryText }}</button>

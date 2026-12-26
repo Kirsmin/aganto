@@ -1,4 +1,4 @@
-import { providerModels, type ProviderProfile } from '@aganto/schema'
+import { providerModels, resolveProviderModel, THINKING_LEVELS, type ProviderProfile, type ThinkingLevel } from '@aganto/schema'
 
 export interface ModelSelection {
   providerId: string
@@ -31,7 +31,7 @@ export function listModelOptions(providers: Array<Pick<ProviderProfile, 'id' | '
   const out: ModelOption[] = []
   for (const p of providers || []) {
     for (const m of providerModels(p)) {
-      out.push({ key: modelSelectionKey(p.id, m.model), providerId: p.id, model: m.model, label: m.model, providerName: p.id })
+      out.push({ key: modelSelectionKey(p.id, m.model), providerId: p.id, model: m.model, label: m.label?.trim() || m.model, providerName: p.id })
     }
   }
   return out
@@ -42,6 +42,21 @@ export function isValidModelSelection(providers: Array<Pick<ProviderProfile, 'id
   const p = (providers || []).find((x) => x.id === sel.providerId)
   if (!p) return false
   return providerModels(p).some((m) => m.model === sel.model)
+}
+
+type ThinkingProvider = Pick<ProviderProfile, 'id' | 'model' | 'models'> & { thinking?: ThinkingLevel }
+
+export function resolveEffectiveThinkingLevel(
+  providers: ThinkingProvider[],
+  sel: ModelSelection | null | undefined,
+  explicit?: ThinkingLevel | null,
+): ThinkingLevel {
+  if (explicit && THINKING_LEVELS.includes(explicit)) return explicit
+  const p = (providers || []).find((x) => x.id === sel?.providerId) ?? (providers || [])[0]
+  if (!p) return 'off'
+  const models = providerModels(p)
+  const entry = models.find((m) => m.model === sel?.model) ?? models[0]
+  return entry?.thinking ?? p.thinking ?? 'off'
 }
 
 /**

@@ -154,15 +154,14 @@ onUnmounted(() => {
         </template>
         <div v-else class="archive-empty">
           <Icon name="archive" size="lg" />
-          <p>{{ archivedAll.length === 0 ? '暂无已归档的会话' : '没有匹配的已归档会话' }}</p>
-          <p class="hint">{{ archivedAll.length === 0 ? '在会话右键菜单或顶栏「…」中选择「归档会话」即可归档' : '换个关键词或项目筛选试试' }}</p>
+          <p>{{ archivedAll.length === 0 ? '暂无归档会话' : '无匹配会话' }}</p>
         </div>
       </div>
 
       <ConfirmDialog
         v-if="deleteTarget"
         title="删除会话"
-        :desc="`将永久删除「${deleteTarget.name}」的全部对话记录，无法恢复。项目里的文件和代码改动不受影响。`"
+        :desc="`永久删除「${deleteTarget.name}」的记录，不影响项目文件。`"
         confirm-text="永久删除"
         cancel-text="取消"
         danger

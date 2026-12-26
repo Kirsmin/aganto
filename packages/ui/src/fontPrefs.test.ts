@@ -81,6 +81,13 @@ describe('字体 fallback 栈与优先级纯函数', () => {
     expect(props.has('--font-ui')).toBe(false)
   })
 
+  test('自定义模式下清空字体列表保持自定义模式，不自动退回默认', () => {
+    setFontMode('ui', 'custom')
+    setFontFamilies('ui', [])
+    expect(fontPrefs.value.ui.mode).toBe('custom')
+    expect(fontPrefs.value.ui.families).toEqual([])
+  })
+
   test('Canvas 宽度探测能筛出实际存在的候选字体', () => {
     const installed = new Set(['JetBrains Mono', 'PingFang SC'])
     const fakeCtx = {
