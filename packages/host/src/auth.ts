@@ -8,6 +8,17 @@ export function sha256(s: string): string {
   return createHash('sha256').update(s).digest('hex')
 }
 
+/** 设备标签：从 User-Agent 解析浏览器名（Edge UA 含 Chrome、Chrome UA 含 Safari，故按特化优先判定） */
+export function browserName(userAgent: string | undefined): string {
+  const ua = userAgent ?? ''
+  if (/\bEdg(?:e|A|iOS)?\//i.test(ua)) return 'Edge'
+  if (/\bOPR\/|\bOpera\b/i.test(ua)) return 'Opera'
+  if (/\b(?:Chrome|CriOS)\//i.test(ua)) return 'Chrome'
+  if (/\b(?:Firefox|FxiOS)\//i.test(ua)) return 'Firefox'
+  if (/\bSafari\//i.test(ua)) return 'Safari'
+  return '未知浏览器'
+}
+
 export class Auth {
   constructor(private store: Store) {}
 
@@ -20,13 +31,12 @@ export class Auth {
 
   peekToken(): string | null { return this.store.kvGet<string | null>('bootstrapToken', null) }
 
-  consumeToken(token: string, fingerprint?: string): { cookie: string; device: DeviceInfo } | null {
+  consumeToken(token: string, fingerprint?: string, userAgent?: string): { cookie: string; device: DeviceInfo } | null {
     const expected = this.peekToken()
     if (!expected || token !== expected) return null
     const secret = randomBytes(32).toString('base64url')
-    // 标签按现有最大编号+1，避免撤销中间设备后重名
-    const nums = this.store.deviceList().map((d) => Number((d.label.match(/^设备 (\d+)$/) ?? [])[1] ?? 0))
-    const label = `设备 ${Math.max(0, ...nums) + 1}`
+    // 标签直接用浏览器名（可重名，UI 配合 createdAt 区分）
+    const label = browserName(userAgent)
     const device = this.store.deviceCreate(sha256(secret), label, fingerprint)
     this.store.kvSet('bootstrapToken', null) // 作废
     return { cookie: `${device.id}.${secret}`, device }
