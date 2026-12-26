@@ -6,7 +6,7 @@ export interface ThinkingBlockData { kind: 'thinking'; key: string; text: string
 export interface TextBlockData { kind: 'text'; key: string; text: string; final?: boolean }
 export interface ToolBlockData { kind: 'tool'; key: string; tool: ToolPair }
 export interface NoticeBlockData { kind: 'notice'; key: string; label: string; text: string }
-export interface DividerBlockData { kind: 'divider'; key: string; text: string; tone?: 'muted' | 'warn' | 'error' }
+export interface DividerBlockData { kind: 'divider'; key: string; text: string; tone?: 'muted' | 'warn' | 'error'; source?: string }
 
 export type RawBlock = ThinkingBlockData | TextBlockData | ToolBlockData | NoticeBlockData | DividerBlockData
 
@@ -66,6 +66,7 @@ export interface DividerItem {
   text: string
   ts: number
   tone: 'muted' | 'warn' | 'error'
+  source?: string
 }
 
 export type TimelineItem = UserTurn | AssistantTurn | CueItem | DividerItem
@@ -282,17 +283,30 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
     }
   }
 
+  // 连续的同类提示合并：同文案去重；连续的 permission.change 只保留最后一条（避免反复切换刷屏）
+  const mergeInto = (last: { kind: string; text: string; key: string; tone?: string; source?: string; ts?: number } | undefined, ev: any, text: string, tone: 'muted' | 'warn' | 'error'): boolean => {
+    if (last?.kind !== 'divider') return false
+    if (last.text === text) return true
+    if (ev.t === 'permission.change' && last.source === 'permission.change') {
+      last.text = text
+      last.tone = tone
+      last.key = 'd' + (ev.seq ?? last.key)
+      if (typeof last.ts === 'number') last.ts = ev.ts || last.ts
+      return true
+    }
+    return false
+  }
   const pushDivider = (ev: any, text: string, tone: 'muted' | 'warn' | 'error') => {
     if (!text) return
     if (state.cur) {
       const last = state.cur.blocks[state.cur.blocks.length - 1]
-      if (last?.kind === 'divider' && last.text === text) return
-      state.cur.blocks.push({ kind: 'divider', key: 'd' + ev.seq, text, tone })
+      if (mergeInto(last as any, ev, text, tone)) return
+      state.cur.blocks.push({ kind: 'divider', key: 'd' + ev.seq, text, tone, source: ev.t })
       state.cur.lastSeq = Math.max(state.cur.lastSeq, ev.seq || 0)
     } else {
       const last = items[items.length - 1]
-      if (last?.kind === 'divider' && last.text === text) return
-      items.push({ kind: 'divider', key: 'd' + (ev.seq ?? items.length), text, ts: ev.ts || 0, tone })
+      if (mergeInto(last as any, ev, text, tone)) return
+      items.push({ kind: 'divider', key: 'd' + (ev.seq ?? items.length), text, ts: ev.ts || 0, tone, source: ev.t })
     }
   }
 
