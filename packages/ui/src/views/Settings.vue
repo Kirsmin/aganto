@@ -17,8 +17,10 @@ import { listModelOptions, modelSelectionKey, parseModelSelectionKey } from '../
 import { fontPrefs, type FontTarget } from '../fontPrefs'
 import ProviderModelsEditor from '../components/settings/ProviderModelsEditor.vue'
 import AssistedConfigPage from '../components/settings/AssistedConfigPage.vue'
+import RulesAssistedPage from '../components/settings/RulesAssistedPage.vue'
 import FontSettingsPage from '../components/settings/FontSettingsPage.vue'
 import { normPlugin, serializePlugins, pluginToolNames, splitArgs, formatArgs, parseEnvText, formatEnvText, type PluginFormRow } from '../pluginForm'
+import { applyRulesAssisted, type AssistedRule } from '../rulesAssisted'
 import { mcpToolNames } from '../mcpForm'
 import { colorScheme, applyScheme, fontScale, applyFontScale, type ColorScheme, type FontScale } from '../theme'
 import Icon from '../components/Icon.vue'
@@ -76,8 +78,8 @@ function normProf(p: any): ProfRow {
   }
 }
 
-// ---------- 二级界面（辅助配置 / 字体设置） ----------
-type Subpage = '' | 'assisted' | 'fonts'
+// ---------- 二级界面（辅助配置 / 规则辅助配置 / 字体设置） ----------
+type Subpage = '' | 'assisted' | 'rules-assisted' | 'fonts'
 const subpage = ref<Subpage>('')
 const assistedProviderId = ref('')
 const fontInitialTarget = ref<FontTarget>('ui')
@@ -86,6 +88,7 @@ function openAssisted(providerId = '') {
   assistedProviderId.value = providerId || providers.value[0]?.id || ''
   subpage.value = 'assisted'
 }
+function openRulesAssisted() { subpage.value = 'rules-assisted' }
 function openFonts(t: FontTarget) {
   fontInitialTarget.value = t
   subpage.value = 'fonts'
@@ -532,6 +535,26 @@ function addRule() {
 function delRule(i: number) { settings.value.sensitiveRules.splice(i, 1) }
 function ruleHint(kind: string): string { return RULE_KIND_OPTIONS.find(r => r.id === kind)?.hint || '' }
 
+async function onRulesAssistedApply(payload: { rules: AssistedRule[]; autoSave: boolean }) {
+  if (!settings.value) { toast('设置尚未加载', true); return }
+  if (!applyRulesAssisted(settings.value, payload.rules)) { toast('应用失败', true); return }
+  if (!payload.autoSave) {
+    subpage.value = ''
+    active.value = 'rules'
+    toast(`已应用 ${payload.rules.length} 条规则`)
+    return
+  }
+  busy.value = 'save'
+  try {
+    await saveSettingsInner()
+    subpage.value = ''
+    active.value = 'rules'
+    toast('已保存')
+  } catch (e: any) {
+    toast('保存失败：' + e.message, true)
+  } finally { busy.value = '' }
+}
+
 // ---------- 设备 ----------
 async function revokeDevice(id: string) {
   try { await api.revokeDevice(id); devices.value = devices.value.filter(d => d.id !== id); toast('已撤销该设备') }
@@ -653,7 +676,7 @@ const FONT_OPTS = [
             <button class="sub-back-btn" type="button" title="返回设置" data-testid="subpage-back" @click="closeSubpage">
               <Icon name="arrow-left" size="sm" /><span>返回</span>
             </button>
-            <span class="region-crumb">{{ subpage === 'assisted' ? '辅助配置' : '字体设置' }}</span>
+            <span class="region-crumb">{{ subpage === 'fonts' ? '字体设置' : '辅助配置' }}</span>
           </template>
           <button class="icon-btn region-close" type="button" title="关闭设置" @click="requestClose"><Icon name="close" size="md" /></button>
         </header>
@@ -968,7 +991,10 @@ const FONT_OPTS = [
             <section v-else-if="active === 'rules' && settings" class="panel-root">
               <div class="panel-head">
                 <div class="panel-title">敏感规则</div>
-                <button class="btn sm sec" type="button" @click="addRule"><Icon name="plus" size="sm" />添加规则</button>
+                <div class="row-ctl">
+                  <button class="btn sm outline" type="button" data-testid="open-rules-assisted" @click="openRulesAssisted"><Icon name="sparkles" size="sm" />辅助配置</button>
+                  <button class="btn sm sec" type="button" @click="addRule"><Icon name="plus" size="sm" />添加规则</button>
+                </div>
               </div>
               <div class="settings-group">
                 <div v-for="(r, i) in settings.sensitiveRules" :key="r.id || i" class="rule-row">
@@ -1084,10 +1110,14 @@ const FONT_OPTS = [
         </div>
 
         <div v-else class="body sub-body">
-          <div class="sub-panel" :class="{ 'is-assisted': subpage === 'assisted' }">
+          <div class="sub-panel" :class="{ 'is-assisted': subpage === 'assisted' || subpage === 'rules-assisted' }">
             <AssistedConfigPage
               v-if="subpage === 'assisted'" :providers="providers" :initial-provider-id="assistedProviderId"
               @back="closeSubpage" @apply="onAssistedApply"
+            />
+            <RulesAssistedPage
+              v-else-if="subpage === 'rules-assisted'" :rules="settings?.sensitiveRules || []"
+              @back="closeSubpage" @apply="onRulesAssistedApply"
             />
             <FontSettingsPage v-else-if="subpage === 'fonts'" :key="fontInitialTarget" :initial-target="fontInitialTarget" @back="closeSubpage" />
           </div>
