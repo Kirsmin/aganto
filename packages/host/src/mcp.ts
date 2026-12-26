@@ -36,6 +36,14 @@ function normalizeTools(raw: any): McpToolInfo[] {
   }))
 }
 
+/** 把服务级补充描述附加到工具描述前（stdio / http 共用 readyTools，二者都生效） */
+function withServerDescription(serverId: string, tool: McpToolInfo, description?: string): McpToolInfo {
+  const desc = description?.trim()
+  if (!desc) return tool
+  const base = tool.description || `MCP tool ${tool.name} on ${serverId}`
+  return { ...tool, description: `[MCP 服务 ${serverId}] ${desc}\n\n${base}` }
+}
+
 export class McpManager {
   private clients = new Map<string, Client>()
   constructor(private getConfigs: () => McpServerConfig[]) {}
@@ -52,9 +60,12 @@ export class McpManager {
 
   /** 已发现工具（供 Host.buildToolList；不唤醒未启动的 server） */
   readyTools(): Array<{ serverId: string; tool: McpToolInfo }> {
+    const descriptions = new Map(this.getConfigs().map((cfg) => [cfg.id, cfg.description?.trim() ?? '']))
     const out: Array<{ serverId: string; tool: McpToolInfo }> = []
     for (const [id, c] of this.clients) {
-      if (c.status === 'ready' || c.tools.length) for (const t of c.tools) out.push({ serverId: id, tool: t })
+      if (c.status === 'ready' || c.tools.length) {
+        for (const t of c.tools) out.push({ serverId: id, tool: withServerDescription(id, t, descriptions.get(id)) })
+      }
     }
     return out
   }

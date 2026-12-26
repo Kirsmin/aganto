@@ -188,6 +188,7 @@ export const DEFAULT_SENSITIVE_RULES: SensitiveRule[] = [
 // ---------- MCP 服务（stdio / streamable HTTP） ----------
 export const McpServerConfig = z.object({
   id: z.string(),
+  description: z.string().optional(), // 用户填写的补充描述，注入到该服务工具的描述中
   transport: z.enum(['stdio', 'http']).default('stdio'),
   command: z.string().optional(), // stdio
   args: z.array(z.string()).default([]),

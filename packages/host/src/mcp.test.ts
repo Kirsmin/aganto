@@ -131,6 +131,60 @@ describe('MCP 工具映射与审批', () => {
   }, 20000)
 })
 
+describe('MCP 服务补充描述注入工具描述', () => {
+  test('配置 description 的服务：发给 LLM 的工具描述包含该文本（stdio 与 http）；未配置则保持原描述', async () => {
+    const file = makeStdioServer()
+    const dir = mkTmpDir('aganto-mcp-desc-')
+    const httpServer = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      async fetch(req) {
+        const body = await req.json()
+        if (body.method === 'notifications/initialized') return new Response(null, { status: 202 })
+        if (body.method === 'initialize') {
+          return Response.json({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'http-demo', version: '1' } } })
+        }
+        if (body.method === 'tools/list') {
+          return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'echo', description: 'http echo', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, annotations: { readOnlyHint: true } }] } })
+        }
+        return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'not found' } })
+      },
+    })
+    cleanups.push(() => httpServer.stop(true))
+    const httpUrl = `http://127.0.0.1:${httpServer.port}/mcp`
+    const mock = mockProvider(() => ({ content: '完成' }))
+    cleanups.push(() => mock.stop())
+    const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5] })
+    cleanups.push(() => { try { host.close() } catch {} })
+    host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' } as any])
+    host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['mcp_demo_echo', 'mcp_remote_echo'], providerId: 'mock', injectAgentsMd: false, params: {} } as any])
+    const s = host.config.settings
+    s.mcpServers = [
+      cfg({ args: [file], description: '本地演示服务补充说明 STDIO_SVC_DESC' }),
+      cfg({ id: 'remote', transport: 'http', command: undefined, url: httpUrl, description: '远程服务补充说明 HTTP_SVC_DESC' }),
+    ]
+    host.config.saveSettings(s)
+    host.store.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'full', createdAt: Date.now() })
+    host.store.putSession({ id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 's1', branchId: 'main', createdAt: Date.now() })
+    await host.mcp.warmAutoStart()
+    host.startRun('s1', 'hi')
+    await waitFor(() => host.projection('s1').runs.length > 0 && host.projection('s1').runs[0].finishedSeq !== undefined, 15000)
+    const body = mock.requests.find((b) => b.stream === true && Array.isArray(b.tools) && b.tools.some((t: any) => t.function?.name === 'mcp_demo_echo'))!
+    const stdioTool = body.tools.find((t: any) => t.function.name === 'mcp_demo_echo').function
+    const httpTool = body.tools.find((t: any) => t.function.name === 'mcp_remote_echo').function
+    expect(stdioTool.description).toContain('STDIO_SVC_DESC')
+    expect(stdioTool.description).toContain('echo text') // 原工具描述保留
+    expect(httpTool.description).toContain('HTTP_SVC_DESC')
+    expect(httpTool.description).toContain('http echo')
+    // 未配置 description：描述保持原样（无服务级前缀）
+    const s2 = host.config.settings
+    s2.mcpServers = s2.mcpServers.map((x) => ({ ...x, description: undefined }))
+    host.config.saveSettings(s2)
+    const after = host.buildToolList('s1')
+    expect(after.find((t) => t.name === 'mcp_demo_echo')!.description).toBe('echo text')
+    expect(after.find((t) => t.name === 'mcp_remote_echo')!.description).toBe('http echo')
+  }, 20000)
+})
+
 describe('MCP streamable HTTP', () => {
   test('initialize（mcp-session-id）+ tools/list + tools/call（SSE 响应）', async () => {
     const seen: Array<{ url: string; headers: Record<string, string>; body: any }> = []
