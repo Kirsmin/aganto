@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'bun:test'
 import {
-  formatSessionJson, formatSessionMarkdown, exportFileName, deliverSessionExport, utf8Bytes,
+  formatSessionJson, formatSessionMarkdown, exportFileName, deliverSessionExport, utf8Bytes, exportScopeChildIds,
 } from './sessionExport'
 
 const sample = () => ({
@@ -70,6 +70,39 @@ describe('会话导出 JSON / Markdown', () => {
     expect(utf8Bytes('中文')).toBe(6)
   })
 
+  test('主会话 Markdown 附带子代理段落：分隔线 + 子会话事件，且主对话仍在', () => {
+    const data = {
+      ...sample(),
+      children: [{
+        session: { id: 'child1', name: 'lead/worker' },
+        usage: { inputTokens: 5, outputTokens: 3, cacheHitTokens: 1 },
+        events: [
+          { seq: 1, t: 'user.msg', payload: { text: '子任务指令文本', source: 'user' } },
+          { seq: 2, t: 'llm.response', payload: { raw: { content: '子任务完成回复' } } },
+        ],
+      }],
+    }
+    const md = formatSessionMarkdown(data, new Date('2026-01-02T03:04:05Z'))
+    expect(md).toContain('你好世界') // 主会话对话
+    expect(md).toContain('子任务指令文本')
+    expect(md).toContain('子任务完成回复')
+    expect(md).toContain('`child1`')
+    // 主段落与子段落之间有水平分隔线
+    expect(md.split('\n---\n').length).toBe(2)
+    // 子段落标题在分隔线之后
+    expect(md.indexOf('`child1`')).toBeGreaterThan(md.indexOf('\n---\n'))
+  })
+
+  test('主会话 JSON 附带 children 事件；无 children 时不输出该字段', () => {
+    const data = { ...sample(), children: [{ session: { id: 'c1' }, events: [{ seq: 1, t: 'user.msg', payload: { text: 'x' } }] }] }
+    const j = JSON.parse(formatSessionJson(data))
+    expect(j.children.length).toBe(1)
+    expect(j.children[0].session.id).toBe('c1')
+    expect(j.children[0].events.length).toBe(1)
+    const plain = JSON.parse(formatSessionJson(sample()))
+    expect('children' in plain).toBe(false)
+  })
+
   test('剪贴板写入失败时回退下载', async () => {
     let downloaded = false
     const r = await deliverSessionExport(sample(), 'json', {
@@ -79,5 +112,28 @@ describe('会话导出 JSON / Markdown', () => {
     expect(r.action).toBe('downloaded')
     expect(r.reason).toBe('clipboard-failed')
     expect(downloaded).toBe(true)
+  })
+})
+
+describe('导出作用域（子会话只导出自己，主会话含后代）', () => {
+  const sessions = [
+    { id: 'root', createdAt: 1 },
+    { id: 'c1', parentSession: 'root', createdAt: 2 },
+    { id: 'c2', parentSession: 'root', createdAt: 3 },
+    { id: 'g1', parentSession: 'c1', createdAt: 4 },
+    { id: 'other', createdAt: 5 },
+  ]
+  test('主会话返回全部后代（BFS、按创建时间）', () => {
+    expect(exportScopeChildIds({ id: 'root' }, sessions)).toEqual(['c1', 'c2', 'g1'])
+  })
+  test('子会话导出只含自己：不附带任何后代/兄弟', () => {
+    expect(exportScopeChildIds({ id: 'c1', parentSession: 'root' }, sessions)).toEqual([])
+    expect(exportScopeChildIds({ id: 'g1', parentSession: 'c1' }, sessions)).toEqual([])
+  })
+  test('无会话或无后代返回空；父子环不死循环', () => {
+    expect(exportScopeChildIds(null, sessions)).toEqual([])
+    expect(exportScopeChildIds({ id: 'other' }, sessions)).toEqual([])
+    const cyc = [{ id: 'a', parentSession: 'b' }, { id: 'b', parentSession: 'a' }]
+    expect(exportScopeChildIds({ id: 'a' }, cyc)).toEqual(['b'])
   })
 })
