@@ -147,6 +147,18 @@ export const api = {
   plugins: () => req('GET', '/api/plugins'),
   reloadPlugin: (id: string) => req('POST', `/api/plugins/${encodeURIComponent(id)}/reload`),
   putPlugins: (plugins: any[]) => req('PUT', '/api/plugins', plugins),
+  // 上传插件文件（multipart，不设 JSON Content-Type，浏览器自动带 boundary）
+  uploadPlugin: async (file: File): Promise<{ plugins: any[] }> => {
+    const fd = new FormData()
+    fd.append('file', file)
+    let res: Response
+    try {
+      res = await fetch('/api/plugins/upload', { method: 'POST', credentials: 'same-origin', body: fd })
+    } catch (e: any) {
+      throw new Error('网络错误：' + (e?.message || e))
+    }
+    return parseRes<{ plugins: any[] }>(res)
+  },
 
   agents: (sessionId: string, scope: 'children' | 'descendants' = 'children') =>
     req('GET', `/api/agents/${encodeURIComponent(sessionId)}?scope=${scope}`),

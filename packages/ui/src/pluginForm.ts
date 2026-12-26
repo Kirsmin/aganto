@@ -110,6 +110,24 @@ export function serializePlugins(rows: PluginFormRow[]): SerializeResult {
 }
 
 
+/** 运行时插件对象 → 配置字段（去掉 status/restarts/tools 等运行时信息） */
+export function pluginConfig(p: any): SerializeResult['plugins'][number] {
+  const cwd = String(p?.cwd ?? '').trim()
+  return {
+    id: String(p?.id ?? '').trim(),
+    command: String(p?.command ?? ''),
+    args: Array.isArray(p?.args) ? p.args.map(String) : [],
+    env: p?.env && typeof p.env === 'object' ? { ...p.env } : {},
+    ...(cwd ? { cwd } : {}),
+    autoStart: p?.autoStart === true,
+  }
+}
+
+/** 从插件列表移除指定 id，返回可直接 PUT 的配置列表 */
+export function withoutPlugin(plugins: any[] | undefined, id: string): SerializeResult['plugins'] {
+  return (plugins ?? []).filter((p) => String(p?.id ?? '') !== id).map(pluginConfig)
+}
+
 /** 插件列表 → Host 实际暴露的工具名（<pluginId>_<tool>，与 host.buildToolList 命名规则一致） */
 export function pluginToolNames(plugins: Array<{ id?: string; tools?: string[] }> | undefined): string[] {
   const out: string[] = []
