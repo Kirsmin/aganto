@@ -722,10 +722,10 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="pop-pos">
-            <button class="perm-pill" :class="['perm-' + store.permission, { open: openMenu === 'perm' }]" type="button" title="执行确认方式" @click="toggleMenu('perm')">
+          <div class="pop-pos perm-wrap">
+            <button class="perm-pill" :class="['perm-' + store.permission, { open: openMenu === 'perm' }]" type="button" :title="'确认方式：' + permissionLabel(store.permission)" @click="toggleMenu('perm')">
               <Icon :name="permIcon" size="md" class="perm-ic" />
-              <span>{{ permissionLabelShort }}</span>
+              <span class="perm-label">{{ permissionLabelShort }}</span>
             </button>
             <div v-if="openMenu === 'perm'" class="menu up left" style="width:300px" @click.stop>
               <div class="menu-title">执行操作时的确认方式（当前项目）</div>
@@ -924,6 +924,7 @@ onUnmounted(() => {
   position: relative; display: inline-flex; align-items: center; gap: 4px;
   height: var(--composer-control-size, 32px); padding: 0 9px;
   border: var(--p-hairline) solid transparent; border-radius: var(--radius-full);
+  appearance: none; -webkit-appearance: none;
   background: transparent; color: var(--color-text); font-family: var(--font-ui);
   font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 1;
   white-space: nowrap; cursor: pointer; user-select: none;
@@ -931,10 +932,13 @@ onUnmounted(() => {
 }
 .perm-pill:hover, .model-pill:hover, .profile-pill:hover, .plan-pill:hover { background: var(--color-hover); }
 .perm-pill.open, .model-pill.open, .profile-pill.open { background: var(--color-accent-soft); }
+.perm-wrap { flex: none; min-width: max-content; }
+.perm-pill { flex: none; flex-shrink: 0; max-width: none; overflow: visible; }
 .perm-pill.perm-manual { color: var(--color-text-muted); }
 .perm-pill.perm-auto { color: var(--color-warning); }
 .perm-pill.perm-full { color: var(--color-danger); }
 .perm-ic { flex: none; }
+.perm-label { flex: none; white-space: nowrap; line-height: 1.2; }
 
 .profile-pill { max-width: 120px; }
 .pf-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -35,6 +35,7 @@ export const WsServer = z.discriminatedUnion('type', [
     modelProviderId: z.string().optional(), modelName: z.string().optional(),
   }),
   z.object({ type: z.literal('permission'), projectId: z.string(), mode: z.enum(['manual', 'auto', 'full']) }),
+  z.object({ type: z.literal('approval-grace'), sessionId: z.string(), approvalId: z.string(), graceUntil: z.number() }),
   z.object({ type: z.literal('revoked') }),
   z.object({ type: z.literal('pong') }),
 ])
@@ -60,7 +61,8 @@ export const InterruptRequest = z.object({
 export const ApprovalDecision = z.object({
   approvalId: z.string(),
   decision: z.enum(['approve', 'reject']),
-  remember: z.boolean().optional(), // 写入审批记忆
+  remember: z.boolean().optional(), // 写入项目审批记忆
+  sessionRemember: z.boolean().optional(), // 本次会话内始终同意同类操作
   feedback: z.string().max(4000).optional(),
 })
 export const PlanModeRequest = z.object({ enabled: z.boolean() })

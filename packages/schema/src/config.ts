@@ -182,7 +182,6 @@ export const DEFAULT_SENSITIVE_RULES: SensitiveRule[] = [
   { id: 'ci-circle', kind: 'path-glob', pattern: '**/.circleci/**', enabled: true },
   { id: 'deps', kind: 'path-glob', pattern: '**/{package.json,pnpm-lock.yaml,package-lock.json,yarn.lock,Cargo.toml,Cargo.lock,requirements.txt,pyproject.toml,go.mod,go.sum,bun.lockb}', enabled: true },
   { id: 'destructive', kind: 'destructive', enabled: true },
-  { id: 'network', kind: 'network', enabled: true },
 ]
 
 // ---------- MCP 服务（stdio / streamable HTTP） ----------
@@ -243,7 +242,10 @@ export const Settings = z.object({
   }).default({ defaultMode: 'queue' }),
   // 重启恢复：默认不自动续跑队列/收件箱（避免无人值守发起 LLM run）
   recovery: z.object({ autoResume: z.boolean().default(false) }).default({ autoResume: false }),
-  sensitiveRules: z.array(SensitiveRule).default(DEFAULT_SENSITIVE_RULES),
+  sensitiveRules: z.preprocess(
+    (arr) => Array.isArray(arr) ? arr.filter((r: any) => r?.kind !== 'network') : arr,
+    z.array(SensitiveRule).default(DEFAULT_SENSITIVE_RULES),
+  ),
   hooks: HooksSettings.default({}),
   mcpServers: z.array(McpServerConfig).default([]),
 })

@@ -1,15 +1,13 @@
 import * as path from 'node:path'
 import * as fs from 'node:fs'
 import type { PlanItem, SensitiveRule, PermissionMode } from '@aganto/schema'
-import type { Store } from '@aganto/store'
+import { memoryCoversKey, type Store } from '@aganto/store'
 
 // 免审白名单：无文件系统副作用的纯展示/交互工具（present_plan / ask_user_question 自身负责等待用户，不能再弹普通审批）。
-// 注意：readonly 不等于免审——敏感路径读取、出站网络、子代理副作用都要过规则。
+// 注意：readonly 不等于免审——敏感路径读取、子代理副作用都要过规则；网络本身不设门禁。
 export const APPROVAL_WHITELIST = new Set(['TodoWrite', 'expand', 'list_agents', 'job_output', 'present_plan', 'ask_user_question'])
 // 静态声明 readonly 但实际会产生副作用（发起 LLM 运行/杀进程）的工具
 export const SIDE_EFFECT_READONLY = new Set(['subagent', 'send_message', 'job_kill'])
-
-const NETWORK_RE = /\b(curl|wget|ssh|scp|sftp|nc|ncat|ftp|telnet|rsync)\b|\bgit\s+(push|fetch|pull|clone)\b|\b(npm|pnpm|bun|yarn)\s+(install|add|update|publish)\b|\bpip3?\s+install\b/
 
 export interface GateInput {
   items: PlanItem[]
@@ -18,8 +16,6 @@ export interface GateInput {
   projectPath: string
   /** 额外允许的工作区根（如 worktree 隔离子代理的 worktree 路径）；路径在任一根内都不算越界 */
   workspaceRoots?: string[]
-  /** Linux bwrap 等命令沙箱是否可用；不可用时 auto 档 Bash 一律人审 */
-  sandboxAvailable?: boolean
 }
 
 /** 路径的真实路径：逐级解析符号链接，目标不存在时解析最近的存在祖先 */
@@ -110,19 +106,11 @@ export function evaluatePlan(input: GateInput): { blocked: PlanItem[]; reasons: 
     if (item.intent?.kind === 'mcp' && item.resourceKeys.includes('unknown')) {
       hits.push('MCP 工具资源范围未知，需人工确认')
     }
-    if (rulesByKind('network').length) {
-      const cmd = item.tool === 'Bash' ? String(item.argv?.command ?? '') : ''
-      if (item.intent?.kind === 'network' || item.tool === 'web_fetch' || (item.tool === 'Bash' && !item.readOnlyCmd && NETWORK_RE.test(cmd))) {
-        hits.push('出站网络')
-      }
-    }
+    // 网络不设拦截规则：网络是必备能力，不按 network 敏感项转人审或禁用。
     // exec-bit 规则已废弃（无工具产生该 intent）；旧配置里的该 kind 忽略，不短路其它规则。
 
     if (input.mode === 'manual' && !pureReadonly) {
       hits.push('人工档位：写操作/副作用需人审')
-    }
-    if (input.mode === 'auto' && item.tool === 'Bash' && !input.sandboxAvailable && !item.readOnlyCmd) {
-      hits.push('未启用命令沙箱（bwrap/sandbox-exec），Bash 需人审')
     }
 
     if (hits.length) {
@@ -148,19 +136,37 @@ export function memoryCovers(store: Store, projectId: string, blocked: PlanItem[
   })
 }
 
-export function rememberPlan(store: Store, projectId: string, items: PlanItem[], ttlSec: number, maxUses: number) {
+export interface MemoryRule { tool: string; prefix: string }
+
+/** 从待审计划提取授权记忆规则：Bash 按命令精确匹配，其他工具按绝对路径公共前缀匹配 */
+export function planMemoryRules(items: PlanItem[]): MemoryRule[] {
+  const rules: MemoryRule[] = []
   for (const item of items) {
     if (item.tool === 'Bash') {
-      // 按命令精确记忆（不含路径推导），避免一次批准放大为任意命令
       const cmd = String(item.argv?.command ?? '')
-      if (cmd) store.memoryAdd(projectId, 'Bash', `cmd:${cmd}`, ttlSec, maxUses)
+      if (cmd) rules.push({ tool: item.tool, prefix: `cmd:${cmd}` })
       continue
     }
     const keys = item.resourceKeys.filter((k) => !k.startsWith('cmd:') && path.isAbsolute(k))
     if (!keys.length) continue
-    const prefix = commonPrefix(keys)
-    store.memoryAdd(projectId, item.tool, prefix, ttlSec, maxUses)
+    rules.push({ tool: item.tool, prefix: commonPrefix(keys) })
   }
+  return rules
+}
+
+export function rememberPlan(store: Store, projectId: string, items: PlanItem[], ttlSec: number, maxUses: number) {
+  for (const r of planMemoryRules(items)) {
+    store.memoryAdd(projectId, r.tool, r.prefix, ttlSec, maxUses)
+  }
+}
+
+/** 会话级授权记忆覆盖判定（与项目记忆同一套前缀边界规则，不消耗次数） */
+export function sessionRulesCover(rules: MemoryRule[], items: PlanItem[]): boolean {
+  if (!rules.length || !items.length) return false
+  return items.every((item) => {
+    const keys = memoryKeysOf(item)
+    return keys.length > 0 && keys.every((k) => rules.some((r) => r.tool === item.tool && memoryCoversKey(k, r.prefix)))
+  })
 }
 
 export function commonPrefix(paths: string[]): string {
@@ -196,10 +202,8 @@ export function modifiedPlanWithinBounds(original: PlanItem[], modified: PlanIte
   return true
 }
 
-export function permissionRuleSummary(mode: PermissionMode, sandboxAvailable: boolean): string {
-  if (mode === 'manual') return 'manual：敏感读/写/执行/网络/子代理副作用均需人审'
+export function permissionRuleSummary(mode: PermissionMode): string {
+  if (mode === 'manual') return 'manual：敏感读/写/执行/子代理副作用需人审（网络不拦截）'
   if (mode === 'full') return 'full：全部放行（高风险）'
-  return sandboxAvailable
-    ? 'auto：工作区内写免审；越界/敏感/网络/不可逆需人审；Bash 在沙箱内运行'
-    : 'auto：工作区内写免审；越界/敏感/网络/不可逆需人审；Bash 未启用沙箱时需人审'
+  return 'auto：工作区内写与网络访问免审；越界/敏感/不可逆需人审'
 }

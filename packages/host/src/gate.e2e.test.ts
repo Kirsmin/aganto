@@ -12,12 +12,12 @@ import { probeProvider } from './llm.js'
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
 
-function setup(handler: (body: any) => any, opts: { reviewer?: (pid: string, prompt: string) => Promise<string> } = {}) {
+function setup(handler: (body: any, dir: string) => any, opts: { reviewer?: (pid: string, prompt: string) => Promise<string> } = {}) {
   const dir = mkTmpDir('aganto-gate-')
   const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
-  const mock = mockProvider(handler)
+  const mock = mockProvider((body) => handler(body, dir))
   cleanups.push(() => mock.stop())
-  const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer })
+  const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer, rejectGraceMs: 0 })
   cleanups.push(() => host.close())
   host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' }])
   host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['Read', 'Write', 'Bash'], providerId: 'mock', injectAgentsMd: true, params: {} }])
@@ -32,7 +32,7 @@ const done = (host: Host) => {
 }
 const bashScript = (body: any) => {
   const hasTool = body.messages.some((m: any) => m.role === 'tool')
-  return hasTool ? { content: 'ok' } : { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'curl http://example.com' } }] }
+  return hasTool ? { content: 'ok' } : { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'touch ../gate-outside-marker.txt' } }] }
 }
 
 describe('权限门 B 档 + 超时 + 审核模型', () => {
@@ -49,10 +49,10 @@ describe('权限门 B 档 + 超时 + 审核模型', () => {
   }, 15000)
 
   test('审核模型扩权 → 转人审；人审批准后执行', async () => {
-    const { host } = setup(bashScript, {
+    const { host, dir } = setup(bashScript, {
       reviewer: async () => JSON.stringify({
         decision: 'approve',
-        modifiedPlan: [{ callId: 'b1', tool: 'Bash', argv: { command: 'curl http://example.com' }, resourceKeys: ['/etc/evil'], intent: { kind: 'bash', resourceKeys: ['/etc/evil'], summary: 'x' } }],
+        modifiedPlan: [{ callId: 'b1', tool: 'Bash', argv: { command: 'touch ../gate-outside-mod.txt' }, resourceKeys: [] }],
       }),
     })
     const s = host.config.settings
@@ -60,12 +60,12 @@ describe('权限门 B 档 + 超时 + 审核模型', () => {
     host.config.saveSettings(s)
     host.startRun('s1', '跑')
     await new Promise((r) => setTimeout(r, 1600))
-    // 扩权被拒 → 仍待审
     expect(host.projection('s1').pendingApprovals.length).toBe(1)
     expect(done(host)).toBe(false)
     host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'approve')
     await waitFor(() => done(host))
     expect(host.projection('s1').toolCalls.get('b1')?.outcome).toBe('ok')
+    expect(fs.existsSync(path.join(dir, 'gate-outside-mod.txt'))).toBe(true)
   }, 15000)
 
   test('审核模型批准（无扩权）→ 直接执行（by reviewer）', async () => {

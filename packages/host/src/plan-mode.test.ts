@@ -6,13 +6,10 @@ import { Host } from './host.js'
 import { buildApp } from './server.js'
 import { Auth } from './auth.js'
 import { mockProvider, waitFor } from './mock-provider.js'
-import { sandboxAvailable, resetSandboxCache } from '@aganto/tools'
 import { GIT_READONLY_OPS } from '@aganto/schema'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
-  delete process.env.AGANTO_SANDBOX
-  resetSandboxCache()
   for (const c of cleanups.splice(0)) { try { c() } catch {} }
 })
 
@@ -117,8 +114,8 @@ function await0Setup() {
   return { host, dataDir: path.join(dir, 'data') }
 }
 
-describe('计划模式：present_plan 与沙箱保护', () => {
-  test('开启计划模式：Write 被硬策略拒绝、Bash 在只读沙箱无法写盘；按钮同意后同轮退出并写入文件', async () => {
+describe('计划模式：present_plan 与权限硬策略保护', () => {
+  test('开启计划模式：Write 与非只读 Bash 被策略拒绝不写盘；按钮同意后同轮退出并写入文件', async () => {
     const { host, ws, http, runFinished, setHandler } = await setup({
       tools: ['Read', 'Write', 'Edit', 'Bash'],
     })
@@ -229,17 +226,13 @@ describe('计划模式：present_plan 与沙箱保护', () => {
     await new Promise((r) => setTimeout(r, 200))
     expect(host.projection('s1').runs[0].finishedSeq).toBeUndefined() // 未被 full 自动放行
     expect(fs.existsSync(path.join(ws, 'full-forbidden.txt'))).toBe(false)
-    expect(host.projection('s1').events.some((e) => e.t === 'approval.requested')).toBe(false)
+    expect(host.projection('s1').events.some((e) => e.t === 'approval.decided' && e.payload.decision === 'approve')).toBe(false)
     host.decidePlan(host.projection('s1').pendingPlan!.planId, 'approve')
     await waitFor(runFinished, 10000)
     expect(fs.readFileSync(path.join(ws, 'full-allowed.txt'), 'utf8')).toBe('yes')
   }, 20000)
 
-  test('无 bwrap 沙箱时计划模式 fail-closed：只读命令可执行，非只读命令硬拒绝不写盘', async () => {
-    if (sandboxAvailable()) {
-      process.env.AGANTO_SANDBOX = 'off'
-      resetSandboxCache()
-    }
+  test('无沙箱时计划模式 fail-closed：只读命令直接在本机执行，非只读命令拒绝不写盘', async () => {
     const { host, ws, runFinished, setHandler } = await setup({
       tools: ['Bash'],
     })
@@ -249,14 +242,13 @@ describe('计划模式：present_plan 与沙箱保护', () => {
       if (!ids.has('w1')) return { toolCalls: [{ id: 'w1', name: 'Bash', args: { command: 'echo x > no-sandbox-out.txt' } }] }
       return { content: 'fin' }
     })
-    expect(sandboxAvailable()).toBe(false)
     host.setPlanMode('s1', true)
     host.startRun('s1', '无沙箱计划')
     await waitFor(runFinished, 10000)
     expect(host.projection('s1').toolCalls.get('ro')?.outcome).toBe('ok')
     expect(host.projection('s1').toolCalls.get('w1')?.outcome).toBe('error')
     expect(fs.existsSync(path.join(ws, 'no-sandbox-out.txt'))).toBe(false)
-    expect(host.projection('s1').events.some((e) => e.t === 'approval.requested')).toBe(false)
+    expect(host.projection('s1').events.some((e) => e.t === 'approval.decided' && e.payload.decision === 'approve')).toBe(false)
   }, 20000)
 
   test('软中断与宿主重启后不残留 pendingPlan；计划模式开关在重启后保留', async () => {
@@ -310,17 +302,28 @@ describe('结构化提问 ask_user_question 与无头/子会话隔离', () => {
     expect(JSON.parse(answerContent).answers[qText]).toBe('PG')
   }, 20000)
 
-  test('full 档禁用 ask_user_question：立即拒绝返回模型而不挂起；子会话与无头模式不提供该工具', async () => {
-    const { host, runFinished, setHandler } = await setup({ tools: ['Read', 'ask_user_question'], permission: 'full' })
+  test('full 档允许 ask_user_question：挂起等待用户点击回答并返回 answers；子会话与无头模式不提供该工具', async () => {
+    const { host, http, runFinished, setHandler } = await setup({ tools: ['Read', 'ask_user_question'], permission: 'full' })
+    const qText = '完全权限下选择哪个方向'
+    let answerContent = ''
     setHandler((body) => {
-      const hasTool = (body.messages as any[]).some((m) => m.role === 'tool')
-      if (!hasTool) return { toolCalls: [{ id: 'qfull', name: 'ask_user_question', args: { questions: [{ question: 'Q?', options: [{ label: '1' }, { label: '2' }] }] } }] }
-      return { content: '自行决定继续' }
+      const tm = (body.messages as any[]).find((m) => m.role === 'tool')
+      if (!tm) return { toolCalls: [{ id: 'qfull', name: 'ask_user_question', args: { questions: [{ question: qText, header: 'Q', options: [{ label: '方案A' }, { label: '方案B' }], multi_select: false }] } }] }
+      answerContent = String(tm.content)
+      return { content: '已根据选择继续' }
     })
     host.startRun('s1', 'full 提问')
+    await waitFor(() => host.projection('s1').pendingQuestion !== null, 10000)
+    await new Promise((r) => setTimeout(r, 120))
+    expect(host.projection('s1').pendingQuestion).not.toBeNull()
+    expect(host.projection('s1').pendingApprovals.length).toBe(0)
+    expect(host.projection('s1').toolCalls.get('qfull')?.finishedSeq).toBeUndefined()
+    const qid = host.projection('s1').pendingQuestion!.questionId
+    const r = await http('/api/question', 'POST', { questionId: qid, outcome: 'answered', answers: { [qText]: '方案B' } })
+    expect(r.status).toBe(200)
     await waitFor(runFinished, 10000)
-    expect(host.projection('s1').pendingQuestion).toBeNull()
-    expect(host.projection('s1').toolCalls.get('qfull')?.outcome).toBe('error')
+    expect(JSON.parse(answerContent).answers[qText]).toBe('方案B')
+    expect(host.projection('s1').toolCalls.get('qfull')?.outcome).toBe('ok')
 
     expect(host.buildToolList('s1').map((t) => t.name)).toContain('ask_user_question')
     host.store.putSession({
@@ -334,6 +337,7 @@ describe('结构化提问 ask_user_question 与无头/子会话隔离', () => {
     const { host } = await0SetupInteractiveFalse()
     expect(host.planModeEffective('s1')).toBe(false)
     expect(() => host.setPlanMode('s1', true)).toThrow()
+    expect(host.buildToolList('s1').map((t) => t.name)).not.toContain('ask_user_question')
   })
 })
 

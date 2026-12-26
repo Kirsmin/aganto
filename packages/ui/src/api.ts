@@ -100,7 +100,7 @@ export const api = {
   patchQueue: (id: string, text: string) => req('PATCH', `/api/queue/${encodeURIComponent(id)}`, { text }),
   deleteQueue: (id: string) => req('DELETE', `/api/queue/${encodeURIComponent(id)}`),
   sendQueue: (id: string) => req('POST', `/api/queue/${encodeURIComponent(id)}/send`),
-  approval: (body: { approvalId: string; decision: 'approve' | 'reject'; remember?: boolean; feedback?: string }) =>
+  approval: (body: { approvalId: string; decision: 'approve' | 'reject'; remember?: boolean; sessionRemember?: boolean; feedback?: string }) =>
     req('POST', '/api/approval', body),
   permission: (projectId: string, mode: PermissionMode) => req('POST', '/api/permission', { projectId, mode }),
 

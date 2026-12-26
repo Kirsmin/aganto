@@ -25,18 +25,27 @@ const reviewFailure = computed<string>(() => {
   return (id && approvalReviewFailures.value.get(id)) || ''
 })
 
-// “记住”是项目级授权记忆（settings.approvalMemory），不是本会话
-const rememberMinutes = computed(() => {
-  const ttl = Number(store.settings?.approvalMemory?.ttlSec ?? 1800)
-  if (!Number.isFinite(ttl) || ttl <= 0) return 0
-  return Math.max(1, Math.round(ttl / 60))
+const now = ref(Date.now())
+let graceTimer: ReturnType<typeof setInterval> | null = null
+const graceUntil = computed(() => {
+  const id = pendingApproval.value?.approvalId
+  return id ? (store.approvalGrace[id] ?? 0) : 0
 })
-const rememberLabel = computed(() => (rememberMinutes.value ? `在本项目中记住 ${rememberMinutes.value} 分钟` : '在本项目中记住此类操作'))
-const rememberTip = computed(() =>
-  rememberMinutes.value
-    ? `批准并在本项目内记住同类操作 ${rememberMinutes.value} 分钟（Ctrl/⌘+Enter）`
-    : '批准并在本项目内记住同类操作（Ctrl/⌘+Enter）',
-)
+const graceActive = computed(() => graceUntil.value > now.value)
+const graceSecondsText = computed(() => Math.max(0, (graceUntil.value - now.value) / 1000).toFixed(1))
+const gracePct = computed(() => graceActive.value ? Math.max(0, Math.min(100, ((graceUntil.value - now.value) / 3000) * 100)) : 0)
+
+watch(graceActive, (active) => {
+  if (graceTimer) { clearInterval(graceTimer); graceTimer = null }
+  if (active) {
+    now.value = Date.now()
+    graceTimer = setInterval(() => { now.value = Date.now() }, 100)
+  }
+}, { immediate: true })
+
+function stopGraceTimer() {
+  if (graceTimer) { clearInterval(graceTimer); graceTimer = null }
+}
 
 const title = computed(() => {
   const n = items.value.length
@@ -59,14 +68,14 @@ function rowsFor(it: any): DiffRow[] {
 function isShell(it: any): boolean { return it?.tool === 'Bash' }
 function itemCmd(it: any): string { return String(it?.argv?.command ?? argSummary(it?.tool, it?.argv)) }
 
-async function decide(decision: 'approve' | 'reject', remember = false) {
+async function decide(decision: 'approve' | 'reject', remember = false, sessionRemember = false) {
   const pa = pendingApproval.value
   if (!pa || deciding.value) return
   const approvalId = pa.approvalId
   deciding.value = true
   try {
     const fb = decision === 'reject' ? rejectFeedback.value.trim() : ''
-    await api.approval({ approvalId, decision, remember: remember || undefined, ...(fb ? { feedback: fb } : {}) })
+    await api.approval({ approvalId, decision, ...(remember ? { remember: true } : {}), ...(sessionRemember ? { sessionRemember: true } : {}), ...(fb ? { feedback: fb } : {}) })
     if (store.serverApproval && (store.serverApproval.approvalId === approvalId || !store.serverApproval.approvalId)) {
       store.serverApproval = null
     }
@@ -108,13 +117,13 @@ function onKey(e: KeyboardEvent) {
   if (act === 'none') return
   e.preventDefault()
   e.stopPropagation()
-  if (act === 'approve') void decide('approve', false)
-  else if (act === 'approve-remember') void decide('approve', true)
+  if (act === 'approve') void decide('approve', false, false)
+  else if (act === 'approve-remember') void decide('approve', false, true)
   else void decide('reject')
 }
 
 onMounted(() => window.addEventListener('keydown', onKey, true))
-onUnmounted(() => window.removeEventListener('keydown', onKey, true))
+onUnmounted(() => { window.removeEventListener('keydown', onKey, true); stopGraceTimer() })
 </script>
 
 <template>
@@ -122,6 +131,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
     <div class="ah" :class="{ clickable: minimized }" @click="minimized && (minimized = false)">
       <span class="adot" aria-hidden="true"></span>
       <span class="akind">{{ title }}</span>
+      <span v-if="graceUntil" class="ag-head-tag mono">{{ graceSecondsText }}s</span>
       <span v-if="queueTotal > 1" class="aq-count" :title="`还有 ${queueTotal - 1} 项待确认`">1/{{ queueTotal }}</span>
       <span v-if="minimized" class="apeek">{{ argSummary(items[0]?.tool, items[0]?.argv) }}</span>
       <button class="icon-btn xs amin" type="button" :title="minimized ? '展开' : '最小化'" @click.stop="minimized = !minimized">
@@ -130,6 +140,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
     </div>
 
     <div v-if="!minimized" class="ab">
+      <div v-if="graceUntil" class="ag-grace" role="status" data-testid="approval-grace-banner">
+        <div class="ag-grace-row">
+          <span class="ag-grace-title">{{ graceActive ? `${graceSecondsText}s 后拒绝执行` : '即将拒绝' }}</span>
+          <span class="ag-grace-hint">可点「同意一次」「本次会话始终同意」或切换权限放行</span>
+        </div>
+        <div class="ag-grace-bar"><div class="ag-grace-fill" :style="{ width: gracePct + '%' }"></div></div>
+      </div>
       <div v-if="reviewFailure" class="appr-review-failed" role="alert">
         <Icon name="alert-triangle" size="sm" class="arf-ic" />
         <span class="arf-main">
@@ -182,14 +199,14 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
         @keydown.esc.stop="() => {}"
       />
       <div class="abtns">
-        <button v-if="items.length > 0" class="btn sec" type="button" :disabled="deciding" :title="rememberTip" @click="decide('approve', true)">
-          {{ rememberLabel }}
+        <button v-if="items.length > 0" class="btn sec" type="button" :disabled="deciding" title="批准并在本次会话内始终同意同类操作（Ctrl/⌘+Enter）" data-action="approve-session" @click="decide('approve', false, true)">
+          本次会话始终同意
         </button>
-        <button class="btn sec" type="button" :disabled="deciding" title="仅拒绝本次操作（Esc）" @click="decide('reject')">
+        <button class="btn sec" type="button" :disabled="deciding" :title="graceUntil ? '立即拒绝，不再等待倒计时（Esc）' : '仅拒绝本次操作（Esc）'" data-action="reject-approval" @click="decide('reject')">
           拒绝 <span class="btn-cap">Esc</span>
         </button>
-        <button class="btn pri" type="button" :disabled="deciding" title="仅批准本次操作（Enter）" @click="decide('approve', false)">
-          允许 <span class="btn-cap">↵</span>
+        <button class="btn pri" type="button" :disabled="deciding" title="仅批准本次操作（Enter）" data-action="approve-once" @click="decide('approve', false, false)">
+          同意一次 <span class="btn-cap">↵</span>
         </button>
       </div>
     </div>
@@ -211,6 +228,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
 .adot::before { content: ''; width: 6px; height: 6px; border-radius: var(--radius-full); background: var(--color-warning); }
 .akind { flex: none; color: var(--color-text); font-size: var(--text-lg); line-height: var(--leading-normal); font-weight: var(--weight-medium); }
 .aq-count { flex: none; font-size: var(--text-2xs); color: var(--color-text-muted); background: var(--color-fill-2); border-radius: var(--radius-full); padding: 1px 7px; }
+.ag-head-tag { flex: none; font-size: var(--text-xs); color: var(--color-warning); background: var(--color-warning-soft); border-radius: var(--radius-full); padding: 2px 8px; font-variant-numeric: tabular-nums; }
+.ag-grace { padding: 8px 10px; border-radius: var(--radius-md); background: var(--color-warning-soft); border: var(--p-hairline) solid var(--color-warning-bd, var(--color-line)); display: flex; flex-direction: column; gap: 6px; }
+.ag-grace-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; font-size: var(--text-xs); }
+.ag-grace-title { color: var(--color-warning); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; flex: none; }
+.ag-grace-hint { color: var(--color-text-muted); font-size: var(--text-2xs); }
+.ag-grace-bar { height: 3px; border-radius: var(--radius-full); background: var(--color-fill-2); overflow: hidden; }
+.ag-grace-fill { height: 100%; background: var(--color-warning); transition: width 100ms linear; }
 .apeek { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-faint); font-size: var(--text-xs); font-family: var(--font-mono); margin-left: var(--space-2); }
 .amin { margin-left: auto; }
 

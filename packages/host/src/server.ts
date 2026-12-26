@@ -305,6 +305,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       todos: proj.todos,
       pendingApproval: pending ? { approvalId: pending.approvalId, planId: pending.planId, items: pending.items, reasons: pending.reasons } : null,
       pendingApprovals: proj.pendingApprovals.map((a) => ({ approvalId: a.approvalId, planId: a.planId, items: a.items, reasons: a.reasons })),
+      approvalGrace: host.approvalGate.graceMapForSession(id),
       planMode: host.planModeEffective(id),
       pendingPlan: proj.pendingPlan,
       pendingQuestion: proj.pendingQuestion,
@@ -371,7 +372,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   // ---------- approval / permission ----------
   app.post('/api/approval', async (c) => {
     const body = ApprovalDecision.parse(await c.req.json())
-    const r = host.decideApproval(body.approvalId, body.decision, undefined, body.remember ?? false, 'user', body.feedback)
+    const r = host.decideApproval(body.approvalId, body.decision, undefined, body.remember ?? false, 'user', body.feedback, { sessionRemember: body.sessionRemember })
     return c.json(r, r.ok ? 200 : 400)
   })
 
@@ -413,6 +414,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       host.commit(leads.map((lead) => ({ t: 'permission.change' as const, projectId, sessionId: lead.id, payload: { from, to: mode, by: 'user' as const } })))
     }
     host.broadcast({ type: 'permission', projectId, mode })
+    host.onPermissionModeChanged(projectId, mode)
     return c.json({ ok: true })
   })
 
@@ -820,7 +822,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
               if (!filtered.length) return
               state.cursor = Math.max(state.cursor, ...filtered.map((e: any) => e.seq))
               ws.send(JSON.stringify({ type: 'events', events: filtered }))
-            } else if (msg.type === 'delta' || msg.type === 'run' || msg.type === 'session') {
+            } else if (msg.type === 'delta' || msg.type === 'run' || msg.type === 'session' || msg.type === 'approval-grace') {
               if (state.sessions.has(msg.sessionId)) ws.send(JSON.stringify(msg))
             } else if (msg.type === 'queue') {
               // 仅推送给订阅了该项目会话的设备

@@ -199,7 +199,7 @@ async function waitRunIdle(page, timeout = 20000) {
     ok('selection quote inserts markdown blockquote into composer', quoted.includes('> '))
     await page.fill('.ph', '')
 
-    // ---------- 6. 计划模式：沙箱拦写 + 按钮拒绝带意见 + 再呈递 + 按钮同意执行（full 档也不绕过） ----------
+    // ---------- 6. 计划模式：策略拦写 + 按钮拒绝带意见 + 再呈递 + 按钮同意执行（full 档也不绕过） ----------
     // 新建干净草稿，选 default 模式并在草稿预开计划模式；把当前 ws 项目权限设为 full 检验 full 不绕过
     await page.click('.btn-new-chat')
     await page.waitForTimeout(300)
@@ -220,7 +220,7 @@ async function waitRunIdle(page, timeout = 20000) {
 
     await page.waitForSelector('[data-testid="plan-card"]', { timeout: 20000 })
     ok('plan mode Write attempt did not write forbidden file', !fs.existsSync(path.join(WS, 'e2e-forbidden-plan.txt')))
-    ok('plan mode Bash in read-only sandbox could not write canary file', !fs.existsSync(path.join(WS, 'e2e-canary-should-not-exist.txt')))
+    ok('plan mode Bash policy block could not write canary file', !fs.existsSync(path.join(WS, 'e2e-canary-should-not-exist.txt')))
     ok('plan mode still active while plan card pending', (await page.locator('[data-testid="plan-mode-toggle"]').getAttribute('aria-pressed')) === 'true')
     ok('plan card shows first version content', ((await page.locator('.plan-card .pc-body').textContent()) || '').includes('E2E_PLAN_V1'))
     await shot(page, '31-plan-card-v1')

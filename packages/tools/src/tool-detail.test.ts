@@ -7,7 +7,6 @@ import { editTool } from './edit.js'
 import { bashTool } from './bash.js'
 import { presentPlanTool } from './present-plan.js'
 import { askUserQuestionTool } from './ask-user-question.js'
-import { sandboxAvailable } from './sandbox.js'
 import { makeCtx, makeTmpDir } from './testutil.js'
 
 function text(v: any): string {
@@ -162,7 +161,7 @@ describe('present_plan / ask_user_question 工具', () => {
   })
 })
 
-describe('Bash 参数 cwd 与只读沙箱保护', () => {
+describe('Bash 参数 cwd 与宿主直接执行', () => {
   test('cwd 子目录执行与不存在 cwd 拒绝', async () => {
     const dir = await makeTmpDir()
     await fs.mkdir(path.join(dir, 'sub'))
@@ -174,23 +173,23 @@ describe('Bash 参数 cwd 与只读沙箱保护', () => {
     expect(bad.isError).toBe(true)
   })
 
-  test('bwrap 只读沙箱：可读文件、不可写工作区文件、私有 tmp 可写但不落宿主', async () => {
-    if (!sandboxAvailable()) return
+  test('Bash 直接在宿主执行：真实 HOME 与真实文件系统落盘，AGANTO_SANDBOX 开关不再影响', async () => {
     const dir = await makeTmpDir()
-    const p = path.join(dir, 'keep.txt')
-    await fs.writeFile(p, 'original')
-    const { ctx } = makeCtx(dir, { sandboxReadonly: true })
-    const ok = await bashTool.execute({ command: 'cat keep.txt' }, ctx)
-    expect(ok.isError).toBeFalsy()
-    expect(text(ok)).toBe('original')
-    const w1 = await bashTool.execute({ command: 'echo hacked > keep.txt' }, ctx)
-    expect(w1.isError).toBe(true)
-    const w2 = await bashTool.execute({ command: 'touch brand-new-file.txt' }, ctx)
-    expect(w2.isError).toBe(true)
-    expect(await fs.readFile(p, 'utf8')).toBe('original')
-    expect(await fs.exists(path.join(dir, 'brand-new-file.txt'))).toBe(false)
-    const tmpW = await bashTool.execute({ command: 'echo temp > /tmp/scratch && cat /tmp/scratch' }, ctx)
-    expect(tmpW.isError).toBeFalsy()
-    expect(text(tmpW)).toContain('temp')
-  }, 15000)
+    const prev = process.env.AGANTO_SANDBOX
+    process.env.AGANTO_SANDBOX = 'on'
+    try {
+      const { ctx } = makeCtx(dir)
+      const r = await bashTool.execute({ command: 'printf "%s" "$HOME" > home-out.txt && echo new > brand-new-file.txt' }, ctx)
+      expect(r.isError).toBeFalsy()
+      expect(await fs.readFile(path.join(dir, 'home-out.txt'), 'utf8')).toBe(process.env.HOME ?? '')
+      expect(await fs.exists(path.join(dir, 'brand-new-file.txt'))).toBe(true)
+      const tmpFile = path.join(dir, 'scratch-real.txt')
+      const tmpW = await bashTool.execute({ command: `echo temp > ${JSON.stringify(tmpFile)} && cat ${JSON.stringify(tmpFile)}` }, ctx)
+      expect(tmpW.isError).toBeFalsy()
+      expect(await fs.readFile(tmpFile, 'utf8')).toBe('temp\n')
+    } finally {
+      if (prev === undefined) delete process.env.AGANTO_SANDBOX
+      else process.env.AGANTO_SANDBOX = prev
+    }
+  })
 })

@@ -90,7 +90,7 @@ export interface SubagentService {
 export interface JobInfo { jobId: string; command: string; done: boolean; exitCode: number | null }
 
 export interface JobService {
-  start(command: string, cwd: string, timeoutSec: number, sandbox?: boolean): Promise<{ jobId: string; preview: string }>
+  start(command: string, cwd: string, timeoutSec: number): Promise<{ jobId: string; preview: string }>
   output(jobId: string, offset?: number): { output: string; total: number; done: boolean; exitCode: number | null; command: string; nextOffset: number; droppedChars?: number }
   kill(jobId: string): { ok: boolean; alreadyDone: boolean }
   list(): JobInfo[]
@@ -109,10 +109,6 @@ export interface ToolContext {
   workspaceRoot: string // project 根（绝对）
   signal: AbortSignal
   deadlineMs: number // 默认 120_000
-  /** 在 OS 沙箱中执行（auto 档免审 Bash）；缺省 false */
-  sandbox?: boolean
-  /** 在只读 OS 沙箱中执行 Bash（workspace 只读挂载）；优先于 sandbox */
-  sandboxReadonly?: boolean
   /** 当前会话实际可用工具名，用于工具错误/续读提示不引导不存在的工具 */
   enabledTools?: string[]
   services: {

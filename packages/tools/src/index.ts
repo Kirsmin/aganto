@@ -20,7 +20,6 @@ export { decodeTextBytes, materializeContent } from './text-codec.js'
 export { grepBackend, setRgPath, rgBinary } from './grep.js'
 export { bashResourceKeys } from './bash.js'
 export { analyzeBashReadOnly, type BashReadOnlyResult } from './bash-readonly.js'
-export { sandboxBackend, sandboxAvailable, sandboxedBashArgv, resetSandboxCache } from './sandbox.js'
 export { discoverSkills, findSkill, parseSkillMd, formatSkillsIndex, type Skill } from './skills.js'
 
 import type { ToolDef } from './types.js'
