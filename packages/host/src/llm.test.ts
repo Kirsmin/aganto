@@ -1,7 +1,10 @@
 import { describe, test, expect } from 'bun:test'
 import { buildRequestBody, chatToResponsesInput, parseRetryAfterMs, parseUsage, sleepAbortable, streamChat, applyProviderTier, fetchProviderModels, modelsEndpoint } from './llm.js'
 import { mockProvider } from './mock-provider.js'
-import { resolveProviderModel, providerModels, type ProviderProfile } from '@aganto/schema'
+import { resolveProviderModel, providerModels, ToolParams, type ProviderProfile } from '@aganto/schema'
+import { z } from 'zod'
+import { zodToJsonSchema } from 'zod-to-json-schema'
+import { createBuiltinTools } from '@aganto/tools'
 
 function providerModelsLegacy(): string {
   return providerModels({ model: 'legacy-m' })[0]?.model ?? ''
@@ -207,6 +210,50 @@ describe('capability 硬规则', () => {
     expect(retries.length).toBe(1)
     expect(retries[0].attempt).toBe(1)
     expect(retries[0].error).toContain('503')
+  })
+})
+
+describe('工具 JSON Schema 请求体兼容', () => {
+  const toolsOf = (defs: { name: string; description: string; params: any }[]) =>
+    defs.map((d) => ({ type: 'function' as const, function: { name: d.name, description: d.description, parameters: zodToJsonSchema(d.params, { target: 'openApi3' }) } }))
+
+  test('openApi3 布尔 exclusiveMinimum/Maximum 在 chat 与 responses 请求体中转为数值且不修改原对象', () => {
+    const schema = z.object({
+      n: z.number().int().positive().optional(),
+      m: z.number().lt(10).optional(),
+      arr: z.array(z.number().gt(-5)),
+    })
+    const tools = [{ type: 'function' as const, function: { name: 'bounds', description: '', parameters: zodToJsonSchema(schema, { target: 'openApi3' }) as any } }]
+    expect(tools[0].function.parameters.properties.n.exclusiveMinimum).toBe(true)
+
+    const chat = buildRequestBody(base, [], tools, {}, true)
+    const cp = chat.tools[0].function.parameters
+    expect(cp.properties.n).toEqual({ type: 'integer', exclusiveMinimum: 0 })
+    expect(cp.properties.m).toEqual({ type: 'number', exclusiveMaximum: 10 })
+    expect(cp.properties.arr.items).toEqual({ type: 'number', exclusiveMinimum: -5 })
+
+    const resp = buildRequestBody({ ...base, apiStyle: 'responses' }, [], tools, {}, true)
+    expect(resp.tools[0].parameters.properties.n).toEqual({ type: 'integer', exclusiveMinimum: 0 })
+
+    expect(tools[0].function.parameters.properties.n.exclusiveMinimum).toBe(true)
+  })
+
+  test('全部内置工具（含计划模式 present_plan）出站请求体不含布尔 exclusive 边界，Bash timeout 为整数 minimum:1', () => {
+    const defs = createBuiltinTools().filter((d) => d.name !== 'present_plan')
+    const tools = toolsOf([...defs, { name: 'present_plan', description: '', params: ToolParams.present_plan }])
+    for (const style of ['chat', 'responses'] as const) {
+      const body = buildRequestBody({ ...base, apiStyle: style }, [], tools, {}, true)
+      const raw = JSON.stringify(body.tools)
+      expect(raw).not.toContain('"exclusiveMinimum":true')
+      expect(raw).not.toContain('"exclusiveMinimum":false')
+      expect(raw).not.toContain('"exclusiveMaximum":true')
+      expect(raw).not.toContain('"exclusiveMaximum":false')
+      const bash = body.tools.find((t: any) => (t.function?.name ?? t.name) === 'Bash')
+      const params = bash.function?.parameters ?? bash.parameters
+      expect(params.properties.timeout).toEqual({ type: 'integer', minimum: 1 })
+    }
+    expect(ToolParams.Bash.safeParse({ command: 'ls', timeout: 1000 }).success).toBe(true)
+    expect(ToolParams.Bash.safeParse({ command: 'ls', timeout: 0 }).success).toBe(false)
   })
 })
 

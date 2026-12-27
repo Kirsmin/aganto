@@ -41,6 +41,33 @@ function isPlainObject(v: unknown): v is Record<string, any> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
+/** OpenAPI 3.0 布尔 exclusiveMinimum/Maximum 转为数值边界（部分模型服务严格校验会拒绝布尔写法） */
+function normalizeToolSchema(schema: any, seen = new WeakSet<object>()): any {
+  if (Array.isArray(schema)) return schema.map((v) => normalizeToolSchema(v, seen))
+  if (!schema || typeof schema !== 'object') return schema
+  if (seen.has(schema)) return schema
+  seen.add(schema)
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(schema)) out[k] = normalizeToolSchema(v, seen)
+  if (out.exclusiveMinimum === true && typeof out.minimum === 'number') {
+    out.exclusiveMinimum = out.minimum
+    delete out.minimum
+  } else if (out.exclusiveMinimum === true || out.exclusiveMinimum === false) {
+    delete out.exclusiveMinimum
+  }
+  if (out.exclusiveMaximum === true && typeof out.maximum === 'number') {
+    out.exclusiveMaximum = out.maximum
+    delete out.maximum
+  } else if (out.exclusiveMaximum === true || out.exclusiveMaximum === false) {
+    delete out.exclusiveMaximum
+  }
+  return out
+}
+
+function normalizeChatTools(tools: ChatTool[]): ChatTool[] {
+  return tools.map((t) => ({ ...t, function: { ...t.function, parameters: normalizeToolSchema(t.function.parameters) } }))
+}
+
 /** 用户自定义请求体字段合并：extraBody → thinkingLevels[level]（缺省回退旧 thinkingOn/thinkingOff）→ ignoredParams 剔除 */
 function applyUserBodyConfig(profile: ProviderProfile, body: any): any {
   if (isPlainObject(profile.extraBody)) Object.assign(body, profile.extraBody)
@@ -69,7 +96,7 @@ export function buildRequestBody(
   const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
   if (maxTokens !== undefined) body[profile.maxTokensParam ?? 'max_tokens'] = maxTokens
   if (tools?.length && profile.supportsTools) {
-    body.tools = tools
+    body.tools = normalizeChatTools(tools)
     body.tool_choice = 'auto'
   }
   return applyUserBodyConfig(profile, body)
@@ -159,7 +186,7 @@ export function buildResponsesBody(
   const maxTokens = params.maxTokens ?? profile.defaultMaxTokens
   if (maxTokens !== undefined) body[profile.maxTokensParam ?? 'max_output_tokens'] = maxTokens
   if (tools?.length && profile.supportsTools) {
-    body.tools = tools.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters, strict: false }))
+    body.tools = tools.map((t) => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: normalizeToolSchema(t.function.parameters), strict: false }))
     body.tool_choice = 'auto'
   }
   return applyUserBodyConfig(profile, body)

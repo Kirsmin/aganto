@@ -63,7 +63,7 @@ export const ToolParams = {
   Bash: z.object({
     command: z.string(),
     cwd: z.string().optional(),
-    timeout: z.number().int().positive().optional(),
+    timeout: z.number().int().min(1).optional(),
     description: z.string().optional(),
     run_in_background: z.boolean().optional(),
   }),
