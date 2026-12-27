@@ -119,9 +119,20 @@ export function argSummary(tool: string, argv: any): string {
     case 'Bash': return oneLine(a.command ?? '', 120)
     case 'git': return gitArgsSummary(a)
     case 'TodoWrite': {
+      const act = a.action ?? 'set'
+      if (act === 'revise') {
+        const parts: string[] = []
+        if (a.edits?.length) parts.push(`改 ${a.edits.length} 项`)
+        if (a.remove?.length) parts.push(`删 ${a.remove.length} 项`)
+        if (a.append?.length) parts.push(`增 ${a.append.length} 项`)
+        return parts.length ? `修正列表（${parts.join('，')}）` : '修正列表'
+      }
+      const idxs = [...(a.index != null ? [a.index] : []), ...(Array.isArray(a.indices) ? a.indices : [])]
+      if (act === 'start') return `开始第 ${idxs.length ? idxs.join('、') : '?'} 项`
+      if (act === 'complete') return `完成第 ${idxs.length ? idxs.join('、') : '?'} 项`
       const list = Array.isArray(a.todos) ? a.todos : []
       const cur = list.find((t: any) => t.status === 'in_progress')
-      return cur?.content ? oneLine(cur.content, 60) : `${list.length} 项`
+      return cur?.content ? oneLine(cur.content, 60) : `更新列表（${list.length} 项）`
     }
     case 'expand': return String(a.ref ?? '') + (a.offset != null ? ` @${a.offset}` : '')
     case 'subagent': return oneLine(a.description ?? a.prompt ?? '', 60)
@@ -331,7 +342,7 @@ export function toolChips(tool: string, t: ToolPair, diffStats?: { added: number
     return n ? [{ text: `${n} 行`, tone: 'faint' }] : []
   }
   if (tool === 'Grep') {
-    if (!res || res === 'no matches' || /^no matches/i.test(res.trim())) return [{ text: '无匹配', tone: 'faint' }]
+    if (!res || res.trim() === '无匹配' || res === 'no matches' || /^no matches/i.test(res.trim())) return [{ text: '无匹配', tone: 'faint' }]
     const n = res.split('\n').filter(l => l.trim() && !l.startsWith('[')).length
     return n ? [{ text: `${n} 个结果`, tone: 'faint' }] : []
   }
@@ -341,7 +352,7 @@ export function toolChips(tool: string, t: ToolPair, diffStats?: { added: number
     return qs ? [{ text: `${qs} 问`, tone: 'faint' }] : []
   }
   if (tool === 'Glob') {
-    if (!res || /^No files matched/i.test(res.trim())) return [{ text: '无文件', tone: 'faint' }]
+    if (!res || res.startsWith('无匹配文件（') || /^No files matched/i.test(res.trim())) return [{ text: '无文件', tone: 'faint' }]
     const n = res.split('\n').filter(l => l.trim() && !l.startsWith('[')).length
     return n ? [{ text: `${n} 个文件`, tone: 'faint' }] : []
   }

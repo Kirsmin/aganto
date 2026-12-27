@@ -20,10 +20,10 @@ export const askUserQuestionTool: ToolDef = {
   },
   async execute(argv: Args, ctx): Promise<ToolResultValue> {
     const err = questionUniquenessError(argv.questions)
-    if (err) return errResult(`Invalid questions: ${err}. Fix duplicates and call ask_user_question again.`)
+    if (err) return errResult(`问题参数无效：${err}。请修正重复项后重新调用。`)
     const r = await ctx.services.interaction.askQuestion(argv.questions, ctx.signal)
     if (r.outcome === 'dismissed') {
-      return { content: JSON.stringify({ answers: {}, note: 'user dismissed the question prompt without answering' }) }
+      return { content: JSON.stringify({ answers: {}, note: '用户关闭了提问卡片，未作答' }) }
     }
     return { content: JSON.stringify({ answers: r.answers ?? {} }) }
   },

@@ -33,9 +33,9 @@ export const globTool: ToolDef = {
     try {
       stat = await fs.stat(cwd)
     } catch {
-      return errResult(`Glob failed: directory not found: ${cwd}`)
+      return errResult(`目录不存在：${cwd}`)
     }
-    if (!stat.isDirectory()) return errResult(`Glob failed: not a directory: ${cwd}`)
+    if (!stat.isDirectory()) return errResult(`路径不是目录：${cwd}`)
 
     const matches: string[] = []
     let timedOut = false
@@ -47,7 +47,7 @@ export const globTool: ToolDef = {
         cwd, TIMEOUT_MS, ctx.signal,
       ).catch((e: any) => ({ exitCode: 2, stdout: '', stderr: String(e?.message ?? e), timedOut: false }))
       timedOut = r.timedOut
-      if (r.exitCode >= 2) return errResult(`Glob failed for pattern "${argv.pattern}": ${r.stderr.trim()}`)
+      if (r.exitCode >= 2) return errResult(`查找失败（模式 "${argv.pattern}"）：${r.stderr.trim()}`)
       for (const line of r.stdout.split('\n')) {
         if (!line) continue
         matches.push(line.replace(/^\.\//, ''))
@@ -69,7 +69,7 @@ export const globTool: ToolDef = {
           if (matches.length >= COLLECT_CAP) break
         }
       } catch (e: any) {
-        return errResult(`Glob failed for pattern "${argv.pattern}": ${e?.message ?? e}`)
+        return errResult(`查找失败（模式 "${argv.pattern}"）：${e?.message ?? e}`)
       } finally {
         try {
           await iter.return?.()
@@ -94,19 +94,15 @@ export const globTool: ToolDef = {
     const shown = withMtime.slice(0, limit)
     if (shown.length === 0) {
       return {
-        content:
-          `No files matched pattern "${argv.pattern}" under ${cwd}.` +
-          (timedOut ? ' (scan timed out after 30s)' : ''),
+        content: `无匹配文件（模式 "${argv.pattern}"，目录 ${cwd}）` + (timedOut ? '（扫描超过 30s 超时）' : ''),
       }
     }
     let out = shown.map((x) => x.rel).join('\n')
     const notes: string[] = []
     if (withMtime.length > shown.length) {
-      notes.push(
-        `${withMtime.length - shown.length} more matches not shown (limit=${limit}; results ordered by mtime, newest first)`,
-      )
+      notes.push(`另有 ${withMtime.length - shown.length} 个匹配未显示（limit=${limit}，按修改时间新到旧排序）`)
     }
-    if (timedOut) notes.push('scan timed out after 30s; results may be incomplete')
+    if (timedOut) notes.push('扫描超过 30s 超时，结果可能不完整')
     if (notes.length) out += `\n[${notes.join('; ')}]`
     return { content: out }
   },

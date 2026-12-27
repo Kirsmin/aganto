@@ -4,7 +4,6 @@ import * as path from 'node:path'
 import { deleteTool } from './delete.js'
 import { moveTool } from './move.js'
 import { expandTool } from './expand.js'
-import { todoWriteTool } from './todo.js'
 import { makeCtx, makeTmpDir, putBlob } from './testutil.js'
 
 function text(v: any): string {
@@ -28,7 +27,7 @@ describe('Delete', () => {
     const { ctx, stub } = makeCtx(dir)
     const r = await deleteTool.execute({ file_path: 'f.txt' }, ctx)
     expect(r.isError).toBeFalsy()
-    expect(text(r)).toContain('Deleted')
+    expect(text(r)).toContain('已删除')
     expect(await exists(p)).toBe(false)
     expect(stub.blobs.size).toBeGreaterThan(0) // 前像已存
     expect(deleteTool.destructiveFor?.({}, ctx)).toBe(true)
@@ -57,7 +56,7 @@ describe('Move', () => {
     const { ctx } = makeCtx(dir)
     const r = await moveTool.execute({ source: 'src.txt', destination: 'dst.txt' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('already exists')
+    expect(text(r)).toContain('目标已存在')
     expect(await fs.readFile(path.join(dir, 'dst.txt'), 'utf8')).toBe('b')
   })
 
@@ -82,7 +81,8 @@ describe('expand', () => {
     expect(t).toContain('L4')
     expect(t).not.toContain('L5')
     expect(t).toContain('[PARTIAL]')
-    expect(t).toContain('lines 3-4 of 10')
+    expect(t).toContain('第 3-4 行')
+    expect(t).toContain('offset=5')
   })
 
   test('默认 offset=1 limit=2000；全量返回无 PARTIAL', async () => {
@@ -102,30 +102,5 @@ describe('expand', () => {
 
   test('readonly=true', () => {
     expect(expandTool.readonly).toBe(true)
-  })
-})
-
-describe('TodoWrite', () => {
-  test('返回文本确认', async () => {
-    const dir = await makeTmpDir()
-    const { ctx } = makeCtx(dir)
-    const r = await todoWriteTool.execute(
-      {
-        todos: [
-          { content: 'a', status: 'completed', activeForm: 'Doing a' },
-          { content: 'b', status: 'in_progress', activeForm: 'Doing b' },
-          { content: 'c', status: 'pending', activeForm: 'Doing c' },
-        ],
-      },
-      ctx,
-    )
-    expect(r.isError).toBeFalsy()
-    expect(text(r)).toContain('Todos updated (3 items')
-  })
-
-  test('无副作用：resourceKeys 为空', async () => {
-    const dir = await makeTmpDir()
-    const { ctx } = makeCtx(dir)
-    expect(todoWriteTool.resourceKeys({ todos: [] }, ctx)).toEqual([])
   })
 })

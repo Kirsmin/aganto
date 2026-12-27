@@ -5,6 +5,7 @@ import { buildTurnsCached, invalidateTurnsCache } from './turnsCache'
 import { derivePendingApprovals, deriveReviewerFailures, type ApprovalView } from './approvals'
 import { derivePlanState, derivePendingQuestion, type PendingPlanItem, type PendingQuestionItem } from './planState'
 import { resolveAgentStatus } from './agentStatus'
+import { deriveTodos } from './todoSummary'
 import type { ToolPair } from './toolsMeta'
 import type { ModelSelection } from './modelOptions'
 import type {
@@ -58,6 +59,7 @@ export const store = reactive({
   permission: 'auto' as PermissionMode,
   agents: [] as any[],
   serverTodos: [] as any[],
+  serverTodosSeq: 0,
   serverApproval: null as any,
   approvalGrace: {} as Record<string, number>,
   sessionRuns: {} as Record<string, { runId: string | null; status: string }>,
@@ -198,17 +200,10 @@ export function revealMoreRows(): boolean {
   return true
 }
 
-// ---------- 派生：todos（最后一个 TodoWrite）----------
-export const todos = computed<any[]>(() => {
-  for (let i = store.events.length - 1; i >= 0; i--) {
-    const ev = store.events[i]
-    if (ev.t === 'tool.started' && ev.payload?.tool === 'TodoWrite') {
-      const t = ev.payload?.argv?.todos
-      if (Array.isArray(t)) return t
-    }
-  }
-  return store.serverTodos || []
-})
+// ---------- 派生：todos（服务端快照 + 其后增量 tool.finished）----------
+export const todos = computed<any[]>(() =>
+  deriveTodos(store.events, { todos: store.serverTodos, seq: store.serverTodosSeq }),
+)
 
 // ---------- 派生：待审队列（多个待审时按事件顺序排队，决策完自动显示下一个）----------
 export const pendingApprovals = computed<ApprovalView[]>(() => derivePendingApprovals(store.events, store.serverApproval))

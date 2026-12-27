@@ -28,32 +28,32 @@ export const multiEditTool: ToolDef = {
     try {
       buf = await fs.readFile(p)
     } catch {
-      return errResult(`MultiEdit failed: file not found or unreadable: ${p}. ${editContextHints(ctx, p)}.`)
+      return errResult(`文件不存在或不可读：${p}。${editContextHints(ctx, p)}`)
     }
     const dec = decodeTextBytes(new Uint8Array(buf))
-    if (!dec.ok) return errResult(`MultiEdit failed on ${p}: ${dec.error}`)
+    if (!dec.ok) return errResult(`${p}：${dec.error}`)
     const fmt = dec.fmt
     if (!ctx.services.hasRead(p, contentHash(fmt.rawText))) {
-      return errResult(`MultiEdit refused: ${p} has not been read in this session, or it changed since the last Read. Use the Read tool on this file first (again) before editing it.`)
+      return errResult(`已拒绝编辑：本会话尚未用 Read 读取 ${p}（或读取后文件已被修改），请先 Read 该文件再编辑。`)
     }
     let cur = fmt.viewText
     let total = 0
     for (let i = 0; i < argv.edits.length; i++) {
       const e = argv.edits[i]
-      if (!e.old_string) return errResult(`MultiEdit refused: edit #${i + 1} old_string must not be empty. No edits were applied.`)
+      if (!e.old_string) return errResult(`第 ${i + 1} 处编辑的 old_string 为空，未写入任何修改。`)
       if (e.old_string === e.new_string) {
-        return errResult(`MultiEdit refused: edit #${i + 1} old_string and new_string are identical; nothing would change. No edits were applied.`)
+        return errResult(`第 ${i + 1} 处编辑的 old_string 与 new_string 完全相同，未写入任何修改。`)
       }
       const needleNorm = normalizeEditNeedle(e.old_string, fmt.lineEnding)
       const found = findMatchesWithMixedFallback(cur, needleNorm, fmt.lineEnding)
       const needle = found.needle
       const matches = found.matches
       if (matches.length === 0) {
-        return errResult(`MultiEdit failed: edit #${i + 1} old_string not found in ${p} (0 matches, after applying earlier edits). It must match exactly, including whitespace. No edits were applied.`)
+        return errResult(`第 ${i + 1} 处编辑的 old_string 在 ${p} 中未找到（0 处匹配，基于前序编辑后的内容），未写入任何修改。`)
       }
       if (matches.length > 1 && !e.replace_all) {
         const lines = matches.map((idx) => lineOfIndex(cur, idx))
-        return errResult(`MultiEdit failed: edit #${i + 1} old_string matches ${matches.length} times (lines: ${lines.join(', ')}). Add more context or pass replace_all:true. No edits were applied.`)
+        return errResult(`第 ${i + 1} 处编辑的 old_string 匹配 ${matches.length} 次（行号：${lines.join(', ')}），请补充上下文或传 replace_all:true；未写入任何修改。`)
       }
       const repl = normalizeEditNeedle(e.new_string, fmt.lineEnding)
       cur = e.replace_all
@@ -64,6 +64,6 @@ export const multiEditTool: ToolDef = {
     const mat = materializeContent(cur, fmt)
     await ctx.services.fs.writeFile(p, mat.content, { encoding: fmt.writeEncoding })
     ctx.services.markRead(p, contentHash(mat.rawText))
-    return { content: `Applied ${argv.edits.length} edits (${total} replacements) to ${p}` }
+    return { content: `已编辑 ${p}（${argv.edits.length} 处修改，共替换 ${total} 处）` }
   },
 }

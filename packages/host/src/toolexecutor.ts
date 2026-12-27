@@ -1,7 +1,7 @@
 // ToolExecutor：硬执行策略（计划模式封锁等）→ 权限审批门 → 分批并行/独占执行 + 工具上下文构造。
 import * as path from 'node:path'
 import * as fs from 'node:fs'
-import { newId, GIT_READONLY_OPS, type NewEvent, type JournalEntry, type PlanItem } from '@aganto/schema'
+import { newId, GIT_READONLY_OPS, type NewEvent, type JournalEntry, type PlanItem, type TodoItem } from '@aganto/schema'
 import { analyzeBashReadOnly, type ToolContext, type FileOpMeta, type ToolResultValue } from '@aganto/tools'
 import { scanIntent, resultEntries } from './fsjournal.js'
 import { evaluatePlan, memoryCovers, memoryKeysOf, resolveRealPath, sessionRulesCover } from './gate.js'
@@ -154,6 +154,7 @@ export class ToolExecutor {
           presentPlan: (plan, sig) => host.presentPlanInteractive(sessionId, opts.callId ?? '', plan, sig),
           askQuestion: (questions, sig) => host.askQuestionInteractive(sessionId, opts.callId ?? '', questions, sig),
         },
+        getTodos: () => host.projection(sessionId).todos,
       },
     }
   }
@@ -269,7 +270,7 @@ export class ToolExecutor {
       if (ht.def) {
         const parsed = (ht.def.params as any).safeParse(argv)
         if (!parsed.success) {
-          rejected.push({ callId: tc.id, error: `参数校验失败：${JSON.stringify(parsed.error.issues)}。请按 schema 修正后重试。` })
+          rejected.push({ callId: tc.id, error: `参数校验失败：${formatZodIssues(parsed.error)}。请按工具参数说明修正后重试。` })
           continue
         }
         argv = parsed.data
@@ -513,7 +514,7 @@ export class ToolExecutor {
       let argv = m.argv
       if (ht.def) {
         const parsed = (ht.def.params as any).safeParse(argv)
-        if (!parsed.success) return { ok: false, error: `参数校验失败：${JSON.stringify(parsed.error.issues)}` }
+        if (!parsed.success) return { ok: false, error: `参数校验失败：${formatZodIssues(parsed.error)}` }
         argv = parsed.data
       }
       try {
@@ -536,9 +537,9 @@ export class ToolExecutor {
     }
   }
 
-  /** 并行安全：只读可并行；普通写资源键（真实路径）不相交可并行；Bash/交互提问/计划呈递/插件写/unknown 独占；git 写独占仓库 */
+  /** 并行安全：只读可并行；普通写资源键（真实路径）不相交可并行；Bash/TodoWrite/交互提问/计划呈递/插件写/unknown 独占；git 写独占仓库 */
   parallelSafe(a: PlanItem, b: PlanItem): boolean {
-    const exclTool = (i: PlanItem) => i.tool === 'Bash' || i.tool === 'present_plan' || i.tool === 'ask_user_question'
+    const exclTool = (i: PlanItem) => i.tool === 'Bash' || i.tool === 'TodoWrite' || i.tool === 'present_plan' || i.tool === 'ask_user_question'
     if (exclTool(a) || exclTool(b)) return false
     if (a.readonly && b.readonly) return true
     const exclusive = (i: PlanItem) => !this.host.builtin.has(i.tool) || i.resourceKeys.some((k) => k === 'unknown' || k.startsWith('cmd:'))
@@ -630,6 +631,7 @@ export class ToolExecutor {
         let outcome: 'ok' | 'error' | 'aborted' | 'indeterminate' = 'ok'
         let result: ToolResultValue['content'] | undefined
         let error: string | undefined
+        let todosSnapshot: TodoItem[] | undefined
         let hookDenied = false
         try {
           const pre = await host.runPreToolHooks(sessionId, item)
@@ -675,6 +677,7 @@ export class ToolExecutor {
                 result = typeof value.content === 'string' && value.content.length > 30000
                   ? { blobRef: host.store.blobPut(value.content), size: value.content.length, preview: value.content.slice(0, 2000), truncated: true }
                   : value.content
+                if (Array.isArray(value.todos)) todosSnapshot = value.todos
               }
             }
           }
@@ -705,9 +708,10 @@ export class ToolExecutor {
           } catch { /* 快照失败不影响主工具结果 */ }
         }
         this.noteAgentsMdAfterTool(sessionId, item, outcome)
+        if (item.tool === 'TodoWrite' && outcome === 'ok') rt.todoSteps = 0
         host.commit([{
           t: 'tool.finished', ...base,
-          payload: { callId: item.callId, outcome, result, error, durationMs: Date.now() - t0 },
+          payload: { callId: item.callId, outcome, result, error, durationMs: Date.now() - t0, ...(todosSnapshot ? { todos: todosSnapshot } : {}) },
         }], [...snapJournal, ...resultEntries(host.store, jBase, metas)])
       }))
     }
@@ -819,4 +823,39 @@ export class ToolExecutor {
 function truncateError(s: string): string {
   if (s.length <= 10000) return s
   return s.slice(0, 5000) + `\n…[截断 ${s.length - 10000} 字符]…\n` + s.slice(-5000)
+}
+
+function zodTypeZh(t: string): string {
+  const map: Record<string, string> = {
+    string: '字符串', number: '数字', integer: '整数', boolean: '布尔值', array: '数组', object: '对象', null: 'null', undefined: '未定义',
+  }
+  return map[t] ?? t
+}
+
+/** 把 zod 校验问题转成简洁中文（避免把英文 zod message 直接抛给模型） */
+export function formatZodIssues(error: { issues?: any[] } | any): string {
+  const issues: any[] = Array.isArray(error?.issues) ? error.issues : []
+  if (!issues.length) return '参数格式不符合要求'
+  const parts = issues.slice(0, 5).map((i) => {
+    const p = Array.isArray(i.path) && i.path.length ? i.path.map((k: any) => String(k)).join('.') : '参数'
+    switch (i.code) {
+      case 'invalid_type':
+        return i.received === 'undefined' ? `${p} 为必填项` : `${p} 应为${zodTypeZh(String(i.expected))}（收到 ${zodTypeZh(String(i.received))}）`
+      case 'invalid_enum_value':
+        return `${p} 须为 ${(i.options ?? []).map((o: any) => String(o)).join(' / ')} 之一`
+      case 'too_small':
+        return i.type === 'string' ? `${p} 长度至少 ${i.minimum}` : i.type === 'array' ? `${p} 至少需要 ${i.minimum} 项` : `${p} 不能小于 ${i.minimum}`
+      case 'too_big':
+        return i.type === 'string' ? `${p} 长度至多 ${i.maximum}` : i.type === 'array' ? `${p} 至多 ${i.maximum} 项` : `${p} 不能大于 ${i.maximum}`
+      case 'invalid_literal':
+        return `${p} 须为 ${JSON.stringify(i.expected)}`
+      case 'unrecognized_keys':
+        return `${p} 含未知字段：${(i.keys ?? []).join('、')}`
+      case 'custom':
+        return typeof i.message === 'string' && /[\u4e00-\u9fa5]/.test(i.message) ? `${p}：${i.message}` : `${p} 取值不合法`
+      default:
+        return `${p} 格式不正确`
+    }
+  })
+  return parts.join('；') + (issues.length > 5 ? ` 等 ${issues.length} 处问题` : '')
 }

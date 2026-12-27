@@ -21,9 +21,9 @@ export const sendMessageTool: ToolDef = {
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     try {
       const { messageId } = await ctx.services.subagents.send(argv.agent_id, argv.message)
-      return { content: `Message delivered to ${argv.agent_id} (messageId ${messageId}).` }
+      return { content: `消息已送达 ${argv.agent_id}（messageId=${messageId}）。` }
     } catch (e: any) {
-      return errResult(`send_message failed: ${e?.message ?? e}`)
+      return errResult(`发送消息失败：${e?.message ?? e}`)
     }
   },
 }

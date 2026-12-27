@@ -44,7 +44,7 @@ describe('Read', () => {
     expect(t).toContain('     4→line4')
     expect(t).not.toContain('line5')
     expect(t).toContain('[PARTIAL]')
-    expect(t).toContain('lines 2-4 of 10')
+    expect(t).toContain('第 2-4 行')
     expect(t).toContain('offset=5')
   })
 
@@ -56,10 +56,10 @@ describe('Read', () => {
     const r = await readTool.execute({ file_path: 'big.txt' }, ctx)
     const t = text(r)
     expect(t).toContain('[PARTIAL]')
-    expect(t).toContain('of 40000')
-    expect(t).toContain('Next: Read offset=')
+    expect(t).toContain('共 40000 行')
+    expect(t).toContain('Read offset=')
     expect(t.length).toBeLessThanOrEqual(27000)
-    const page = t.match(/Next: Read offset=(\d+)/)!
+    const page = t.match(/Read offset=(\d+)/)!
     const r2 = await readTool.execute({ file_path: 'big.txt', offset: Number(page[1]) }, ctx)
     expect(text(r2)).toMatch(/^\s+\d+→/)
     // 越界 offset 明确报错（不再给无效翻页建议）
@@ -73,7 +73,7 @@ describe('Read', () => {
     const { ctx } = makeCtx(dir)
     const r = await readTool.execute({ file_path: 'nope.txt' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('File not found')
+    expect(text(r)).toContain('文件不存在')
   })
 
   test('png/jpg/webp/gif → 图片结果（blob 引用 + mediaType），字节完整入 blob', async () => {
@@ -104,7 +104,7 @@ describe('Read', () => {
     const { ctx } = makeCtx(dir)
     const r = await readTool.execute({ file_path: 'huge.png' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('Image too large')
+    expect(text(r)).toContain('图片过大')
     await fs.writeFile(path.join(dir, 'note.svg'), '<svg/>')
     const r2 = await readTool.execute({ file_path: 'note.svg' }, ctx)
     expect(typeof r2.content).toBe('string')

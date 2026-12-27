@@ -176,23 +176,23 @@ export function validateTargetUrl(raw: string): TargetCheck {
   try {
     u = new URL(String(raw ?? '').trim())
   } catch {
-    return { ok: false, error: `web_fetch failed: invalid URL: ${raw}` }
+    return { ok: false, error: `无效的 URL：${raw}` }
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-    return { ok: false, error: `web_fetch refused: only http/https allowed (got ${u.protocol})` }
+    return { ok: false, error: `仅支持 http/https 协议（当前为 ${u.protocol}）` }
   }
   const host = normalizeHost(u.hostname)
-  if (!host) return { ok: false, error: 'web_fetch refused: empty host' }
-  if (isBlockedHostName(host)) return { ok: false, error: `web_fetch refused: private/localhost hostname: ${host}` }
-  if (isPrivateAddress(host)) return { ok: false, error: `web_fetch refused: private/localhost address: ${host}` }
+  if (!host) return { ok: false, error: 'URL 缺少主机名' }
+  if (isBlockedHostName(host)) return { ok: false, error: `禁止访问内网或本机域名：${host}` }
+  if (isPrivateAddress(host)) return { ok: false, error: `禁止访问内网或本机地址：${host}` }
   return { ok: true, url: u, host }
 }
 
 /** DNS 解析结果校验：所有地址都必须非私网（任一私网即拒绝） */
 export function checkResolvedAddresses(host: string, addrs: Array<{ address: string }>): string | null {
-  if (!addrs?.length) return `web_fetch refused: ${host} resolved to no address`
+  if (!addrs?.length) return `域名 ${host} 未解析到任何 IP 地址`
   const bad = addrs.filter((a) => isPrivateAddress(a.address)).map((a) => a.address)
-  if (bad.length) return `web_fetch refused: ${host} resolves to private address(es): ${bad.join(', ')}`
+  if (bad.length) return `域名 ${host} 解析到内网或保留地址（禁止访问）：${bad.join(', ')}`
   return null
 }
 
@@ -244,14 +244,14 @@ export async function followRedirects(startUrl: string, deps: FetchDeps, signal:
     if (!current.ok) return { ok: false, error: current.error, hops: hop }
     const url = current.url
     const key = url.toString()
-    if (visited.has(key)) return { ok: false, error: `web_fetch refused: redirect loop at ${key}`, hops: hop }
+    if (visited.has(key)) return { ok: false, error: `重定向循环：${key}`, hops: hop }
     visited.add(key)
 
     let addrs: Addr[]
     try {
       addrs = await deps.lookup(current.host)
     } catch (e) {
-      return { ok: false, error: `web_fetch failed: cannot resolve ${current.host}: ${msg(e)}`, hops: hop }
+      return { ok: false, error: `无法解析域名 ${current.host}：${msg(e)}`, hops: hop }
     }
     const bad = checkResolvedAddresses(current.host, addrs)
     if (bad) return { ok: false, error: bad, hops: hop }
@@ -260,26 +260,26 @@ export async function followRedirects(startUrl: string, deps: FetchDeps, signal:
     try {
       res = await deps.transport(url, signal, addrs.map((a) => ({ address: a.address, family: a.family })))
     } catch (e) {
-      if (signal.aborted) return { ok: false, error: 'web_fetch aborted', hops: hop }
-      return { ok: false, error: `web_fetch failed: ${msg(e)}`, hops: hop }
+      if (signal.aborted) return { ok: false, error: '抓取已中断', hops: hop }
+      return { ok: false, error: `请求失败：${msg(e)}`, hops: hop }
     }
 
     if (isRedirect(res.status)) {
       const loc = res.headers.get('location')
       res.cancel?.()
-      if (!loc) return { ok: false, error: `web_fetch failed: HTTP ${res.status} without Location header`, hops: hop }
+      if (!loc) return { ok: false, error: `HTTP ${res.status} 重定向缺少 Location 响应头`, hops: hop }
       if (hop >= maxRedirects) {
-        return { ok: false, error: `web_fetch refused: too many redirects (limit ${maxRedirects})`, hops: hop }
+        return { ok: false, error: `重定向次数过多（上限 ${maxRedirects} 次）`, hops: hop }
       }
       let next: URL
       try {
         next = new URL(loc, url)
       } catch {
-        return { ok: false, error: `web_fetch refused: invalid Location: ${loc}`, hops: hop }
+        return { ok: false, error: `重定向地址无效（Location=${loc}）`, hops: hop }
       }
       current = validateTargetUrl(next.toString())
       if (!current.ok) {
-        return { ok: false, error: `${current.error} (redirect ${hop + 1} from ${url})`, hops: hop }
+        return { ok: false, error: `${current.error}（来自 ${url} 的第 ${hop + 1} 次重定向）`, hops: hop }
       }
       continue
     }
@@ -310,7 +310,7 @@ function toAsyncIterable(body: any): AsyncIterable<Uint8Array> {
       },
     }
   }
-  throw new Error('unsupported response body')
+  throw new Error('不支持的响应体类型')
 }
 
 /**
@@ -369,10 +369,10 @@ export function decodeBody(bytes: Uint8Array, contentType: string): string {
 export function capText(text: string, maxChars: number, rawTruncated = false): string {
   const cap = Math.max(0, Math.floor(maxChars))
   if (text.length <= cap) {
-    return rawTruncated ? `${text}\n[truncated: raw byte cap reached before ${cap} chars, output may be incomplete]` : text
+    return rawTruncated ? `${text}\n[已截断：达到原始字节读取上限，输出可能不完整]` : text
   }
-  const total = rawTruncated ? `at least ${text.length}+` : `${text.length}`
-  return `${text.slice(0, cap)}\n[truncated: ${total} chars total, showing first ${cap}]`
+  const total = rawTruncated ? `至少 ${text.length}` : `共 ${text.length}`
+  return `${text.slice(0, cap)}\n[已截断：${total} 字符，仅显示前 ${cap} 字符]`
 }
 
 /** 解码 → （html/xml）strip 标签 → 截断到 maxChars */
@@ -451,11 +451,11 @@ export const pinnedTransport: TransportFn = (url, signal, pins) =>
         })
       },
     )
-    const onAbort = () => req.destroy(new Error('web_fetch aborted'))
+    const onAbort = () => req.destroy(new Error('抓取已中断'))
     if (signal.aborted) onAbort()
     else signal.addEventListener('abort', onAbort, { once: true })
     req.setTimeout(PER_HOP_TIMEOUT_MS, () => {
-      req.destroy(new Error(`web_fetch timed out after ${PER_HOP_TIMEOUT_MS}ms for ${url.host}`))
+      req.destroy(new Error(`请求超时（${PER_HOP_TIMEOUT_MS}ms）：${url.host}`))
     })
     req.on('error', (e) => {
       signal.removeEventListener('abort', onAbort)
@@ -488,16 +488,16 @@ export const webFetchTool: ToolDef = {
     const { res, url } = chain
     try {
       if (res.status < 200 || res.status >= 300) {
-        return errResult(`web_fetch failed: HTTP ${res.status} for ${url}`)
+        return errResult(`抓取失败：HTTP ${res.status}（${url}）`)
       }
       const ct = res.headers.get('content-type') ?? ''
-      if (!isProbablyText(ct)) return errResult(`web_fetch refused: non-text content-type ${ct}`)
+      if (!isProbablyText(ct)) return errResult(`已拒绝读取：非文本内容（content-type: ${ct}）`)
       const read = await readCapped(res.body, rawByteLimit(maxChars))
       const out = formatFetchedBody(read.bytes, ct, maxChars, read.truncated)
       return { content: await inlineOrBlob(out, ctx.services.blobPut) }
     } catch (e: any) {
-      if (ctx.signal.aborted) return errResult('web_fetch aborted')
-      return errResult(`web_fetch failed: ${msg(e)}`)
+      if (ctx.signal.aborted) return errResult('抓取已中断')
+      return errResult(`抓取失败：${msg(e)}`)
     } finally {
       res.cancel?.()
     }

@@ -39,9 +39,9 @@ describe('agent_output 工具', () => {
     svc.inspect = () => { throw new Error('should not call inspect when wait') }
     svc.wait = async (_key, timeoutMs) => ({ ...snap, waitTimedOut: timeoutMs === 500, status: timeoutMs === 500 ? 'running' : 'idle' })
     const r1 = await agentOutputTool.execute({ agent_id: 'c_1', wait: true, timeout_ms: 500 }, ctx)
-    expect(text(r1)).toContain('wait timed out')
+    expect(text(r1)).toContain('等待超时')
     const r2 = await agentOutputTool.execute({ agent_id: 'c_1', wait: true, timeout_ms: 900 }, ctx)
-    expect(text(r2)).not.toContain('wait timed out')
+    expect(text(r2)).not.toContain('等待超时')
 
     svc.inspect = () => { throw new Error('not found child') }
     const bad = await agentOutputTool.execute({ agent_id: 'nope' }, ctx)

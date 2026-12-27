@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { todoSummaryOf } from './todoSummary'
+import { todoSummaryOf, deriveTodos } from './todoSummary'
 
 describe('任务清单进度摘要', () => {
   test('统计完成数/总数并取进行中条目', () => {
@@ -27,5 +27,30 @@ describe('任务清单进度摘要', () => {
     expect(todoSummaryOf(pendingOnly)).toMatchObject({ done: 0, total: 2, title: '待办A' })
 
     expect(todoSummaryOf([])).toMatchObject({ done: 0, total: 0 })
+  })
+})
+
+describe('deriveTodos：服务端基准 + 增量事件', () => {
+  test('以 baseSeq 水位过滤旧事件，并用 tool.finished 快照处理 start/complete/revise', () => {
+    const base = { todos: [{ content: '基准项', status: 'pending', activeForm: '' }], seq: 20 }
+    const events = [
+      // callId 'started-before-base' 的 tool.started 位于 seq<=baseSeq 区间，仍应被识别为 TodoWrite
+      { seq: 3, t: 'tool.started', payload: { callId: 'started-before-base', tool: 'TodoWrite', argv: { action: 'start', index: 1 } } },
+      { seq: 5, t: 'tool.started', payload: { callId: 'old', tool: 'TodoWrite', argv: { todos: [{ content: '很旧的列表', status: 'pending' }] } } },
+      { seq: 21, t: 'tool.finished', payload: { callId: 'started-before-base', outcome: 'ok', todos: [{ content: '完成态快照', status: 'completed' }] } },
+      { seq: 22, t: 'tool.finished', payload: { callId: 'unknown', outcome: 'ok', todos: [{ content: '非 TodoWrite', status: 'pending' }] } },
+    ]
+    expect(deriveTodos(events, base)).toEqual([{ content: '完成态快照', status: 'completed' }])
+  })
+
+  test('失败的 TodoWrite 不改列表；兼容没有 todos 快照的旧 tool.finished 事件', () => {
+    const base = { todos: [{ content: '原项', status: 'pending', activeForm: '' }], seq: 0 }
+    const events = [
+      { seq: 1, t: 'tool.started', payload: { callId: 'c1', tool: 'TodoWrite', argv: { todos: [{ content: '旧写法列表', status: 'completed' }] } } },
+      { seq: 2, t: 'tool.finished', payload: { callId: 'c1', outcome: 'ok', result: 'ok' } },
+      { seq: 3, t: 'tool.started', payload: { callId: 'c2', tool: 'TodoWrite', argv: { action: 'start', index: 99 } } },
+      { seq: 4, t: 'tool.finished', payload: { callId: 'c2', outcome: 'error', error: '序号越界' } },
+    ]
+    expect(deriveTodos(events, base)).toEqual([{ content: '旧写法列表', status: 'completed' }])
   })
 })

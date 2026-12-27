@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { QuestionListSchema } from './tools.js'
+import { TodoItemSchema } from './todo.js'
 import { ThinkingLevel } from './config.js'
 
 export const SCHEMA_VERSION = 1
@@ -148,6 +149,7 @@ const P = {
   'tool.finished': z.object({
     callId: z.string(), outcome: ToolOutcome,
     result: ToolResult.optional(), error: z.string().optional(), durationMs: z.number().optional(),
+    todos: z.array(TodoItemSchema).optional(), // TodoWrite 成功后的完整任务列表快照
   }),
   // legacy：早期逐工具 undo 事件，仅保留 schema 以读取历史日志（现行回合回滚见 checkpoint/undo）
   'undo.started': z.object({ undoId: z.string(), callIds: z.array(z.string()) }),

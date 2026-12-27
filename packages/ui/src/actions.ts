@@ -66,6 +66,7 @@ function clearSessionState() {
   store.serverApproval = null
   store.approvalGrace = {}
   store.serverTodos = []
+  store.serverTodosSeq = 0
   store.ctxTokens = 0
   store.ctxWindow = 0
   store.agentUsage = {}
@@ -306,6 +307,7 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     const maxEvSeq = st.events?.length ? st.events[st.events.length - 1].seq : 0
     const baseSeq = typeof st.usageSeq === 'number' && st.usageSeq >= maxEvSeq ? st.usageSeq : maxEvSeq
     store.planModeBase = { enabled: !!st.planMode, seq: baseSeq }
+    store.serverTodosSeq = baseSeq
     store.serverPendingPlan = st.pendingPlan ?? null
     store.serverPendingQuestion = st.pendingQuestion ?? null
     store.modal = ''
@@ -590,6 +592,8 @@ export async function syncPlanStateFromServer(id: string) {
     store.planModeBase = { enabled: !!st.planMode, seq }
     store.serverPendingPlan = st.pendingPlan ?? null
     store.serverPendingQuestion = st.pendingQuestion ?? null
+    store.serverTodos = st.todos || []
+    store.serverTodosSeq = seq
   } catch { /* 忽略同步失败，WS 事件仍会补齐 */ }
 }
 

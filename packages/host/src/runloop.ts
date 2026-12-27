@@ -1,6 +1,6 @@
 // RunLoop：主循环（无步数上限）+ 环境上下文 + 注入排空。
 import * as os from 'node:os'
-import { newId, type NewEvent, type UserAttachment, type WorkProfile, type ThinkingLevel } from '@aganto/schema'
+import { newId, formatTodoList, type NewEvent, type UserAttachment, type WorkProfile, type ThinkingLevel, type TodoItem } from '@aganto/schema'
 import { renderContext } from '@aganto/core'
 import { discoverSkills, formatSkillsIndex } from '@aganto/tools'
 import { buildRequestBody, inlineBlobImages, streamChat } from './llm.js'
@@ -9,7 +9,29 @@ import { findChainAgentsMd, readAgentsMdFile, formatAgentsMdBlock } from './agen
 import type { Host, ActiveRun, Injection, Runtime } from './host.js'
 
 export const PLAN_MODE_PROMPT =
-  '当前处于计划模式：先充分调研现状，只做只读操作，不要修改文件或变更环境。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更。'
+  '当前处于计划模式：先充分调研现状，只做只读操作，不要修改文件或变更环境。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更（用户同意时可能附带补充说明，届时直接按补充说明与计划一并执行，无需重新呈递计划）。'
+
+export const TODO_PROMPT =
+  '当前会话启用了 TodoWrite（任务清单）工具。复杂任务（需要拆分为多个步骤、跨多个文件/模块协作、或预计需多轮工具调用才能完成）应当使用 TodoWrite 建立并维护任务清单；一两步即可完成的简单任务不必使用。\n' +
+  '- 更新列表（action="set"）：创建新计划或整体重排，覆盖整个列表（传 todos）。\n' +
+  '- 修正列表（action="revise"）：局部修改当前列表（edits 按序号改内容/状态、remove 按序号删除、append 追加新任务），无需重发整份列表。\n' +
+  '- 开始某项（action="start"）：开始处理某项时立即调用（传 index 或 indices），使其标记为进行中。\n' +
+  '- 完成某项（action="complete"）：完成某项后及时调用（传 index 或 indices），不要囤积到最后一次性补标。\n' +
+  '序号均从 1 开始；保持清单与实际进度同步，并根据 system-reminder 核对当前状态。'
+
+export const TODO_REMINDER_INTERVAL = 8
+
+export function buildTodoReminderText(todos: TodoItem[]): string {
+  const total = todos.length
+  const done = todos.filter((t) => t.status === 'completed').length
+  const doing = todos.filter((t) => t.status === 'in_progress').length
+  const pending = total - done - doing
+  return (
+    `当前任务清单状态（共 ${total} 项：已完成 ${done}，进行中 ${doing}，待办 ${pending}）：\n` +
+    `${formatTodoList(todos)}\n` +
+    '请核对清单与实际进度并及时用 TodoWrite 更新：开始某项 action="start"，完成某项 action="complete"，局部调整 action="revise"，开启新计划 action="set"（序号从 1 开始）。'
+  )
+}
 
 export class RunLoop {
   constructor(private host: Host) {}
@@ -93,8 +115,21 @@ export class RunLoop {
   systemPromptFor(sessionId: string, profile: WorkProfile): string {
     const rt = this.host.runtime(sessionId)
     const env = this.ensureEnv(rt, profile)
+    const todoSuffix = profile.tools.includes('TodoWrite') ? `\n\n${TODO_PROMPT}` : ''
     const planSuffix = this.host.planModeEffective(sessionId) ? `\n\n${PLAN_MODE_PROMPT}` : ''
-    return profile.systemPrompt + env + planSuffix
+    return profile.systemPrompt + env + todoSuffix + planSuffix
+  }
+
+  /** 距上次 Todo 更新/提醒满 TODO_REMINDER_INTERVAL 个工具轮且清单非空时，经注入队列在下一次模型请求前以 system-reminder 送达 */
+  maybePushTodoReminder(sessionId: string, profile: WorkProfile): boolean {
+    if (!profile.tools.includes('TodoWrite')) return false
+    const rt = this.host.runtime(sessionId)
+    if (rt.todoSteps < TODO_REMINDER_INTERVAL) return false
+    rt.todoSteps = 0
+    const todos = this.host.projection(sessionId).todos
+    if (!todos.length) return false
+    rt.injections.push({ text: buildTodoReminderText(todos), source: 'system-reminder' })
+    return true
   }
 
   /** 附件校验 + 文档文本补齐（图片/文档 blob 必须存在） */
@@ -126,6 +161,7 @@ export class RunLoop {
     rt.activeRun = active
     rt.pinnedTools = host.buildToolList(sessionId)
     rt.lastEnv = this.buildEnvContext(rt, profile)
+    rt.todoSteps = 0
     void host.ensureSessionStartHook(sessionId, text)
 
     const base = { projectId: rt.header.projectId, sessionId, runId }
@@ -153,6 +189,7 @@ export class RunLoop {
         if (!provider) throw new Error('未配置 provider：请在设置页添加并选择')
         // 不设步数上限；由用户中断 / soft 停止 / provider 错误终止
         while (true) {
+          this.maybePushTodoReminder(sessionId, profile)
           this.drainInjections(sessionId, runId)
           if (active.soft) { stopReason = 'interrupted'; break }
           const events = this.contextEvents(sessionId)
@@ -222,6 +259,7 @@ export class RunLoop {
             break
           }
           if (result.message.tool_calls?.length) {
+            rt.todoSteps += 1
             await host.executeToolCalls(sessionId, runId, result.message.tool_calls, active)
             if (active.soft) { stopReason = 'interrupted'; break }
             continue

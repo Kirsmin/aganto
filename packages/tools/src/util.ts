@@ -70,7 +70,7 @@ async function readCappedText(stream: ReadableStream<Uint8Array>): Promise<strin
     }
     text += dec.decode()
   } catch { /* 超时或中断中止流 */ }
-  return truncated ? `[output stream capped at ${PROC_STREAM_CAP} chars, showing tail]\n` + text : text
+  return truncated ? `[输出超过 ${PROC_STREAM_CAP} 字符上限，仅保留末尾部分]\n` + text : text
 }
 
 export async function runProc(

@@ -26,9 +26,9 @@ export const deleteTool: ToolDef = {
     const p = absPath(ctx, argv.file_path)
     try {
       const meta = await ctx.services.fs.deleteFile(p)
-      return { content: meta.existed ? `Deleted ${p}` : `Deleted ${p} (file did not exist)` }
+      return { content: meta.existed ? `已删除 ${p}` : `文件本就不存在，无需删除：${p}` }
     } catch (e: any) {
-      return errResult(`Delete failed for ${p}: ${e?.message ?? e}`)
+      return errResult(`删除失败（${p}）：${e?.message ?? e}`)
     }
   },
 }

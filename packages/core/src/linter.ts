@@ -27,7 +27,7 @@ export interface LintCapability {
 export const IMAGE_PLACEHOLDER = '[图片已省略：当前模型不支持视觉输入]'
 export const TOOL_IMAGE_NOTE = '[工具返回了图片，见下一条消息]'
 
-export const SYNTHETIC_RESULT = '[synthetic] 工具未返回结果（中断或崩溃），结果未知。'
+export const SYNTHETIC_RESULT = '[系统] 工具未返回结果（中断或崩溃），结果未知。'
 
 export function lintMessages(input: OpenAIMessage[], cap: LintCapability): OpenAIMessage[] {
   const out: OpenAIMessage[] = []

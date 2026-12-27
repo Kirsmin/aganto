@@ -40,7 +40,7 @@ describe('图片多模态投影', () => {
 
   test('toolResultText：图片 → 文本占位（含路径/mime/大小）', () => {
     const t = toolResultText(img, 'ok')
-    expect(t).toContain('[image]')
+    expect(t).toContain('[图片]')
     expect(t).toContain('/ws/a.png')
     expect(t).toContain('image/png')
     expect(t).toContain('1234')

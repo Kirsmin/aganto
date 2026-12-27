@@ -46,7 +46,7 @@ export function resolveBashCwd(ctx: ToolContext, argvCwd?: string): string {
 function formatBoundedOutput(out: string): string {
   if (out.length <= INLINE_OUT_MAX) return out
   const omitted = out.length - OUT_HEAD_CHARS - OUT_TAIL_CHARS
-  return `${out.slice(0, OUT_HEAD_CHARS)}\n…[output truncated for context: ${out.length} chars total; kept first ${OUT_HEAD_CHARS} and last ${OUT_TAIL_CHARS}, omitted ${omitted}. Narrow the command output or write to a workspace file to inspect specific parts.]…\n${out.slice(-OUT_TAIL_CHARS)}`
+  return `${out.slice(0, OUT_HEAD_CHARS)}\n…[输出过长已截断：共 ${out.length} 字符，仅保留前 ${OUT_HEAD_CHARS} 与后 ${OUT_TAIL_CHARS} 字符，省略中间 ${omitted} 字符；请缩小输出范围或写入文件后分段查看]…\n${out.slice(-OUT_TAIL_CHARS)}`
 }
 
 async function collectInterleavedBounded(
@@ -94,14 +94,14 @@ async function collectInterleavedBounded(
   await Promise.all([drain(stdout), drain(stderr)])
   const head = headParts.join('')
   if (!tailActive) return head
-  const mid = omittedChars > 0 ? `\n…[middle output omitted (~${omittedChars} chars dropped from buffer)]…\n` : '\n'
+  const mid = omittedChars > 0 ? `\n…[中间输出已省略：缓冲区丢弃约 ${omittedChars} 字符]…\n` : '\n'
   return head + mid + tailStr
 }
 
 export const bashTool: ToolDef = {
   name: 'Bash',
   description:
-    'Execute a bash command (`bash -c`) in the session cwd (or optional `cwd` resolved against session cwd) and return combined stdout+stderr. Use dedicated Read/Glob/Grep tools instead of cat/find/grep when they are available. Fresh shell per call: cd/env do not persist. Timeout (argv.timeout in ms) defaults to 120s (max 600s); on timeout or abort the whole process group is SIGKILL-ed. Large output is returned with head+tail inline (middle omitted) so errors at the end stay visible. Non-zero exit includes output and [exit code: N]. run_in_background returns a job id; read with job_output and stop with job_kill when those tools are enabled.',
+    'Execute a bash command (`bash -c`) in the session cwd (or optional `cwd` resolved against session cwd) and return combined stdout+stderr. Use dedicated Read/Glob/Grep tools instead of cat/find/grep when they are available. Fresh shell per call: cd/env do not persist. Timeout (argv.timeout in ms) defaults to 120s (max 600s); on timeout or abort the whole process group is SIGKILL-ed. Large output is returned with head+tail inline (middle omitted) so errors at the end stay visible. Non-zero exit includes output and exit code. run_in_background returns a job id; read with job_output and stop with job_kill when those tools are enabled.',
   params: ToolParams.Bash,
   version: TOOL_VERSION,
   readonly: false,
@@ -117,19 +117,23 @@ export const bashTool: ToolDef = {
     const cwd = resolveBashCwd(ctx, argv.cwd)
     try {
       if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-        return errResult(`Bash failed: working directory does not exist or is not a directory: ${cwd}`)
+        return errResult(`工作目录不存在或不是目录：${cwd}`)
       }
     } catch (e: any) {
-      return errResult(`Bash failed: cannot access working directory ${cwd}: ${e?.message ?? e}`)
+      return errResult(`无法访问工作目录 ${cwd}：${e?.message ?? e}`)
     }
 
     if (argv.run_in_background) {
       const timeoutSec = argv.timeout ? Math.max(1, Math.round(Math.min(argv.timeout, 86_400_000) / 1000)) : 0
       try {
         const job = await ctx.services.jobs.start(argv.command, cwd, timeoutSec)
-        return { content: `Started background job ${job.jobId} (${timeoutSec > 0 ? `timeout ${timeoutSec}s` : 'no timeout'}). Use job_output with this job_id to read output, job_kill to stop it (if enabled).\n${job.preview}` }
+        const enabled = ctx.enabledTools
+        const hintParts: string[] = []
+        if (!enabled || enabled.includes('job_output')) hintParts.push(`job_output(job_id="${job.jobId}") 读取输出`)
+        if (!enabled || enabled.includes('job_kill')) hintParts.push(`job_kill 终止`)
+        return { content: `已启动后台任务 ${job.jobId}（${timeoutSec > 0 ? `超时 ${timeoutSec}s` : '无超时限制'}）。${hintParts.length ? `可用 ${hintParts.join('，')}。` : ''}\n${job.preview}`.trimEnd() }
       } catch (e: any) {
-        return errResult(`Failed to start background job: ${e?.message ?? e}`)
+        return errResult(`启动后台任务失败：${e?.message ?? e}`)
       }
     }
 
@@ -143,7 +147,7 @@ export const bashTool: ToolDef = {
         detached: true,
       })
     } catch (e: any) {
-      return errResult(`Failed to spawn bash: ${e?.message ?? e}`)
+      return errResult(`启动 bash 失败：${e?.message ?? e}`)
     }
 
     let timedOut = false
@@ -166,13 +170,13 @@ export const bashTool: ToolDef = {
       ])
       const shown = formatBoundedOutput(out)
       if (timedOut) {
-        return errResult(`Command timed out after ${timeoutMs}ms; process group killed (SIGKILL).\n${shown}`.trimEnd())
+        return errResult(`命令超时（${timeoutMs}ms），已终止整个进程组（SIGKILL）。\n${shown}`.trimEnd())
       }
       if (ctx.signal.aborted) {
-        return errResult(`Command aborted.\n${shown}`.trimEnd())
+        return errResult(`命令已中断。\n${shown}`.trimEnd())
       }
       if (exitCode !== 0) {
-        return errResult(`${shown}${shown.length ? '\n' : ''}[exit code: ${exitCode}]`)
+        return errResult(`${shown}${shown.length ? '\n' : ''}[退出码 ${exitCode}]`)
       }
       return { content: shown }
     } finally {

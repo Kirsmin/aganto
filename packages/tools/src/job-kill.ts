@@ -20,9 +20,9 @@ export const jobKillTool: ToolDef = {
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     try {
       const r = ctx.services.jobs.kill(argv.job_id)
-      return { content: r.alreadyDone ? `Job ${argv.job_id} was already done.` : `Killed job ${argv.job_id} (process group SIGKILL).` }
+      return { content: r.alreadyDone ? `后台任务 ${argv.job_id} 此前已结束。` : `已终止后台任务 ${argv.job_id}（进程组 SIGKILL）。` }
     } catch (e: any) {
-      return errResult(`job_kill failed: ${e?.message ?? e}`)
+      return errResult(`终止后台任务失败：${e?.message ?? e}`)
     }
   },
 }

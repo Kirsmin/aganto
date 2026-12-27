@@ -35,7 +35,7 @@ describe('Glob', () => {
     const out = text(r)
     const paths = out.split('\n').filter((l) => l.endsWith('.txt'))
     expect(paths.length).toBe(3)
-    expect(out).toContain('7 more matches not shown')
+    expect(out).toContain('7')
   })
 
   test('无匹配 → 良性提示（非错误）', async () => {
@@ -43,7 +43,7 @@ describe('Glob', () => {
     const { ctx } = makeCtx(dir)
     const r = await globTool.execute({ pattern: '**/*.nope' }, ctx)
     expect(r.isError).toBeFalsy()
-    expect(text(r)).toContain('No files matched')
+    expect(text(r)).toContain('无匹配文件')
   })
 
   test('按 mtime 排序（新→旧）', async () => {

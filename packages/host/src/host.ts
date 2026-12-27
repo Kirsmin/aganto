@@ -85,6 +85,7 @@ export interface Runtime {
   lastEnv: string // 最近一次 run 的环境上下文（system prompt 尾部）
   fixedPermission: PermissionMode | null // 子 Session 创建时永久固定
   lastAccess: number // LRU / 空闲淘汰计时
+  todoSteps: number // 距上次 TodoWrite 更新或 Todo 状态提醒后经过的工具轮数
 }
 
 export interface ApprovalDecisionInternal {
@@ -384,6 +385,7 @@ export class Host {
         folder: null, projCache: null, pinnedTools: null, pendingInsert: null, queueHold: false, lastEnv: '',
         fixedPermission: header.parentSession ? this.store.kvGet(`fixedPerm:${sessionId}`, null) : null,
         lastAccess: Date.now(),
+        todoSteps: 0,
       }
       this.runtimes.set(sessionId, rt)
       this.evictRuntimes(sessionId)

@@ -27,7 +27,7 @@ describe('MultiEdit', () => {
     const r = await multiEditTool.execute(args, ctx)
     expect(r.isError).toBeFalsy()
     expect(await fs.readFile(p, 'utf8')).toBe('ALPHA beta GAMMA')
-    expect(text(r)).toContain('2 edits')
+    expect(text(r)).toContain('2 处')
   })
 
   test('任一 edit 失配 → 全部不应用', async () => {
@@ -67,7 +67,7 @@ describe('job_output / job_kill', () => {
     const r = await jobOutputTool.execute({ job_id: 'job_1' }, ctx)
     expect(r.isError).toBeFalsy()
     expect(text(r)).toContain('make build')
-    expect(text(r)).toContain('done')
+    expect(text(r)).toContain('退出码 0')
     const k = await jobKillTool.execute({ job_id: 'job_1' }, ctx)
     expect(k.isError).toBeFalsy()
     expect(stub.jobs.length).toBe(1)

@@ -24,17 +24,17 @@ export const listAgentsTool: ToolDef = {
     try {
       agents = ctx.services.subagents.list(scope)
     } catch (e: any) {
-      return errResult(`list_agents failed: ${e?.message ?? e}`)
+      return errResult(`获取子代理列表失败：${e?.message ?? e}`)
     }
-    if (!agents.length) return { content: `No agents found (scope=${scope}).` }
+    if (!agents.length) return { content: `没有子代理（范围：${scope === 'descendants' ? '所有后代' : '直属子代理'}）。` }
     const rows = agents.map((a) => [a.id, a.name, a.status, a.model || '-', a.mode, a.label])
-    const header = ['ID', 'NAME', 'STATUS', 'MODEL', 'MODE', 'LABEL']
+    const header = ['ID', '名称', '状态', '模型', '模式', '任务']
     const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)))
     const fmt = (cells: string[]) => cells.map((c, i) => (c ?? '').padEnd(widths[i])).join('  ').trimEnd()
     const lines = [fmt(header), fmt(widths.map((w) => '-'.repeat(w))), ...rows.map(fmt)]
-    const activity = agents.filter((a) => a.lastActivity).map((a) => `- ${a.name}: ${a.lastActivity}`)
-    if (activity.length) lines.push('', 'Recent activity:', ...activity)
-    lines.push('', 'Tip: agent_output (wait=true to wait) for details/result, send_message to steer, agent_control to interrupt or retire.')
+    const activity = agents.filter((a) => a.lastActivity).map((a) => `- ${a.name}：${a.lastActivity}`)
+    if (activity.length) lines.push('', '最近动态：', ...activity)
+    lines.push('', '提示：用 agent_output（wait=true 可等待）查看详情/结果，send_message 发送指令，agent_control 中断或退役。')
     return { content: lines.join('\n') }
   },
 }

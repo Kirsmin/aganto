@@ -70,7 +70,7 @@ describe('git 工具审批路由（auto 档）', () => {
     expect(host.projection('s1').toolCalls.get('g2')?.outcome).toBe('ok')
     // 脏树 switch → 工具级拒绝（isError）
     expect(host.projection('s1').toolCalls.get('g3')?.outcome).toBe('error')
-    expect(host.projection('s1').toolCalls.get('g3')?.error).toContain('uncommitted changes')
+    expect(host.projection('s1').toolCalls.get('g3')?.error).toContain('未提交')
   })
 
   test('restore = destructive → auto 档拦截人审', async () => {

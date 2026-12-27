@@ -27,20 +27,20 @@ export const writeTool: ToolDef = {
     let existing: string | null = null
     try { existing = await fs.readFile(p, 'utf8') } catch { existing = null }
     if (existing !== null && !ctx.services.hasRead(p, contentHash(existing))) {
-      return errResult(`Write refused: ${p} already exists and has not been read in this session (or changed since the last Read). Use the Read tool first before overwriting it.`)
+      return errResult(`已拒绝写入：${p} 已存在，但本会话尚未用 Read 读取（或读取后已被修改），请先 Read 再覆盖。`)
     }
     // 自动建父目录；原子写由 services.fs.writeFile 负责
     try {
       await fs.mkdir(path.dirname(p), { recursive: true })
     } catch (e: any) {
-      return errResult(`Write failed: cannot create parent directory of ${p}: ${e?.message ?? e}`)
+      return errResult(`创建父目录失败（${p}）：${e?.message ?? e}`)
     }
     try {
       await ctx.services.fs.writeFile(p, argv.content)
     } catch (e: any) {
-      return errResult(`Write failed for ${p}: ${e?.message ?? e}`)
+      return errResult(`写入失败（${p}）：${e?.message ?? e}`)
     }
     ctx.services.markRead(p, contentHash(argv.content))
-    return { content: `Wrote ${Buffer.byteLength(argv.content)} bytes to ${p}` }
+    return { content: `已写入 ${p}（${Buffer.byteLength(argv.content)} 字节）` }
   },
 }

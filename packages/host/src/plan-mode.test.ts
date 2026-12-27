@@ -435,3 +435,48 @@ describe('Bash/git 快照 journal 与回合撤销、审批拒绝 feedback、只�
     expect(host.projection('s1').toolCalls.get('ls1')?.readonly).toBe(false)
   }, 20000)
 })
+
+
+describe('计划批复：同意并附带补充说明', () => {
+  test('approve 携带 feedback 退出计划模式、计划不重写，补充说明在同轮工具结果送达模型', async () => {
+    const { host, ws, http, runFinished, setHandler } = await setup({ tools: ['Read', 'Write'] })
+    const NOTE = 'APPROVE_NOTE_555 先跑类型检查再提交'
+    let approveToolResult = ''
+    let sysHasPlanAfterApprove: boolean | null = null
+
+    setHandler((body) => {
+      const ids = toolIdsIn(body)
+      if (!ids.has('pp_approve_note')) {
+        return { toolCalls: [{ id: 'pp_approve_note', name: 'present_plan', args: { plan: '1. 实现功能\n2. 验证' } }] }
+      }
+      const toolMsg = (body.messages as any[]).find((m) => m.role === 'tool' && m.tool_call_id === 'pp_approve_note')
+      approveToolResult = String(toolMsg?.content ?? '')
+      sysHasPlanAfterApprove = String((body.messages as any[]).find((m) => m.role === 'system')?.content ?? '').includes('当前处于计划模式')
+      if (!ids.has('w_note_exec')) {
+        return { toolCalls: [{ id: 'w_note_exec', name: 'Write', args: { file_path: 'note-exec.txt', content: 'executed' } }] }
+      }
+      return { content: '执行完成' }
+    })
+
+    host.setPlanMode('s1', true)
+    host.startRun('s1', '先做计划')
+    await waitFor(() => host.projection('s1').pendingPlan !== null, 10000)
+    const planId = host.projection('s1').pendingPlan!.planId
+
+    const dec = await http('/api/plan', 'POST', { planId, decision: 'approve', feedback: NOTE })
+    expect(dec.status).toBe(200)
+    expect(dec.body.planMode).toBe(false)
+    await waitFor(runFinished, 10000)
+
+    expect(approveToolResult).toContain(NOTE)
+    expect(sysHasPlanAfterApprove === false).toBe(true)
+    expect(fs.readFileSync(path.join(ws, 'note-exec.txt'), 'utf8')).toBe('executed')
+
+    const evs = host.projection('s1').events
+    const decided = evs.find((e) => e.t === 'plan.decided')
+    expect(decided && decided.t === 'plan.decided' ? decided.payload.decision : null).toBe('approve')
+    expect(decided && decided.t === 'plan.decided' ? decided.payload.feedback : null).toBe(NOTE)
+    expect(evs.filter((e) => e.t === 'plan.presented').length).toBe(1) // 没有要求模型重写计划
+    expect(evs.some((e) => e.t === 'session.plan_mode' && e.payload.enabled === false && e.payload.reason === 'approved')).toBe(true)
+  }, 20000)
+})

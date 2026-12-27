@@ -19,13 +19,14 @@ watch(() => [pendingPlan.value?.planId, pendingPlan.value?.seq], (n, o) => {
 })
 
 const planText = computed(() => pendingPlan.value?.plan || '')
+const hasFeedback = computed(() => feedback.value.trim().length > 0)
 const canApprove = computed(() => !!pendingPlan.value && !deciding.value)
 
 async function decide(decision: 'approve' | 'reject') {
   const p = pendingPlan.value
   if (!p || deciding.value) return
   const planId = p.planId
-  const fb = decision === 'reject' ? feedback.value.trim() : ''
+  const fb = feedback.value.trim()
   deciding.value = true
   try {
     const r = await api.decidePlan({ planId, decision, ...(fb ? { feedback: fb } : {}) })
@@ -33,6 +34,15 @@ async function decide(decision: 'approve' | 'reject') {
   } catch (e: any) {
     deciding.value = false
     toast('提交计划决定失败：' + e.message, true)
+  }
+}
+
+function onFeedbackEnter(e: KeyboardEvent) {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    e.preventDefault()
+    e.stopPropagation()
+    void decide('approve')
   }
 }
 
@@ -94,9 +104,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
         v-model="feedback"
         class="plan-feedback-input"
         rows="2"
-        placeholder="修改意见（可选）：点下方「退回修改 / 拒绝」时一并返回给模型"
-        aria-label="计划修改意见"
+        placeholder="补充说明或修改意见（可选）：填写后点「批复」同意并按说明执行，或点「退回修改 / 拒绝」退回修改"
+        aria-label="计划补充说明或修改意见"
         :disabled="deciding"
+        @keydown.enter="onFeedbackEnter"
         @keydown.esc.stop="($event.target as HTMLTextAreaElement).blur()"
       ></textarea>
     </div>
@@ -106,8 +117,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
         退回修改 / 拒绝 <span class="btn-cap">Esc</span>
       </button>
       <span class="sp"></span>
-      <button class="btn pri plan-approve-btn" type="button" :disabled="!canApprove" title="同意该计划并退出计划模式开始执行（Enter）" data-action="approve-plan" @click="decide('approve')">
-        {{ deciding ? '提交中…' : '同意并执行' }} <span class="btn-cap">↵</span>
+      <button
+        class="btn pri plan-approve-btn"
+        type="button"
+        :disabled="!canApprove"
+        :title="hasFeedback ? '同意该计划并附带补充说明开始执行，无需重写计划（Ctrl/⌘+Enter）' : '同意该计划并退出计划模式开始执行（Enter）'"
+        data-action="approve-plan"
+        @click="decide('approve')"
+      >
+        {{ deciding ? '提交中…' : (hasFeedback ? '批复' : '同意') }} <span class="btn-cap">↵</span>
       </button>
     </div>
   </div>

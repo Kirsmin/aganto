@@ -77,7 +77,7 @@ describe('git', () => {
     await fs.writeFile(path.join(dir, 'dirty.txt'), 'dirty\n')
     const sw3 = await gitTool.execute({ op: 'switch', name: 'main' }, ctx)
     expect(sw3.isError).toBe(true)
-    expect(text(sw3)).toContain('uncommitted changes')
+    expect(text(sw3)).toContain('未提交')
   })
 
   test('stash push/pop', async () => {
@@ -203,7 +203,7 @@ describe('buildGitArgs：路径与参数编译', () => {
       return r
     }
     // push：--force / --force-with-lease / --mirror / --all / -f
-    refused({ op: 'push', remote: '--all' }, 'must not start with "-"')
+    refused({ op: 'push', remote: '--all' }, '不能以 "-" 开头')
     refused({ op: 'push', remote: '--mirror' })
     refused({ op: 'push', ref: '--force' })
     refused({ op: 'push', ref: '--force-with-lease' })
@@ -213,8 +213,8 @@ describe('buildGitArgs：路径与参数编译', () => {
     refused({ op: 'push', ref: 'main:refs/heads/other' })
     refused({ op: 'push', ref: 'ma in' })
     // remote 只允许已配置短名（禁 URL / 路径）
-    refused({ op: 'push', remote: 'https://evil.example.com/x.git' }, 'must match')
-    refused({ op: 'push', remote: '../evil' }, 'must match')
+    refused({ op: 'push', remote: 'https://evil.example.com/x.git' }, '格式非法')
+    refused({ op: 'push', remote: '../evil' }, '格式非法')
     refused({ op: 'push', remote: '' })
     // 其它 op 的字符串参数
     refused({ op: 'log', ref: '--output=/tmp/pwn' })
@@ -225,9 +225,9 @@ describe('buildGitArgs：路径与参数编译', () => {
     refused({ op: 'add', paths: ['--force'] })
     refused({ op: 'restore', paths: ['-rf'] })
     refused({ op: 'status', paths: [''] })
-    refused({ op: 'blame' }, 'needs at least one path')
-    refused({ op: 'restore' }, 'needs paths')
-    refused({ op: 'nope' as any }, 'Unsupported git op')
+    refused({ op: 'blame' }, '至少需要一个文件路径')
+    refused({ op: 'restore' }, 'paths')
+    refused({ op: 'nope' as any }, '不支持的 git 操作')
   })
 
   test('limit 归一化，负数不会变成额外选项', () => {
@@ -262,13 +262,13 @@ describe('git 安全行为（execute）', () => {
     const { ctx } = makeCtx(dir)
     const p = await gitTool.execute({ op: 'push', remote: '--all' }, ctx)
     expect(p.isError).toBe(true)
-    expect(text(p)).toContain('must not start with "-"')
+    expect(text(p)).toContain('不能以 "-" 开头')
     const s = await gitTool.execute({ op: 'switch', name: '--orphan' }, ctx)
     expect(s.isError).toBe(true)
     expect(text(s)).not.toContain('fatal:')
     const u = await gitTool.execute({ op: 'push', remote: 'https://evil.example.com/x.git' }, ctx)
     expect(u.isError).toBe(true)
-    expect(text(u)).toContain('must match')
+    expect(text(u)).toContain('格式非法')
   })
 
   test('commit --amend 视为 destructive（restore 保持）', async () => {
@@ -293,7 +293,7 @@ describe('git 安全行为（execute）', () => {
     await fs.writeFile(path.join(dir, 'untracked.txt'), 'u\n')
     const sw = await gitTool.execute({ op: 'switch', name: 'other' }, ctx)
     expect(sw.isError).toBe(true)
-    expect(text(sw)).toContain('untracked files')
+    expect(text(sw)).toContain('未跟踪文件')
     // create:true 保留（git switch -c 不会丢改动）
     const create = await gitTool.execute({ op: 'switch', name: 'newb', create: true }, ctx)
     expect(create.isError).toBeFalsy()

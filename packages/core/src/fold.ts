@@ -1,5 +1,6 @@
-import type {
-  Event, PlanItem, PermissionMode, Usage, ToolResult, ToolIntent, QuestionItem,
+import {
+  normalizeTodoItems,
+  type Event, type PlanItem, type PermissionMode, type Usage, type ToolResult, type ToolIntent, type QuestionItem, type TodoItem,
 } from '@aganto/schema'
 
 export interface ToolCallView {
@@ -66,7 +67,7 @@ export interface SessionProjection {
   runs: RunView[]
   steps: StepView[]
   toolCalls: Map<string, ToolCallView>
-  todos: { content: string; status: string; activeForm: string }[]
+  todos: TodoItem[]
   agents: Map<string, AgentRow>
   plans: Map<string, PlanItem[]>
   pendingApprovals: PendingApproval[]
@@ -216,6 +217,10 @@ export class Folder {
             tc.error = e.payload.error
             tc.durationMs = e.payload.durationMs
             if (tc.tool === 'Read' && e.payload.outcome === 'ok' && tc.argv?.file_path) p.reads.add(tc.argv.file_path)
+            if (tc.tool === 'TodoWrite' && e.payload.outcome === 'ok') {
+              if (Array.isArray(e.payload.todos)) p.todos = normalizeTodoItems(e.payload.todos)
+              else if (Array.isArray(tc.argv?.todos)) p.todos = normalizeTodoItems(tc.argv.todos) // 兼容旧事件（无快照时取 set 参数）
+            }
           }
           break
         }
@@ -239,11 +244,7 @@ export class Folder {
         case 'session.fork':
           p.forks.push({ ...e.payload, seq: e.seq })
           break
-        default: break // TodoWrite 从 toolCalls 取；descriptor/plugin.crash/legacy undo 不影响投影主体
-      }
-      // TodoWrite 投影
-      if (e.t === 'tool.started' && e.payload.tool === 'TodoWrite' && Array.isArray(e.payload.argv?.todos)) {
-        p.todos = e.payload.argv.todos
+        default: break // descriptor/plugin.crash/legacy undo 不影响投影主体
       }
     }
     p.pendingApprovals = p.pendingApprovals.filter((a) => !this.decided.has(a.approvalId))

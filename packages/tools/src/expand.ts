@@ -28,16 +28,16 @@ export const expandTool: ToolDef = {
     try {
       content = await ctx.services.blobGet(argv.ref)
     } catch (e: any) {
-      return errResult(`expand failed: blob not found for ref ${argv.ref}: ${e?.message ?? e}`)
+      return errResult(`找不到 ref 对应的缓存内容（ref=${argv.ref}）：${e?.message ?? e}`)
     }
     const totalChars = content.length
     if (argv.char_offset !== undefined || argv.char_limit !== undefined) {
       const start = Math.max(0, Math.floor(argv.char_offset ?? 0))
       const limit = Math.min(Math.max(1, Math.floor(argv.char_limit ?? DEFAULT_CHAR_LIMIT)), MAX_OUT_CHARS)
-      if (start >= totalChars) return { content: `[END] char_offset ${start} >= total ${totalChars}` }
+      if (start >= totalChars) return { content: `已到末尾：char_offset=${start}，总字符数=${totalChars}` }
       const end = Math.min(totalChars, start + limit)
       let out = content.slice(start, end)
-      if (end < totalChars) out += `\n[PARTIAL] showing chars ${start}-${end} of ${totalChars}; next char_offset=${end}`
+      if (end < totalChars) out += `\n[PARTIAL] 已显示字符 ${start}-${end}（共 ${totalChars} 字符）；续读参数：char_offset=${end}`
       return { content: out }
     }
     const lines = content.split('\n')
@@ -46,7 +46,7 @@ export const expandTool: ToolDef = {
     const offset = Math.max(1, Math.floor(argv.offset ?? 1))
     const limit = Math.max(1, Math.floor(argv.limit ?? DEFAULT_LIMIT))
     if (offset > totalLines && totalLines > 0) {
-      return errResult(`expand failed: offset ${offset} exceeds total lines ${totalLines} (blob ${totalChars} chars)`)
+      return errResult(`offset ${offset} 超出总行数 ${totalLines}（共 ${totalChars} 字符）`)
     }
     const outLines: string[] = []
     let chars = 0
@@ -61,7 +61,7 @@ export const expandTool: ToolDef = {
           for (let k = 0; k < i; k++) lineStart += lines[k].length + 1
           const end = Math.min(totalChars, lineStart + MAX_OUT_CHARS)
           let out = content.slice(lineStart, end)
-          if (end < totalChars) out += `\n[PARTIAL] line ${i + 1} is too long; showing chars ${lineStart}-${end} of ${totalChars}. Next: expand({ref:"${argv.ref}", char_offset:${end}, char_limit:${DEFAULT_CHAR_LIMIT}})`
+          if (end < totalChars) out += `\n[PARTIAL] 第 ${i + 1} 行过长，已显示字符 ${lineStart}-${end}（共 ${totalChars} 字符）；续读参数：expand({ref:"${argv.ref}", char_offset:${end}, char_limit:${DEFAULT_CHAR_LIMIT}})`
           return { content: out }
         }
         break
@@ -71,7 +71,7 @@ export const expandTool: ToolDef = {
       endLine = i + 1
     }
     let out = outLines.join('\n')
-    if (endLine < totalLines) out += `\n[PARTIAL] showing lines ${offset}-${endLine} of ${totalLines}; use offset=${endLine + 1} to continue.`
+    if (endLine < totalLines) out += `\n[PARTIAL] 已显示第 ${offset}-${endLine} 行（共 ${totalLines} 行）；续读参数：offset=${endLine + 1}`
     return { content: out }
   },
 }

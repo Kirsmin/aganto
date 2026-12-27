@@ -15,7 +15,8 @@ describe('Edit', () => {
     const { ctx } = makeCtx(dir)
     const r = await editTool.execute({ file_path: 'f.txt', old_string: 'hello', new_string: 'bye' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('Read tool')
+    expect(text(r)).toContain('Read')
+    expect(await fs.readFile(path.join(dir, 'f.txt'), 'utf8')).toBe('hello\n')
   })
 
   test('old_string 0 次匹配 → 错误', async () => {
@@ -26,7 +27,8 @@ describe('Edit', () => {
     ctx.services.markRead(p)
     const r = await editTool.execute({ file_path: 'f.txt', old_string: 'nope', new_string: 'x' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('0 matches')
+    expect(text(r)).toContain('0 处匹配')
+    expect(await fs.readFile(p, 'utf8')).toBe('hello world\n')
   })
 
   test('多次匹配且非 replace_all → 错误 + 每个匹配的行号', async () => {
@@ -37,8 +39,8 @@ describe('Edit', () => {
     ctx.services.markRead(p)
     const r = await editTool.execute({ file_path: 'f.txt', old_string: 'dup', new_string: 'x' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('matches 3 times')
-    expect(text(r)).toContain('lines: 1, 3, 5')
+    expect(text(r)).toContain('3 处')
+    expect(text(r)).toContain('1, 3, 5')
   })
 
   test('唯一匹配 → 成功并经 services.fs.writeFile 写回', async () => {
@@ -49,7 +51,7 @@ describe('Edit', () => {
     ctx.services.markRead(p)
     const r = await editTool.execute({ file_path: 'f.txt', old_string: 'beta', new_string: 'BETA' }, ctx)
     expect(r.isError).toBeFalsy()
-    expect(text(r)).toContain('1 replacement')
+    expect(text(r)).toContain('1 处')
     expect(await fs.readFile(p, 'utf8')).toBe('alpha\nBETA\ngamma\n')
   })
 
@@ -61,7 +63,7 @@ describe('Edit', () => {
     ctx.services.markRead(p)
     const r = await editTool.execute({ file_path: 'f.txt', old_string: 'a', new_string: 'b', replace_all: true }, ctx)
     expect(r.isError).toBeFalsy()
-    expect(text(r)).toContain('3 replacements')
+    expect(text(r)).toContain('3 处')
     expect(await fs.readFile(p, 'utf8')).toBe('b-b-b\n')
   })
 
@@ -73,7 +75,7 @@ describe('Edit', () => {
     ctx.services.markRead(p)
     const r = await editTool.execute({ file_path: 'f.txt', old_string: 'same', new_string: 'same' }, ctx)
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('identical')
+    expect(text(r)).toContain('完全相同')
   })
 
   test('resourceKeys 绝对路径', async () => {

@@ -133,6 +133,12 @@ describe('present_plan / ask_user_question 工具', () => {
     stub.planDecision = { decision: 'approve' }
     const r2 = await presentPlanTool.execute({ plan: '1. 改 a 修订' }, ctx)
     expect(r2.isError).toBeFalsy()
+
+    stub.planDecision = { decision: 'approve', feedback: 'APPROVE_WITH_NOTE_99 注意先跑测试' }
+    const r3 = await presentPlanTool.execute({ plan: '1. 改 a' }, ctx)
+    expect(r3.isError).toBeFalsy()
+    expect(text(r3)).toContain('APPROVE_WITH_NOTE_99')
+    expect(stub.planRequests.length).toBe(3)
   })
 
   test('ask_user_question 唯一性校验、回答 JSON 与 dismiss note', async () => {

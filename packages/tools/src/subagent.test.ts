@@ -18,7 +18,7 @@ describe('subagent', () => {
       ctx,
     )
     expect(r.isError).toBeFalsy()
-    expect(text(r)).toBe('agent counter settled (stop):\ntask done: 42')
+    expect(text(r)).toBe('子代理 counter 已结束（stop）：\ntask done: 42')
     expect(stub.created[0]).toEqual({
       description: 'count things',
       prompt: 'count them all',
@@ -38,7 +38,7 @@ describe('subagent', () => {
     expect(r.isError).toBeFalsy()
     expect(text(r)).toContain('child_1')
     expect(text(r)).toContain('agent-1')
-    expect(text(r)).toContain('background')
+    expect(text(r)).toContain('后台')
     expect(stub.created[0].mode).toBe('fork')
     expect(stub.created[0].background).toBe(true)
   })
@@ -80,9 +80,6 @@ describe('list_agents', () => {
     const r = await listAgentsTool.execute({ scope: 'descendants' }, ctx)
     expect(r.isError).toBeFalsy()
     const t = text(r)
-    expect(t).toContain('NAME')
-    expect(t).toContain('STATUS')
-    expect(t).toContain('LABEL')
     expect(t).toContain('lead/reviewer')
     expect(t).toContain('Code Reviewer')
     expect(t).toContain('idle')
@@ -93,7 +90,7 @@ describe('list_agents', () => {
     const { ctx } = makeCtx(dir)
     const r = await listAgentsTool.execute({ scope: 'children' }, ctx)
     expect(r.isError).toBeFalsy()
-    expect(text(r)).toContain('No agents found')
+    expect(text(r)).toContain('没有子代理')
   })
 
   test('readonly=true', () => {

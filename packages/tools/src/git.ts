@@ -26,21 +26,21 @@ export function buildGitArgs(argv: Args, paths: string[] = argv.paths ?? []): Gi
 
   const safe = (kind: string, value: string | undefined, re?: RegExp): string | null => {
     if (value === undefined) return null
-    if (value === '') return `git ${op}: ${kind} must not be empty`
+    if (value === '') return `git ${op}：${kind} 不能为空`
     if (value.startsWith('-')) {
-      return `git ${op}: ${kind} must not start with "-" (option injection is blocked): ${JSON.stringify(value)}`
+      return `git ${op}：${kind} 不能以 "-" 开头（禁止选项注入）：${JSON.stringify(value)}`
     }
     if (/\s/.test(value) || /[\u0000-\u001f\u007f]/.test(value)) {
-      return `git ${op}: ${kind} must not contain whitespace or control characters: ${JSON.stringify(value)}`
+      return `git ${op}：${kind} 不能包含空白或控制字符：${JSON.stringify(value)}`
     }
     if (re && !re.test(value)) {
-      return `git ${op}: ${kind} must match ${re} (":", "+", leading "-" and spaces are rejected): ${JSON.stringify(value)}`
+      return `git ${op}：${kind} 格式非法，须匹配 ${re}（不允许 ":"、"+"、前导 "-" 和空格）：${JSON.stringify(value)}`
     }
     return null
   }
 
   const badPaths = paths.filter((p) => p === '' || p.startsWith('-'))
-  if (badPaths.length) return fail(`git ${op}: path must not be empty or start with "-": ${JSON.stringify(badPaths[0])}`)
+  if (badPaths.length) return fail(`git ${op}：路径不能为空或以 "-" 开头：${JSON.stringify(badPaths[0])}`)
   const withDash = (extra: string[]): string[] => (paths.length ? [...extra, '--', ...paths] : extra)
 
   switch (op) {
@@ -92,11 +92,11 @@ export function buildGitArgs(argv: Args, paths: string[] = argv.paths ?? []): Gi
       return paths.length ? ok(['stash', 'push', '--', ...paths]) : ok(['stash', 'push'])
     }
     case 'blame': {
-      if (!paths.length) return fail('git blame: needs at least one path (the file to blame)')
+      if (!paths.length) return fail('git blame：至少需要一个文件路径')
       return ok(['blame', '--', paths[0]])
     }
     case 'restore': {
-      if (!paths.length) return fail('git restore: needs paths')
+      if (!paths.length) return fail('git restore：需要 paths 参数')
       return ok(['restore', ...(argv.staged ? ['--staged'] : []), '--', ...paths])
     }
     case 'push': {
@@ -110,7 +110,7 @@ export function buildGitArgs(argv: Args, paths: string[] = argv.paths ?? []): Gi
       return ok(['push', '--', remote, ...(argv.ref ? [argv.ref] : [])])
     }
     default:
-      return fail(`Unsupported git op: ${JSON.stringify((argv as any).op)}`)
+      return fail(`不支持的 git 操作：${JSON.stringify((argv as any).op)}`)
   }
 }
 
@@ -118,12 +118,11 @@ export function buildGitArgs(argv: Args, paths: string[] = argv.paths ?? []): Gi
 async function dirtyTreeError(ctx: ToolContext, timeoutMs: number): Promise<string | null> {
   const st = await runProc(['git', 'status', '--porcelain'], ctx.cwd, timeoutMs, ctx.signal)
   if (st.exitCode !== 0) {
-    return `git switch failed: cannot inspect working tree:\n${(st.stderr || st.stdout).trim()}`
+    return `git switch 中止：无法检查工作区状态：\n${(st.stderr || st.stdout).trim()}`
   }
   if (st.stdout.trim().length > 0) {
     return (
-      'git switch refused: working tree has uncommitted changes (including untracked files). ' +
-      'Commit them (git commit) or stash (git stash) before switching branches, or pass create:true to branch off with the changes.\nDirty entries:\n' +
+      'git switch 被拒绝：工作区有未提交改动（含未跟踪文件）。请先提交（git commit）或暂存（git stash），或传 create:true 携带改动新建分支。\n未提交条目：\n' +
       st.stdout.trim()
     )
   }
@@ -162,7 +161,7 @@ export const gitTool: ToolDef = {
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     const v = validateGitOp(argv)
     if (!v.ok) {
-      return errResult(`Invalid git ${argv.op}: ${v.repair}`)
+      return errResult(`git ${argv.op} 参数错误：${v.repair}`)
     }
     const paths = (argv.paths ?? []).map((p) => absPath(ctx, p))
     const timeoutMs = ctx.deadlineMs > 0 ? ctx.deadlineMs : 120_000
@@ -178,15 +177,15 @@ export const gitTool: ToolDef = {
     }
 
     const r = await runProc(['git', ...args], ctx.cwd, timeoutMs, ctx.signal)
-    if (r.timedOut) return errResult(`git ${argv.op} timed out after ${timeoutMs}ms`)
-    if (ctx.signal.aborted) return errResult(`git ${argv.op} aborted`)
+    if (r.timedOut) return errResult(`git ${argv.op} 超时（${timeoutMs}ms）`)
+    if (ctx.signal.aborted) return errResult(`git ${argv.op} 已中断`)
     if (r.exitCode !== 0) {
       return errResult(
-        `git ${argv.op} failed (exit ${r.exitCode}):\n${(r.stderr || r.stdout).trim()}`,
+        `git ${argv.op} 失败（退出码 ${r.exitCode}）：\n${(r.stderr || r.stdout).trim()}`,
       )
     }
     const out = (r.stdout + (r.stderr ? (r.stdout && !r.stdout.endsWith('\n') ? '\n' : '') + r.stderr : '')).trimEnd()
-    const content = out.length ? out : `git ${argv.op} completed (no output)`
+    const content = out.length ? out : `git ${argv.op} 执行完成（无输出）`
     return { content: await inlineOrBlob(content, ctx.services.blobPut) }
   },
 }

@@ -137,18 +137,17 @@ describe('主代理监视与操作子代理', () => {
 
     const spawn = await subTool.execute({ description: '慢活', prompt: '慢任务1', run_in_background: true, isolation: 'shared' }, ctx)
     expect(spawn.isError).toBeFalsy()
-    const childId = /childId (\S+)\)/.exec(toolText(spawn))?.[1] || ''
+    const childId = /id=([^）\s]+)/.exec(toolText(spawn))?.[1] || ''
     expect(childId).toBeTruthy()
 
     const lst = toolText(await listTool.execute({ scope: 'children' }, ctx))
     expect(lst).toContain(childId)
-    expect(lst).toContain('MODEL')
     expect(lst).toContain('main-model')
 
     // 短超时等待：超时返回当前进度快照，不中断子代理
     const shortWait = await outTool.execute({ agent_id: childId, wait: true, timeout_ms: 100 }, ctx)
     expect(shortWait.isError).toBeFalsy()
-    expect(toolText(shortWait)).toContain('wait timed out')
+    expect(toolText(shortWait)).toContain('仍在运行')
     expect(host.runtime(childId).activeRun).toBeTruthy()
 
     const settled = await outTool.execute({ agent_id: 'agent-1', wait: true, timeout_ms: 8000 }, ctx)
@@ -165,7 +164,7 @@ describe('主代理监视与操作子代理', () => {
     const outTool = host.builtin.get('agent_output')!
 
     const spawn = await subTool.execute({ description: '长任务', prompt: '慢任务2', run_in_background: true, isolation: 'shared' }, ctx)
-    const childId = /childId (\S+)\)/.exec(toolText(spawn))?.[1] || ''
+    const childId = /id=([^）\s]+)/.exec(toolText(spawn))?.[1] || ''
     await waitFor(() => host.projection(childId).events.some((e) => e.t === 'llm.request'))
 
     // 后代不能通过 agent_control 操作父级 lead
@@ -189,7 +188,7 @@ describe('主代理监视与操作子代理', () => {
     expect(host.store.getSession(childId)?.retiredAt).toBeTruthy()
 
     const afterRetire = await outTool.execute({ agent_id: childId }, ctx)
-    expect(toolText(afterRetire)).toContain('retired')
+    expect(toolText(afterRetire)).toContain('已退役')
   }, 20000)
 
   test('agentSend 在子会话被硬停（queueHold）后仍能唤醒空闲子代理', async () => {

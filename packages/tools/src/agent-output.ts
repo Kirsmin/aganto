@@ -24,35 +24,36 @@ export const agentOutputTool: ToolDef = {
   },
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     const svc = ctx.services.subagents
-    if (!svc.inspect) return errResult('agent_output is not supported by this host')
+    if (!svc.inspect) return errResult('当前宿主不支持 agent_output')
+    const statusText: Record<string, string> = { running: '运行中', 'waiting-approval': '等待审批', idle: '空闲', retired: '已退役' }
     try {
       const limit = argv.limit ?? 12
       const snap = argv.wait && svc.wait
         ? await svc.wait(argv.agent_id, argv.timeout_ms ?? 30_000, ctx.signal)
         : svc.inspect(argv.agent_id, limit)
       const lines = [
-        `Agent ${snap.name} (${snap.id})`,
-        `Status: ${snap.status}${snap.waitTimedOut ? ' (wait timed out; subagent still running)' : ''}`,
-        `Label: ${snap.label || '-'}`,
-        `Model: ${snap.model || '-'}${snap.providerId ? ` (provider ${snap.providerId})` : ''}`,
-        `Mode/Isolation: ${snap.mode} / ${snap.isolation || 'shared'}`,
-        `Workspace: ${snap.worktreePath || snap.cwd || '-'}`,
-        `Activity: ${snap.lastActivity || '-'}`,
-        `Usage: input=${snap.usage.inputTokens} output=${snap.usage.outputTokens} cacheHit=${snap.usage.cacheHitTokens}`,
+        `子代理 ${snap.name}（${snap.id}）`,
+        `状态：${statusText[snap.status] ?? snap.status}${snap.waitTimedOut ? '（等待超时，子代理仍在运行，未被打断）' : ''}`,
+        `任务：${snap.label || '-'}`,
+        `模型：${snap.model || '-'}${snap.providerId ? `（服务 ${snap.providerId}）` : ''}`,
+        `模式/隔离：${snap.mode} / ${snap.isolation || 'shared'}`,
+        `工作目录：${snap.worktreePath || snap.cwd || '-'}`,
+        `最近活动：${snap.lastActivity || '-'}`,
+        `用量：输入 ${snap.usage.inputTokens}，输出 ${snap.usage.outputTokens}，缓存命中 ${snap.usage.cacheHitTokens}`,
       ]
-      if (snap.worktreeBranch) lines.push(`Worktree branch: ${snap.worktreeBranch}`)
-      lines.push('Recent activity:')
+      if (snap.worktreeBranch) lines.push(`worktree 分支：${snap.worktreeBranch}`)
+      lines.push('近期记录：')
       if (snap.recent.length) for (const l of snap.recent) lines.push(`- ${l}`)
-      else lines.push('- (no activity yet)')
+      else lines.push('- （暂无活动）')
       if (snap.finalText || snap.stopReason) {
-        lines.push('', `Latest result (${snap.stopReason || 'finished'}):`, snap.finalText || '(empty)')
+        lines.push('', `最新结果（${snap.stopReason || '已结束'}）：`, snap.finalText || '（空）')
       } else {
-        lines.push('', 'Not settled yet (no final result for the current run).')
+        lines.push('', '尚未结算：当前运行还没有最终结果。')
       }
       return { content: await inlineOrBlob(lines.join('\n'), ctx.services.blobPut) }
     } catch (e: any) {
       if (e?.name === 'AbortError') throw e
-      return errResult(`agent_output failed: ${e?.message ?? e}`)
+      return errResult(`查询子代理失败：${e?.message ?? e}`)
     }
   },
 }

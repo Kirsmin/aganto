@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { TodoWriteParams } from './todo.js'
 
 export const QuestionOptionSchema = z.object({
   label: z.string().min(1),
@@ -19,11 +20,11 @@ export const QuestionListSchema = z.array(QuestionItemSchema).min(1).max(4)
 export function questionUniquenessError(questions: QuestionItem[]): string | null {
   const qs = new Set<string>()
   for (const q of questions) {
-    if (qs.has(q.question)) return `duplicate question text: ${q.question}`
+    if (qs.has(q.question)) return `问题文本重复：${q.question}`
     qs.add(q.question)
     const labels = new Set<string>()
     for (const o of q.options) {
-      if (labels.has(o.label)) return `duplicate option label ${o.label} in question ${q.question}`
+      if (labels.has(o.label)) return `选项标签重复：${o.label}（问题：${q.question}）`
       labels.add(o.label)
     }
   }
@@ -82,13 +83,7 @@ export const ToolParams = {
   }),
   Delete: z.object({ file_path: z.string() }),
   Move: z.object({ source: z.string(), destination: z.string() }),
-  TodoWrite: z.object({
-    todos: z.array(z.object({
-      content: z.string(),
-      status: z.enum(['pending', 'in_progress', 'completed']),
-      activeForm: z.string(),
-    })),
-  }),
+  TodoWrite: TodoWriteParams,
   skill: z.object({ name: z.string() }),
   expand: z.object({
     ref: z.string(),

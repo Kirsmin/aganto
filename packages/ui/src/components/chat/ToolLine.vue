@@ -100,6 +100,8 @@ const readRows = computed(() => (isRead.value && !image.value ? parseReadRows(re
 const maxLineNo = computed(() => readRows.value.reduce((m, r) => Math.max(m, r.no ?? 0), 0))
 
 const todosList = computed<any[]>(() => {
+  const snap = t.value.finished?.payload?.todos
+  if (Array.isArray(snap)) return snap
   const list = argv.value?.todos
   return Array.isArray(list) ? list : []
 })
@@ -130,7 +132,7 @@ const canExpand = computed(() => {
   if (isPresentPlan.value) return !!String(argv.value.plan ?? '').trim() || !!resultText.value || !!errorText.value
   if (isAskQuestion.value) return (Array.isArray(argv.value.questions) && argv.value.questions.length > 0) || !!resultText.value
   if (isBash.value) return true
-  if (isTodo.value) return todosList.value.length > 0
+  if (isTodo.value) return todosList.value.length > 0 || !!resultText.value || !!errorText.value
   if (isRead.value) return !!image.value || !!resultText.value || isRunning.value || !!errorText.value
   if (isDiffTool.value) return diffRows.value.length > 0 || !!resultText.value || isRunning.value || !!errorText.value
   return !!resultText.value || !!errorText.value || isRunning.value || genericFields.value.length > 0 || summary.value.length >= 75
@@ -295,15 +297,19 @@ const statusLabel = computed(() => {
           </div>
 
           <!-- TodoWrite：直接渲染清单 -->
-          <div v-else-if="isTodo" class="todo-list">
-            <div v-for="(td, i) in todosList" :key="i" class="todo-row" :class="`s-${td.status}`">
-              <span class="todo-glyph">
-                <Spinner v-if="td.status === 'in_progress'" size="xs" />
-                <Icon v-else-if="td.status === 'completed'" name="circle-check-filled" size="md" />
-                <Icon v-else name="circle-empty" size="md" />
-              </span>
-              <span class="todo-title">{{ td.content || td.activeForm || td.title }}</span>
+          <div v-else-if="isTodo">
+            <div v-if="todosList.length" class="todo-list">
+              <div v-for="(td, i) in todosList" :key="i" class="todo-row" :class="`s-${td.status}`">
+                <span class="todo-glyph">
+                  <Spinner v-if="td.status === 'in_progress'" size="xs" />
+                  <Icon v-else-if="td.status === 'completed'" name="circle-check-filled" size="md" />
+                  <Icon v-else name="circle-empty" size="md" />
+                </span>
+                <span class="todo-title">{{ td.content || td.activeForm || td.title }}</span>
+              </div>
             </div>
+            <pre v-if="errorText" class="op op-err">{{ errorText }}</pre>
+            <pre v-else-if="!todosList.length && resultText" class="op">{{ resultText }}</pre>
           </div>
 
           <!-- 文件变更：路径 + 统计 + diff -->

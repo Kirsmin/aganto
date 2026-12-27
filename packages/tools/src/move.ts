@@ -24,19 +24,19 @@ export const moveTool: ToolDef = {
   async execute(argv: Args, ctx: ToolContext): Promise<ToolResultValue> {
     const src = absPath(ctx, argv.source)
     const dst = absPath(ctx, argv.destination)
-    if (src === dst) return errResult(`Move refused: source and destination are the same path: ${src}`)
+    if (src === dst) return errResult(`源路径与目标路径相同，无需移动：${src}`)
     // 目标存在 → 报错（不覆盖）
     try {
       await fs.stat(dst)
-      return errResult(`Move refused: destination already exists: ${dst}`)
+      return errResult(`目标已存在，拒绝覆盖：${dst}`)
     } catch {
       /* 不存在，符合预期 */
     }
     try {
       await ctx.services.fs.moveFile(src, dst)
-      return { content: `Moved ${src} → ${dst}` }
+      return { content: `已移动 ${src} → ${dst}` }
     } catch (e: any) {
-      return errResult(`Move failed (${src} → ${dst}): ${e?.message ?? e}`)
+      return errResult(`移动失败（${src} → ${dst}）：${e?.message ?? e}`)
     }
   },
 }

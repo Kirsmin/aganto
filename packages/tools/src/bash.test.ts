@@ -32,7 +32,7 @@ describe('Bash', () => {
     const r = await bashTool.execute({ command: 'echo before-fail; exit 3' }, ctx)
     expect(r.isError).toBe(true)
     expect(text(r)).toContain('before-fail')
-    expect(text(r)).toContain('[exit code: 3]')
+    expect(text(r)).toContain('[退出码 3]')
   })
 
   test('超时杀进程组：timeout(ms) 生效且快速返回', async () => {
@@ -42,7 +42,7 @@ describe('Bash', () => {
     const r = await bashTool.execute({ command: 'sleep 30 & sleep 30', timeout: 400 }, ctx)
     const elapsed = Date.now() - t0
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('timed out')
+    expect(text(r)).toContain('超时')
     expect(elapsed).toBeLessThan(5000)
   })
 
@@ -55,7 +55,7 @@ describe('Bash', () => {
     const t0 = Date.now()
     const r = await p
     expect(r.isError).toBe(true)
-    expect(text(r)).toContain('aborted')
+    expect(text(r)).toContain('中断')
     expect(Date.now() - t0).toBeLessThan(5000)
   })
 

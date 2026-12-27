@@ -1,7 +1,7 @@
 // Aganto 工具契约类型（docs/CONTRACT.md 第 1 节）
 // 共享类型从 @aganto/schema 导入，禁止手写重复类型。
 // 以 readonly/destructive 表达审批语义；文件回滚由 host checkpoint/undo 基于 journal 提供。
-import type { ToolIntent, ToolImageResult, QuestionItem } from '@aganto/schema'
+import type { ToolIntent, ToolImageResult, QuestionItem, TodoItem } from '@aganto/schema'
 import type { ZodType } from 'zod'
 
 export type { ToolIntent }
@@ -9,6 +9,8 @@ export type { ToolIntent }
 export interface ToolResultValue {
   content: string | { blobRef: string; size: number; preview: string; truncated: true } | ToolImageResult
   isError?: boolean
+  /** TodoWrite 成功后算出的完整最新任务列表，由 host 写入 tool.finished 事件 */
+  todos?: TodoItem[]
 }
 
 export interface FileOpMeta {
@@ -120,6 +122,8 @@ export interface ToolContext {
     subagents: SubagentService
     jobs: JobService
     interaction: InteractionService
+    /** 读取当前会话已提交投影中的任务列表（供 TodoWrite 增量操作） */
+    getTodos?: () => TodoItem[]
   }
 }
 

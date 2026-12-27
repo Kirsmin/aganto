@@ -23,7 +23,7 @@ export const jobOutputTool: ToolDef = {
       const offset = argv.offset ?? 0
       const r = ctx.services.jobs.output(argv.job_id, offset)
       const MAX_BODY = 24_000
-      let body = r.output || '(no new output)'
+      let body = r.output || '（暂无新输出）'
       let next = r.nextOffset
       let clipped = false
       if (body.length > MAX_BODY) {
@@ -32,10 +32,10 @@ export const jobOutputTool: ToolDef = {
         clipped = true
       }
       const gap = (r.droppedChars ?? 0) > 0 ? `\n[gap] 中间 ${r.droppedChars} 个字符已因 200KB 环形缓冲上限被丢弃` : ''
-      const header = `job ${argv.job_id} (${r.command}) — ${r.done ? `done (exit ${r.exitCode})` : 'running'}, ${r.total} chars total\n[next offset=${next}${r.done && !clipped ? '' : '; poll again for more'}]${gap}`
+      const header = `后台任务 ${argv.job_id}（${r.command}）：${r.done ? `已结束（退出码 ${r.exitCode}）` : '运行中'}，共 ${r.total} 字符\n[下次 offset=${next}${r.done && !clipped ? '' : '；可继续调用 job_output 读取'}]${gap}`
       return { content: await inlineOrBlob(`${header}\n${body}`, ctx.services.blobPut) }
     } catch (e: any) {
-      return errResult(`job_output failed: ${e?.message ?? e}`)
+      return errResult(`读取后台任务输出失败：${e?.message ?? e}`)
     }
   },
 }

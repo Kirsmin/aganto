@@ -25,18 +25,18 @@ export interface RenderOptions {
 export function toolResultText(
   result: ToolResult | undefined, outcome: string, error?: string, expandAvailable = true,
 ): string {
-  if (outcome === 'error') return error ?? '[error]'
-  if (outcome === 'aborted') return `[aborted] ${error ?? '执行被中断'}`
-  if (outcome === 'indeterminate') return `[indeterminate] ${error ?? '结果未知（进程崩溃或超时），请对账后重试。'}`
+  if (outcome === 'error') return error ?? '工具执行失败'
+  if (outcome === 'aborted') return `[已中断] ${error ?? '执行被中断'}`
+  if (outcome === 'indeterminate') return `[结果未知] ${error ?? '进程中断或超时，请确认实际状态后重试。'}`
   if (result === undefined) return ''
   if (typeof result === 'string') return result
   if (isImageResult(result)) {
-    return `[image] ${result.path ?? ''} (${result.mediaType}, ${result.size} bytes, ref=${result.blobRef})`
+    return `[图片] ${result.path ?? ''}（${result.mediaType}，${result.size} 字节，ref=${result.blobRef}）`
   }
   const next = expandAvailable
-    ? `continue with expand({ref:"${result.blobRef}", char_offset:0, char_limit:20000})`
-    : 'use Read with offset/limit on source files or Bash to slice output (expand is not enabled in this session)'
-  return `${result.preview}\n…[truncated: partial preview of ${result.size} chars; ref=${result.blobRef}; ${next}]`
+    ? `续读：expand({ref:"${result.blobRef}", char_offset:0, char_limit:20000})`
+    : '当前会话未启用 expand，请用 Read（offset/limit）或 Bash 分段读取源文件'
+  return `${result.preview}\n…[已截断：仅显示前 ${result.preview.length} 字符预览，共 ${result.size} 字符；ref=${result.blobRef}；${next}]`
 }
 
 export interface Anchored extends OpenAIMessage { _seq: number }

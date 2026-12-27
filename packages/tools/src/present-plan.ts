@@ -7,7 +7,7 @@ type Args = z.infer<typeof ToolParams.present_plan>
 export const presentPlanTool: ToolDef = {
   name: 'present_plan',
   description:
-    'Present a concise execution plan to the user for button-based approval while plan mode is active. Call only after you have investigated the codebase and relevant context in read-only fashion. The tool blocks until the user clicks a decision button and returns their choice: on approval, plan mode turns off automatically and you may execute changes in the same run; on rejection (with optional feedback), plan mode stays on — revise and call present_plan again. Do not use plain text instead of this tool to request plan approval. Only available to the main agent in interactive sessions while plan mode is on.',
+    'Present a concise execution plan to the user for button-based approval while plan mode is active. Call only after you have investigated the codebase and relevant context in read-only fashion. The tool blocks until the user clicks a decision button and returns their choice: on approval (with optional supplementary note from the user), plan mode turns off automatically and you may execute changes in the same run — follow any attached note alongside the approved plan without re-presenting it; on rejection (with optional feedback), plan mode stays on — revise and call present_plan again. Do not use plain text instead of this tool to request plan approval. Only available to the main agent in interactive sessions while plan mode is on.',
   params: ToolParams.present_plan,
   version: TOOL_VERSION,
   readonly: true,
@@ -20,7 +20,12 @@ export const presentPlanTool: ToolDef = {
   async execute(argv: Args, ctx): Promise<ToolResultValue> {
     const r = await ctx.services.interaction.presentPlan(argv.plan, ctx.signal)
     if (r.decision === 'approve') {
-      return { content: '用户已同意该计划，计划模式已退出。现在可以按已批准的计划执行变更。' }
+      const fb = r.feedback?.trim()
+      return {
+        content: fb
+          ? `用户已同意该计划（计划模式已退出），并附加了补充说明：\n${fb}\n请立即开始执行该计划，并在执行中遵循以上补充说明（计划本身已获批准，无需重新呈递或重写）。`
+          : '用户已同意该计划，计划模式已退出。现在可以按已批准的计划执行变更。',
+      }
     }
     const fb = r.feedback?.trim()
     return {

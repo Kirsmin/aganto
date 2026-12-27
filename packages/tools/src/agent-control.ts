@@ -26,23 +26,23 @@ export const agentControlTool: ToolDef = {
     const svc = ctx.services.subagents
     try {
       if (argv.action === 'interrupt') {
-        if (!svc.interrupt) return errResult('agent_control interrupt is not supported by this host')
+        if (!svc.interrupt) return errResult('当前宿主不支持 interrupt 操作')
         const level = argv.level ?? 'hard'
         const r = await svc.interrupt(argv.agent_id, level, argv.message)
-        const msgPart = argv.message?.trim() ? ` New instruction delivered: ${argv.message.trim().slice(0, 120)}` : ''
+        const msgPart = argv.message?.trim() ? ` 已下发新指令：${argv.message.trim().slice(0, 120)}` : ''
         return {
-          content: `Interrupted subagent ${r.name} (${r.id}) (level=${level}, wasRunning=${r.wasRunning}).${msgPart}`.trim(),
+          content: `已中断子代理 ${r.name}（${r.id}），强度=${level}，中断前正在运行=${r.wasRunning ? '是' : '否'}。${msgPart}`.trim(),
         }
       }
-      if (!svc.retire) return errResult('agent_control retire is not supported by this host')
+      if (!svc.retire) return errResult('当前宿主不支持 retire 操作')
       const r = svc.retire(argv.agent_id, argv.reason)
       return {
         content: r.alreadyRetired
-          ? `Subagent ${r.name} (${r.id}) was already retired.`
-          : `Retired subagent ${r.name} (${r.id}) and its descendants (workspace/worktree files preserved).`,
+          ? `子代理 ${r.name}（${r.id}）此前已退役。`
+          : `已退役子代理 ${r.name}（${r.id}）及其后代（工作区与 worktree 文件已保留）。`,
       }
     } catch (e: any) {
-      return errResult(`agent_control ${argv.action} failed: ${e?.message ?? e}`)
+      return errResult(`子代理${argv.action === 'retire' ? '退役' : '中断'}操作失败：${e?.message ?? e}`)
     }
   },
 }

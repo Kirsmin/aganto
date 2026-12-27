@@ -6,7 +6,7 @@ import * as path from 'node:path'
 import { afterEach } from 'bun:test'
 import { createHash } from 'node:crypto'
 import type { ToolContext, FsJournalService, FileOpMeta, SubagentService, JobService, WriteEncoding } from './types.js'
-import type { QuestionItem } from '@aganto/schema'
+import type { QuestionItem, TodoItem } from '@aganto/schema'
 
 export const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16)
 
@@ -54,7 +54,7 @@ export function makeFsJournal(blobs: Map<string, string>): FsJournalService {
     },
     async moveFile(src: string, dst: string): Promise<FileOpMeta> {
       const { existed, pre } = await readPre(src)
-      if (!existed) throw new Error(`source not found: ${src}`)
+      if (!existed) throw new Error(`源文件不存在：${src}`)
       await fs.mkdir(path.dirname(dst), { recursive: true })
       await fs.rename(src, dst)
       return meta(dst, existed, pre, pre)
@@ -91,6 +91,7 @@ export interface StubState {
   planDecision: { decision: 'approve' | 'reject'; feedback?: string }
   questionRequests: QuestionItem[][]
   questionDecision: { outcome: 'answered' | 'dismissed'; answers?: Record<string, string> }
+  todos: TodoItem[]
 }
 
 export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ctx: ToolContext; stub: StubState } {
@@ -106,6 +107,7 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
     planDecision: { decision: 'approve' },
     questionRequests: [],
     questionDecision: { outcome: 'dismissed' },
+    todos: [],
   }
   const subagents: SubagentService = {
     async create(req) {
@@ -173,7 +175,7 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
       blobPut: async (data) => putBlob(stub.blobs, data),
       blobGet: async (ref) => {
         const d = stub.blobs.get(ref)
-        if (d == null) throw new Error(`blob not found: ${ref}`)
+        if (d == null) throw new Error(`缓存内容不存在：${ref}`)
         return d
       },
       markRead: (p) => void stub.readSet.add(p),
@@ -190,6 +192,7 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
           return stub.questionDecision
         },
       },
+      getTodos: () => stub.todos,
     },
     ...overrides,
   }

@@ -36,27 +36,27 @@ export const readTool: ToolDef = {
     try {
       st = await fs.stat(p)
     } catch {
-      return errResult(`File not found or unreadable: ${p}`)
+      return errResult(`文件不存在或不可读：${p}`)
     }
-    if (st.isDirectory()) return errResult(`Read failed: path is a directory, not a file: ${p}. List it with Bash ls or search with Glob.`)
-    if (!st.isFile()) return errResult(`Read failed: not a regular file: ${p}`)
+    if (st.isDirectory()) return errResult(`路径是目录而非文件：${p}（目录请用 Bash ls 或 Glob 查看）`)
+    if (!st.isFile()) return errResult(`不是普通文件：${p}`)
     let raw: Buffer
     try {
       raw = await fs.readFile(p)
     } catch {
-      return errResult(`File not found or unreadable: ${p}`)
+      return errResult(`文件不存在或不可读：${p}`)
     }
     const mediaType = IMAGE_MEDIA_TYPES[path.extname(p).toLowerCase()]
     if (mediaType) {
       if (raw.length > MAX_IMAGE_BYTES) {
-        return errResult(`Image too large: ${raw.length} bytes (max ${MAX_IMAGE_BYTES}). Resize or compress it first.`)
+        return errResult(`图片过大：${raw.length} 字节（上限 ${MAX_IMAGE_BYTES} 字节），请先压缩或缩小后再读。`)
       }
       const blobRef = await ctx.services.blobPut(new Uint8Array(raw))
       ctx.services.markRead(p)
       return { content: { kind: 'image', blobRef, mediaType, size: raw.length, path: p } }
     }
     const dec = decodeTextBytes(new Uint8Array(raw))
-    if (!dec.ok) return errResult(`Read failed on ${p}: ${dec.error}`)
+    if (!dec.ok) return errResult(`${p}：${dec.error}`)
     const fmt = dec.fmt
     const allLines = fmt.viewText.split('\n')
     if (allLines.length > 0 && allLines[allLines.length - 1] === '') allLines.pop()
@@ -64,10 +64,10 @@ export const readTool: ToolDef = {
     const rawOffset = argv.offset ?? 1
     if (total === 0) {
       ctx.services.markRead(p, contentHash(fmt.rawText))
-      return { content: `[EMPTY] 0 lines (${raw.length} bytes): ${p}` }
+      return { content: `空文件（0 行，${raw.length} 字节）：${p}` }
     }
     if (argv.char_offset !== undefined && rawOffset < 0) {
-      return errResult('Read failed: char_offset is only supported for forward reads (positive offset).')
+      return errResult('char_offset 仅支持正向读取（offset 为正数）。')
     }
     let offset = rawOffset
     let limit = argv.limit ?? DEFAULT_LIMIT
@@ -78,7 +78,7 @@ export const readTool: ToolDef = {
     }
     limit = Math.max(1, limit)
     if (offset > total) {
-      return errResult(`Read failed: offset ${rawOffset} exceeds total lines ${total} in ${p} (file has ${raw.length} bytes). Use offset between 1 and ${total} or negative tail offset.`)
+      return errResult(`offset ${rawOffset} 超出总行数 ${total}（${p}，共 ${raw.length} 字节），请使用 1~${total} 之间的行号或负数尾部偏移。`)
     }
 
     const outLines: string[] = []
@@ -110,12 +110,12 @@ export const readTool: ToolDef = {
       break
     }
 
-    const mixedNote = fmt.lineEnding === 'mixed' ? ' (mixed line endings: CR shown as literal \\r; use actual \\r escapes in Edit)' : ''
+    const mixedNote = fmt.lineEnding === 'mixed' ? '（混合换行：\\r 显示为字面两字符，Edit 时请传真实 \\r 字符）' : ''
     let out = outLines.join('\n')
     if (nextCharOffset !== null) {
-      out += `\n[LINE TRUNCATED] line ${offset} continues at char ${nextCharOffset}${mixedNote}. Next: Read offset=${offset}, char_offset=${nextCharOffset}, limit=1`
+      out += `\n[LINE TRUNCATED] 第 ${offset} 行过长，剩余部分从字符 ${nextCharOffset} 继续${mixedNote}；续读参数：Read offset=${offset}, char_offset=${nextCharOffset}, limit=1`
     } else if (shownEnd < total) {
-      out += `\n[PARTIAL] showing lines ${offset}-${shownEnd} of ${total} (${raw.length} bytes)${mixedNote}. Next: Read offset=${shownEnd + 1}, limit=${limit}.`
+      out += `\n[PARTIAL] 已显示第 ${offset}-${shownEnd} 行（共 ${total} 行，${raw.length} 字节）${mixedNote}；续读参数：Read offset=${shownEnd + 1}, limit=${limit}`
     }
     ctx.services.markRead(p, contentHash(fmt.rawText))
     return { content: out }

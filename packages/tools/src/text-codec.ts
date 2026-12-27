@@ -85,7 +85,7 @@ export function decodeTextBytes(buf: Uint8Array): { ok: true; fmt: DecodedText }
         return { ok: true, fmt: makeDecoded(text, false, le ? 'utf16le' : 'utf16be', le ? 'utf16le' : 'utf16be') }
       }
     }
-    return { ok: false, error: 'binary file (contains NUL bytes); Read/Edit only support text files' }
+    return { ok: false, error: '二进制文件（含 NUL 字节），仅支持读写文本文件' }
   }
   try {
     const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf)
@@ -93,7 +93,7 @@ export function decodeTextBytes(buf: Uint8Array): { ok: true; fmt: DecodedText }
     const rawText = hasBom ? decoded.slice(1) : decoded
     return { ok: true, fmt: makeDecoded(rawText, hasBom, 'utf8', 'utf8') }
   } catch {
-    return { ok: false, error: 'not valid UTF-8 text (possibly another encoding such as GBK, or a binary file); convert to UTF-8 or inspect via Bash' }
+    return { ok: false, error: '不是有效的 UTF-8 文本（可能是 GBK 等编码或二进制文件），请先转为 UTF-8 或用 Bash 查看' }
   }
 }
 

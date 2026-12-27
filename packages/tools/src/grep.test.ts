@@ -27,7 +27,7 @@ describe(`Grep (backend=${backend})`, () => {
     const { ctx } = makeCtx(dir)
     const r = await grepTool.execute({ pattern: 'zzz-definitely-no-match-zzz' }, ctx)
     expect(r.isError).toBeFalsy()
-    expect(text(r)).toBe('no matches')
+    expect(text(r)).toBe('无匹配')
   })
 
   test('files_with_matches / count / -i / glob 过滤', async () => {
@@ -56,7 +56,8 @@ describe(`Grep (backend=${backend})`, () => {
     const r = await grepTool.execute({ pattern: 'match-' }, ctx)
     const out = text(r)
     expect(out.split('\n').filter((l) => l.includes('match-')).length).toBe(100)
-    expect(out).toContain('50 more output lines suppressed')
+    expect(out).toContain('head_limit=100')
+    expect(out).toContain('50 行')
   })
 
   test('非法正则（退出码 2）→ isError', async () => {

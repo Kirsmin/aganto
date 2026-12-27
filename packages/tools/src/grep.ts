@@ -88,17 +88,17 @@ export const grepTool: ToolDef = {
     try {
       r = await runProc(cmd, ctx.cwd, timeoutMs, ctx.signal)
     } catch (e: any) {
-      return errResult(`Grep failed to start (${grepBackend()}): ${e?.message ?? e}`)
+      return errResult(`搜索启动失败（${grepBackend()}）：${e?.message ?? e}`)
     }
-    if (r.timedOut) return errResult(`Grep timed out after ${timeoutMs}ms`)
-    if (ctx.signal.aborted) return errResult('Grep aborted')
+    if (r.timedOut) return errResult(`搜索超时（${timeoutMs}ms）`)
+    if (ctx.signal.aborted) return errResult('搜索已中断')
 
     // 退出码 1 = 无匹配（良性，非错误）；>=2 = 真错误（如非法正则）
     if (r.exitCode === 1 || (r.exitCode === 0 && r.stdout.trim() === '')) {
-      return { content: 'no matches' }
+      return { content: '无匹配' }
     }
     if (r.exitCode !== 0) {
-      return errResult(`Grep failed (exit ${r.exitCode}): ${(r.stderr || r.stdout).trim()}`)
+      return errResult(`搜索失败（退出码 ${r.exitCode}）：${(r.stderr || r.stdout).trim()}`)
     }
 
     const allLines = r.stdout.replace(/\n$/, '').split('\n')
@@ -110,7 +110,7 @@ export const grepTool: ToolDef = {
     }
     let content = body.join('\n')
     if (suppressed > 0) {
-      content += `\n[${suppressed} more output lines suppressed by head_limit=${headLimit}]`
+      content += `\n[因 head_limit=${headLimit} 省略其余 ${suppressed} 行匹配]`
     }
     return { content: await inlineOrBlob(content, ctx.services.blobPut) }
   },

@@ -23,8 +23,8 @@ export const skillTool: ToolDef = {
     const skill = findSkill(argv.name, { cwd: ctx.cwd, projectRoot: ctx.workspaceRoot })
     if (!skill) {
       const all = discoverSkills({ cwd: ctx.cwd, projectRoot: ctx.workspaceRoot }).map((s) => s.name)
-      return errResult(`Unknown skill "${argv.name}". Available skills: ${all.length ? all.join(', ') : '(none)'}`)
+      return errResult(`未知技能 "${argv.name}"，可用技能：${all.length ? all.join('、') : '（无）'}`)
     }
-    return { content: await inlineOrBlob(`# Skill: ${skill.name}\n\n${skill.content}`, ctx.services.blobPut) }
+    return { content: await inlineOrBlob(`# 技能：${skill.name}\n\n${skill.content}`, ctx.services.blobPut) }
   },
 }

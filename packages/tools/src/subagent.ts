@@ -39,26 +39,26 @@ export const subagentTool: ToolDef = {
         ...(argv.isolation ? { isolation: argv.isolation } : {}),
       })
     } catch (e: any) {
-      return errResult(`subagent creation failed: ${e?.message ?? e}`)
+      return errResult(`创建子代理失败：${e?.message ?? e}`)
     }
     const isoNote = child.isolation === 'worktree' && child.worktree
-      ? `\nIsolation: git worktree ${child.worktree.path} (branch ${child.worktree.branch}); 主工作区不受影响。`
+      ? `\n隔离方式：git worktree ${child.worktree.path}（分支 ${child.worktree.branch}），主工作区不受影响。`
       : child.isolation === 'shared'
-        ? '\nWorkspace: 共享工作区（shared）— 与主会话共用文件系统，并行修改可能互相影响。'
+        ? '\n工作区：共享模式（shared），与主会话共用文件系统，并行修改可能互相影响。'
         : ''
     if (argv.run_in_background) {
       return {
         content:
-          `Started subagent ${child.name} (childId ${child.childId}) in background.\n` +
-          `You will automatically receive its settled notice when it finishes; continue with other work meanwhile. Use agent_output (wait=true to wait) to check progress, send_message to steer, or agent_control to interrupt/retire.` + isoNote,
+          `已启动后台子代理 ${child.name}（id=${child.childId}）。\n` +
+          `完成后会自动收到结算通知，期间可继续做其它事；可用 agent_output（wait=true 可等待）查看进度、send_message 发送指令、agent_control 中断或退役。` + isoNote,
       }
     }
     try {
       const s = await ctx.services.subagents.awaitSettled(child.childId, ctx.signal)
-      const text = `agent ${child.name} settled (${s.stopReason}):\n${s.finalText}` + isoNote
+      const text = `子代理 ${child.name} 已结束（${s.stopReason}）：\n${s.finalText}` + isoNote
       return { content: await inlineOrBlob(text, ctx.services.blobPut) }
     } catch (e: any) {
-      return errResult(`subagent ${child.name} (${child.childId}) did not settle: ${e?.message ?? e}`)
+      return errResult(`子代理 ${child.name}（${child.childId}）未能正常结束：${e?.message ?? e}`)
     }
   },
 }

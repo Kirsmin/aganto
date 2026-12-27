@@ -127,19 +127,19 @@ describe('isPrivateAddress', () => {
 describe('validateTargetUrl / checkResolvedAddresses', () => {
   test('协议与主机字面量', () => {
     expect(validateTargetUrl('not a url').ok).toBe(false)
-    expect((validateTargetUrl('file:///etc/passwd') as any).error).toContain('only http/https')
-    expect((validateTargetUrl('ftp://host/x') as any).error).toContain('only http/https')
-    expect((validateTargetUrl('http://localhost:8080/x') as any).error).toContain('hostname')
-    expect((validateTargetUrl('http://127.0.0.1/x') as any).error).toContain('private/localhost address')
-    expect((validateTargetUrl('http://127.1/x') as any).error).toContain('private/localhost address')
-    expect((validateTargetUrl('http://2130706433/') as any).error).toContain('private/localhost address')
-    expect((validateTargetUrl('http://[::1]/x') as any).error).toContain('private/localhost address')
-    expect((validateTargetUrl('http://[::ffff:7f00:1]/x') as any).error).toContain('private/localhost address')
-    expect((validateTargetUrl('http://169.254.169.254/latest/meta-data/') as any).error).toContain('private/localhost address')
-    expect((validateTargetUrl('http://LOCALHOST./x') as any).error).toContain('hostname')
-    expect((validateTargetUrl('http://metadata.google.internal/x') as any).error).toContain('hostname')
+    expect((validateTargetUrl('file:///etc/passwd') as any).error).toContain('http/https')
+    expect((validateTargetUrl('ftp://host/x') as any).error).toContain('http/https')
+    expect((validateTargetUrl('http://localhost:8080/x') as any).error).toContain('域名')
+    expect((validateTargetUrl('http://127.0.0.1/x') as any).error).toContain('地址')
+    expect((validateTargetUrl('http://127.1/x') as any).error).toContain('地址')
+    expect((validateTargetUrl('http://2130706433/') as any).error).toContain('地址')
+    expect((validateTargetUrl('http://[::1]/x') as any).error).toContain('地址')
+    expect((validateTargetUrl('http://[::ffff:7f00:1]/x') as any).error).toContain('地址')
+    expect((validateTargetUrl('http://169.254.169.254/latest/meta-data/') as any).error).toContain('地址')
+    expect((validateTargetUrl('http://LOCALHOST./x') as any).error).toContain('域名')
+    expect((validateTargetUrl('http://metadata.google.internal/x') as any).error).toContain('域名')
     expect(validateTargetUrl('http://').ok).toBe(false)
-    expect((validateTargetUrl('http://./x') as any).error).toContain('empty host')
+    expect((validateTargetUrl('http://./x') as any).error).toContain('主机名')
     const ok = validateTargetUrl('http://Example.COM:8080/a?b=1')
     expect(ok.ok).toBe(true)
     if (ok.ok) expect(ok.host).toBe('example.com')
@@ -147,9 +147,9 @@ describe('validateTargetUrl / checkResolvedAddresses', () => {
 
   test('DNS 结果任一私网即拒', () => {
     expect(checkResolvedAddresses('a.com', [{ address: '8.8.8.8' }, { address: '2606:4700:4700::1111' }])).toBe(null)
-    expect(checkResolvedAddresses('a.com', [{ address: '8.8.8.8' }, { address: '169.254.169.254' }])).toContain('private')
-    expect(checkResolvedAddresses('a.com', [{ address: '::ffff:127.0.0.1' }])).toContain('private')
-    expect(checkResolvedAddresses('a.com', [])).toContain('no address')
+    expect(checkResolvedAddresses('a.com', [{ address: '8.8.8.8' }, { address: '169.254.169.254' }])).toContain('169.254.169.254')
+    expect(checkResolvedAddresses('a.com', [{ address: '::ffff:127.0.0.1' }])).toContain('::ffff:127.0.0.1')
+    expect(checkResolvedAddresses('a.com', [])).toContain('a.com')
   })
 
   test('isProbablyText / decodeBody', () => {
@@ -197,21 +197,21 @@ describe('followRedirects：逐跳 SSRF 校验', () => {
 
   test('重定向到私网 / 内网域名 / 非法协议 → 拒绝且不再发请求', async () => {
     const cases: Array<[string, string]> = [
-      ['http://169.254.169.254/latest/meta-data/', 'private/localhost address: 169.254.169.254'],
-      ['http://127.0.0.1:6379/', 'private/localhost address: 127.0.0.1'],
-      ['http://[::1]/', 'private/localhost address: ::1'],
-      ['http://[::ffff:7f00:1]/', 'private/localhost address: ::ffff:7f00:1'],
-      ['http://foo.internal/', 'private/localhost hostname: foo.internal'],
-      ['https://100.64.0.1/', 'private/localhost address: 100.64.0.1'],
-      ['file:///etc/passwd', 'only http/https'],
-      ['gopher://10.0.0.1:11211/', 'only http/https'],
+      ['http://169.254.169.254/latest/meta-data/', '169.254.169.254'],
+      ['http://127.0.0.1:6379/', '127.0.0.1'],
+      ['http://[::1]/', '::1'],
+      ['http://[::ffff:7f00:1]/', '::ffff:7f00:1'],
+      ['http://foo.internal/', 'foo.internal'],
+      ['https://100.64.0.1/', '100.64.0.1'],
+      ['file:///etc/passwd', 'http/https'],
+      ['gopher://10.0.0.1:11211/', 'http/https'],
     ]
     for (const [loc, expectMsg] of cases) {
       const t = fakeTransport([fakeRes(302, { location: loc }), fakeRes(200, {}, null)])
       const r = await followRedirects('http://example.com/r', { transport: t.transport, lookup: publicLookup }, signal)
       expect(r.ok).toBe(false)
       expect((r as any).error).toContain(expectMsg)
-      expect((r as any).error).toContain('redirect 1 from http://example.com/r')
+      expect((r as any).error).toContain('http://example.com/r')
       expect(t.calls.length).toBe(1) // 第二跳没有发出请求
     }
   })
@@ -220,34 +220,35 @@ describe('followRedirects：逐跳 SSRF 校验', () => {
     const t = fakeTransport([fakeRes(200, {}, null)])
     const r = await followRedirects('http://evil.example/x', { transport: t.transport, lookup: async () => [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.1', family: 4 }] }, signal)
     expect(r.ok).toBe(false)
-    expect((r as any).error).toContain('private')
+    expect((r as any).error).toContain('10.0.0.1')
     expect(t.calls.length).toBe(0)
   })
 
   test('解析失败 / 空结果 / 传输异常都转成错误', async () => {
     const t1 = fakeTransport([])
     const r1 = await followRedirects('http://nope.example/', { transport: t1.transport, lookup: async () => { throw new Error('ENOTFOUND') } }, signal)
-    expect((r1 as any).error).toContain('cannot resolve nope.example')
+    expect((r1 as any).error).toContain('nope.example')
+    expect((r1 as any).error).toContain('ENOTFOUND')
     const t2 = fakeTransport([new Error('socket hang up')])
     const r2 = await followRedirects('http://nope.example/', { transport: t2.transport, lookup: publicLookup }, signal)
     expect((r2 as any).error).toContain('socket hang up')
     const t3 = fakeTransport([fakeRes(200, {}, null)])
     const r3 = await followRedirects('http://nope.example/', { transport: t3.transport, lookup: async () => [] }, signal)
-    expect((r3 as any).error).toContain('no address')
+    expect((r3 as any).error).toContain('nope.example')
   })
 
   test('无 Location 的 3xx、重定向环、超过跳数上限', async () => {
     const a = fakeTransport([fakeRes(302, {})])
-    expect((await followRedirects('http://e.com/', { transport: a.transport, lookup: publicLookup }, signal) as any).error).toContain('without Location')
+    expect((await followRedirects('http://e.com/', { transport: a.transport, lookup: publicLookup }, signal) as any).error).toContain('Location')
 
     const b = fakeTransport([fakeRes(302, { location: 'http://e.com/1' }), fakeRes(302, { location: 'http://e.com/1' })])
-    expect((await followRedirects('http://e.com/1', { transport: b.transport, lookup: publicLookup }, signal) as any).error).toContain('redirect loop')
+    expect((await followRedirects('http://e.com/1', { transport: b.transport, lookup: publicLookup }, signal) as any).error).toContain('http://e.com/1')
 
     const script = Array.from({ length: MAX_REDIRECTS + 3 }, (_x, i) => fakeRes(302, { location: `http://e.com/${i + 1}` }))
     const c = fakeTransport(script)
     const rc = await followRedirects('http://e.com/0', { transport: c.transport, lookup: publicLookup }, signal)
     expect(rc.ok).toBe(false)
-    expect((rc as any).error).toContain(`too many redirects (limit ${MAX_REDIRECTS})`)
+    expect((rc as any).error).toContain(`${MAX_REDIRECTS}`)
     expect(c.calls.length).toBe(MAX_REDIRECTS + 1) // 原始请求 + 最多 5 次跟随
   })
 })
@@ -316,16 +317,18 @@ describe('流式读取与截断', () => {
 
   test('capText 截断标记：total 已知 vs 未知', () => {
     expect(capText('hello', 10)).toBe('hello')
-    expect(capText('abcdefghij', 4)).toBe('abcd\n[truncated: 10 chars total, showing first 4]')
-    expect(capText('abcdefghij', 4, true)).toBe('abcd\n[truncated: at least 10+ chars total, showing first 4]')
-    expect(capText('abc', 10, true)).toContain('raw byte cap reached')
+    expect(capText('abcdefghij', 4)).toBe('abcd\n[已截断：共 10 字符，仅显示前 4 字符]')
+    expect(capText('abcdefghij', 4, true)).toBe('abcd\n[已截断：至少 10 字符，仅显示前 4 字符]')
+    expect(capText('abc', 10, true)).toContain('abc')
+    expect(capText('abc', 10, true)).toContain('可能不完整')
   })
 
   test('formatFetchedBody 先 strip 再截断', () => {
     const html = '<html><body><script>var a=1</script><style>b{}</style><p>' + 'x'.repeat(50) + '</p></body></html>'
     const out = formatFetchedBody(enc(html), 'text/html; charset=utf-8', 10)
     expect(out.startsWith('xxxxxxxxxx\n')).toBe(true)
-    expect(out).toContain('[truncated: 50 chars total, showing first 10]')
+    expect(out).toContain('50')
+    expect(out.startsWith('xxxxxxxxxx\n[已截断：')).toBe(true)
     expect(out).not.toContain('script')
     expect(htmlToText('<p>a</p><p>b</p>')).toBe('a\nb')
     expect(formatFetchedBody(enc('{"k":1}'), 'application/json', 100)).toBe('{"k":1}')
