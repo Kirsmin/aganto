@@ -6,3 +6,5 @@ docs/
 README.md
 *.log
 bun.lock.bak
+AGENTS.md
+ModelProxy-UI.zip
