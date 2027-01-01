@@ -161,4 +161,40 @@ describe('流式 diff 统计与 token 速率', () => {
     expect(emv.fileName).toBe('half')
     expect(emv.label).not.toBe('')
   })
+
+  test('输出速度只在编辑文件时显示，其他工具不显示；参数流完成或速度归零时立刻隐藏', () => {
+    const t0 = 10_000
+    const mkStreaming = (tool: string, chunks: string[]) => {
+      const slots: LiveToolSlot[] = []
+      chunks.forEach((c, idx) => {
+        applyToolSlotDelta(slots, { toolIndex: 0, toolName: idx === 0 ? tool : undefined, text: c }, t0 + idx * 100)
+      })
+      return slots[0]
+    }
+
+    // 非编辑工具（Bash/Read）即使参数正在持续流出也不显示速度
+    const bash = mkStreaming('Bash', ['{"command":"echo ', 'hello world ', 'this is a longer command'])
+    expect(buildLiveToolView(bash, t0 + 230).speedText).toBe('')
+    const read = mkStreaming('Read', ['{"file_path":"src/a/very/long/file/path.ts'])
+    expect(buildLiveToolView(read, t0 + 30).speedText).toBe('')
+
+    // 编辑工具（Write/Edit）流式未闭合且速率 > 0 时显示非零速度
+    const w = mkStreaming('Write', ['{"file_path":"a.ts","content":"', 'line1\\nline2\\n', 'line3 more text'])
+    const wv = buildLiveToolView(w, t0 + 230)
+    expect(wv.speedText.endsWith('t/s')).toBe(true)
+    expect(wv.speedText.startsWith('0t/')).toBe(false)
+
+    // 参数 JSON 完成（闭合）的那一刻立即隐藏（不等 idle 衰减）
+    const completedChunks = ['{"file_path":"a.ts","content":"', 'line1\\nline2\\n', 'more content"']
+    const wDoneSlots: LiveToolSlot[] = []
+    completedChunks.forEach((c, idx) => applyToolSlotDelta(wDoneSlots, { toolIndex: 0, toolName: idx === 0 ? 'Write' : undefined, text: c }, t0 + idx * 100))
+    applyToolSlotDelta(wDoneSlots, { toolIndex: 0, text: '}' }, t0 + 210)
+    expect(wDoneSlots[0].args.endsWith('}')).toBe(true)
+    expect(buildLiveToolView(wDoneSlots[0], t0 + 215).speedText).toBe('')
+
+    // 长时间无新 token（速度衰减归零）后不显示 0t/s
+    const e = mkStreaming('Edit', ['{"file_path":"a.ts","old_string":"x","new_string":"', 'yyyyyyyy'])
+    expect(buildLiveToolView(e, t0 + 260).speedText.endsWith('t/s')).toBe(true)
+    expect(buildLiveToolView(e, t0 + 6000).speedText).toBe('')
+  })
 })

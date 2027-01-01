@@ -427,12 +427,23 @@ export interface LiveToolView {
   editsCount: number
 }
 
+function isArgsJsonComplete(args: string): boolean {
+  let i = 0
+  while (i < args.length && isWs(args[i])) i++
+  if (i >= args.length || args[i] !== '{') return false
+  return scanObjectAt(args, i).closed
+}
+
 /** 槽位 → 实时展示视图模型（文件名 / 速度 t/s / +a −d 等全部在纯函数算好） */
 export function buildLiveToolView(slot: LiveToolSlot, now: number, knownNames?: readonly string[]): LiveToolView {
   const name = predictToolName(slot.rawName, slot.args, knownNames)
   const speed = tokenRatePerSec(slot, now)
-  // 至少积累一定 token 且经过短暂时间窗再显示 t/s，避免首包几个字节算出夸张速度
-  const showSpeed = slot.estTokens >= 4 && now - slot.firstAt >= 80
+  // 速度仅在编辑文件工具显示；参数 JSON 流完成（闭合）或速度归零时立即隐藏，不残留 0t/s
+  const isFileEdit = name === 'Edit' || name === 'MultiEdit' || name === 'Write'
+  const showSpeed = isFileEdit
+    && !isArgsJsonComplete(slot.args)
+    && slot.estTokens >= 4 && now - slot.firstAt >= 80
+    && speed >= 0.5
   const speedText = showSpeed ? `${Math.round(speed)}t/s` : ''
 
   const view: LiveToolView = {
