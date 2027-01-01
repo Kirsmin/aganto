@@ -10,3 +10,5 @@ AGENTS.md
 ModelProxy-UI.zip
 push-and-mirror.py
 __pycache__/
+packages/host/src/rg-embed.generated.ts
+packages/host/src/ui-embed.generated.ts
