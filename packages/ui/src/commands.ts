@@ -22,7 +22,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { id: 'permission', title: '权限模式', hint: '只读 / 工作区 / 完全权限 / 托管权限', icon: 'shield-check', scope: 'always' },
   { id: 'model', title: '选择模型', hint: '选择本次发送使用的模型', icon: 'cpu', scope: 'always' },
   { id: 'fork', title: '分叉会话', hint: '从当前最新进度创建分支会话', icon: 'git-fork', scope: 'session' },
-  { id: 'export', title: '导出会话', hint: '导出为 Markdown（可带 json 参数导出 JSON）', icon: 'download', scope: 'session', takesArgs: true },
+  { id: 'export', title: '导出会话', hint: '导出会话（默认 Markdown，可带 json / jsonl / markdown 参数）', icon: 'download', scope: 'session', takesArgs: true },
   { id: 'undo', title: '撤销文件修改', hint: '回滚最近回合的文件改动（校验 hash）', icon: 'undo', scope: 'session' },
   { id: 'archive', title: '归档会话', hint: '归档后可移至「已归档会话」导出、恢复或删除', icon: 'archive', scope: 'session' },
   { id: 'settings', title: '打开设置', hint: '模型服务、工作模式、审批与安全', icon: 'settings', scope: 'always' },

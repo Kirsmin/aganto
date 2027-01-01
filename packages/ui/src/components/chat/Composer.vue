@@ -6,7 +6,7 @@ import {
   createSession, setPermission, startNewSession, retireSession, restoreSession, refreshContextEstimate,
   setProfile, setSessionProfile, togglePlanMode, openSettings, forkLatestSession, undoLatestRun, setModelSelection, setThinkingLevel,
 } from '../../actions'
-import { exportSessionById } from '../../sessionExport'
+import { exportSessionById, type SessionExportFormat } from '../../sessionExport'
 import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, permissionLabel } from '../../utils'
 import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
 import { inputPrefs, detectTouchMobile } from '../../inputPrefs'
@@ -172,7 +172,7 @@ async function doCompact(instructions?: string) {
 async function doExport(arg?: string): Promise<boolean> {
   const a = (arg || '').trim().toLowerCase()
   if (!store.sessionId) return false
-  const fmt = a === 'json' ? 'json' : 'markdown'
+  const fmt: SessionExportFormat = a === 'json' ? 'json' : a === 'jsonl' ? 'jsonl' : 'markdown'
   await exportSessionById(store.sessionId, fmt, { download: true })
   return true
 }
@@ -200,9 +200,9 @@ function runSlash(c: SlashCommand) {
     case 'undo': void undoLatestRun(); break
     case 'export': {
       const a = rawArg.toLowerCase()
-      if (a && !['json', 'markdown', 'md'].includes(a)) {
+      if (a && !['json', 'jsonl', 'markdown', 'md'].includes(a)) {
         draft.value = rawText
-        toast('用法：/export 或 /export json', true)
+        toast('用法：/export [json|jsonl|markdown]', true)
         break
       }
       void doExport(rawArg || undefined)
@@ -628,7 +628,7 @@ const ctxTitle = computed(() => {
 })
 
 function closeArchExp() { openArchExp.value = false }
-async function exportArchived(fmt: 'json' | 'markdown') {
+async function exportArchived(fmt: SessionExportFormat) {
   closeArchExp()
   if (store.sessionId) await exportSessionById(store.sessionId, fmt, { download: true })
 }
@@ -654,6 +654,7 @@ onUnmounted(() => {
       <div v-if="openArchExp" class="menu up right ab-exp-menu" @click.stop>
         <button type="button" class="menu-item" @click="exportArchived('json')">JSON</button>
         <button type="button" class="menu-item" @click="exportArchived('markdown')">Markdown</button>
+        <button type="button" class="menu-item" @click="exportArchived('jsonl')">JSONL</button>
       </div>
     </div>
     <button class="btn sm pri ab-restore" type="button" @click="store.sessionId && restoreSession(store.sessionId)">恢复</button>

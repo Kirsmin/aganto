@@ -15,6 +15,7 @@ import { Auth, COOKIE_NAME } from './auth.js'
 import { probeProvider, fetchProviderModels } from './llm.js'
 import { browseDir, homeInfo, mkdirDir, suggestEntries, FsBrowseError, expandHome } from './fsbrowse.js'
 import { MAX_ATTACHMENTS, MAX_UPLOAD_BYTES, buildAttachment } from './attachments.js'
+import { createSessionJsonlStream, prepareExportEvent } from './session-export.js'
 
 const { upgradeWebSocket, websocket } = createBunWebSocket<ServerWebSocket>()
 
@@ -344,6 +345,45 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
       pendingQuestion: proj.pendingQuestion,
       usage: proj.usage,
       usageSeq: proj.events.length ? proj.events[proj.events.length - 1].seq : 0,
+    })
+  })
+
+  // 长会话完整导出：按 seq 游标分页 JSON 或流式 JSONL（每行一个完整事件）。
+  // 默认展开超长截断工具结果的 blob（自包含）；includeRaw=1 可还原 llm.request 的逐消息快照（O(N²) 体积，按需显式开启）。
+  app.get('/api/session/:id/export', (c) => {
+    const id = c.req.param('id')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权该 session（先 grant）' }, 403)
+    const session = host.store.getSession(id)
+    if (!session) return c.json({ error: '会话不存在' }, 404)
+
+    const truthy = (v: string | undefined) => v === '1' || v === 'true'
+    const falsy = (v: string | undefined) => v === '0' || v === 'false'
+    const requestRaw = truthy(c.req.query('includeRaw')) || truthy(c.req.query('requestRaw'))
+    const expandBlobs = !falsy(c.req.query('expandBlobs'))
+
+    if (c.req.query('format') === 'jsonl') {
+      const stream = createSessionJsonlStream(host.store, id, { requestRaw, expandBlobs })
+      const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_')
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'content-disposition': `attachment; filename="session-${safeId}.jsonl"`,
+          'cache-control': 'no-store',
+        },
+      })
+    }
+
+    const fromSeq = Math.max(0, Math.floor(Number(c.req.query('fromSeq') ?? 0)) || 0)
+    const limit = Math.min(2000, Math.max(1, Math.floor(Number(c.req.query('limit') ?? 500)) || 500))
+    const page = host.store.sessionEventsPage(id, fromSeq, limit, { requestRaw })
+    const events = page.events.map((ev) => prepareExportEvent(host.store, ev, { requestRaw, expandBlobs }))
+    const last = events[events.length - 1]
+    return c.json({
+      ...(fromSeq === 0 ? { session, usage: host.store.sessionUsage(id) } : {}),
+      events,
+      nextSeq: last ? last.seq : fromSeq,
+      hasMore: page.hasMore,
     })
   })
 
