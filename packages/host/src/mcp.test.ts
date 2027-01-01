@@ -112,7 +112,7 @@ describe('MCP 工具映射与审批', () => {
     s.mcpServers = [cfg({ args: [file] })]
     host.config.saveSettings(s)
     host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['mcp_demo_echo'], providerId: 'mock', injectAgentsMd: false, params: {} } as any])
-    host.store.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'auto', createdAt: Date.now() })
+    host.store.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'managed', createdAt: Date.now() })
     host.store.putSession({ id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 's1', branchId: 'main', createdAt: Date.now() })
     await host.mcp.warmAutoStart()
     host.startRun('s1', '调用 MCP')

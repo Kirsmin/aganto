@@ -7,7 +7,9 @@ import {
   Event, NewEvent, JournalEntry, SessionHeader, Project, QueueItem, DeviceInfo,
   SCHEMA_VERSION, newId,
 } from '@aganto/schema'
+import type { PermissionMode } from '@aganto/schema'
 import { upcast } from '@aganto/core'
+import { maybeMigratePermissionV2 } from './migrate-permission.js'
 
 const BLOB_THRESHOLD = 32 * 1024
 
@@ -111,6 +113,7 @@ export class Store {
       const ecnt = (this.db.query("SELECT COUNT(*) AS n FROM events WHERE t IN ('llm.request','llm.response')").get() as any).n
       if (Number(ucnt) === 0 && Number(ecnt) > 0) this.backfillUsage()
     } catch { /* 回填失败不阻塞启动 */ }
+    maybeMigratePermissionV2(this.db, (ref) => this.blobGet(ref))
   }
 
   private readPayloadJson(payload: string): any {
@@ -327,11 +330,11 @@ export class Store {
     return (this.db.query('SELECT COALESCE(MAX(seq),0) AS m FROM events').get() as any).m
   }
 
-  latestPermission(projectId: string): 'manual' | 'auto' | 'full' | null {
+  latestPermission(projectId: string): PermissionMode | null {
     const r = this.db.query(`SELECT payload FROM events WHERE project_id=? AND t='permission.change' ORDER BY seq DESC LIMIT 1`).get(projectId) as any
     if (!r) return null
     const p = JSON.parse(r.payload)
-    return (p.$blob ? JSON.parse(this.blobGet(p.$blob)) : p).to
+    return (p.$blob ? JSON.parse(this.blobGet(p.$blob)) : p).to as PermissionMode
   }
 
   // ---------- sessions / projects ----------

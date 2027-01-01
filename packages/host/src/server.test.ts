@@ -16,7 +16,7 @@ function setup() {
   const dir = mkTmpDir('aganto-server-')
   const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [1, 1, 1, 1, 1] })
   cleanups.push(() => host.close())
-  host.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'managed', createdAt: Date.now() })
   host.store.putSession({
     id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0,
     isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now(),
@@ -91,24 +91,90 @@ describe('认证与 API', () => {
     expect((await fetch(`${base}/api/session/not-exist`, { headers: { cookie } })).status).toBe(403)
   })
 
-  test('设备撤销立即断 WS', async () => {
+  test('设备撤销仅作用于非当前设备：单个撤销与全部撤销均保留当前设备与当前连接', async () => {
     const { base, token, host } = setup()
     const cookie = await bootstrap(base, token)
     host.store.grant(host.store.deviceList()[0].id, 's1')
     host.commit([{ t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: 'hi', source: 'user' } }])
-    const ws = new WebSocket(`ws${base.slice(4)}/ws`, { headers: { cookie } } as any)
-    const got: any[] = []
-    let closed = false
-    ws.onmessage = (e) => got.push(JSON.parse(String(e.data)))
-    ws.onclose = () => { closed = true }
-    await waitFor(() => got.some((m) => m.type === 'hello'))
-    ws.send(JSON.stringify({ type: 'subscribe', cursor: 0, sessionIds: ['s1'] }))
-    await waitFor(() => got.some((m) => m.type === 'events' && m.events.length > 0))
-    // 撤销
-    const deviceId = host.store.deviceList()[0].id
-    await fetch(`${base}/api/devices/${deviceId}`, { method: 'DELETE', headers: { cookie } })
-    await waitFor(() => closed)
-    expect(got.some((m) => m.type === 'revoked')).toBe(true)
+
+    // 再配两台其他设备
+    const addDevice = async (ua: string) => {
+      const t = new Auth(host.store).newBootstrapToken()
+      const r = await fetch(`${base}/?token=${t}`, { redirect: 'manual', headers: { 'user-agent': ua } })
+      expect(r.status).toBe(302)
+      return r.headers.get('set-cookie')!.split(';')[0]
+    }
+    const cookieB = await addDevice('Mozilla/5.0 Firefox/120.0')
+    const cookieC = await addDevice('Mozilla/5.0 Edg/120.0')
+
+    const openWs = (ck: string) => {
+      const ws = new WebSocket(`ws${base.slice(4)}/ws`, { headers: { cookie: ck } } as any)
+      const state = { ws, closed: false, revoked: false, got: [] as any[] }
+      ws.onmessage = (e) => {
+        const m = JSON.parse(String(e.data))
+        state.got.push(m)
+        if (m.type === 'revoked') state.revoked = true
+      }
+      ws.onclose = () => { state.closed = true }
+      return state
+    }
+    const a = openWs(cookie), b = openWs(cookieB), c = openWs(cookieC)
+    await waitFor(() => [a, b, c].every((x) => x.got.some((m) => m.type === 'hello')))
+    const currentId = (await (await fetch(`${base}/api/devices`, { headers: { cookie } })).json() as any).devices.find((d: any) => d.isCurrent).id
+
+    // 1) 尝试撤销当前设备：400，当前设备与 WS 不受影响
+    const delCur = await fetch(`${base}/api/devices/${currentId}`, { method: 'DELETE', headers: { cookie } })
+    expect(delCur.status).toBe(400)
+    expect(host.store.deviceList().some((d) => d.id === currentId)).toBe(true)
+
+    // 2) 撤销非当前设备 B：B 断 WS，当前 A 不断
+    const bId = host.store.deviceList().find((d) => d.id !== currentId && d.label === 'Firefox')!.id
+    const delB = await fetch(`${base}/api/devices/${bId}`, { method: 'DELETE', headers: { cookie } })
+    expect(delB.status).toBe(200)
+    await waitFor(() => b.closed && b.revoked)
+    expect(a.closed).toBe(false)
+    expect(c.closed).toBe(false)
+
+    // 3) 全部撤销（/api/devices 与 /api/devices/all）：仅保留当前设备
+    const allRes = await fetch(`${base}/api/devices`, { method: 'DELETE', headers: { cookie } })
+    expect(allRes.status).toBe(200)
+    const allBody = await allRes.json() as any
+    expect(allBody.devices.length).toBe(1)
+    expect(allBody.devices[0].id).toBe(currentId)
+    expect(allBody.devices[0].isCurrent).toBe(true)
+    await waitFor(() => c.closed && c.revoked)
+    expect(a.closed).toBe(false)
+    const listAfter = await (await fetch(`${base}/api/devices`, { headers: { cookie } })).json() as any
+    expect(listAfter.devices.length).toBe(1)
+    expect(listAfter.devices[0].isCurrent).toBe(true)
+
+    // 再测 /api/devices/all 路由同样保留当前（只剩自己时也成功）
+    const allRoute = await fetch(`${base}/api/devices/all`, { method: 'DELETE', headers: { cookie } })
+    expect(allRoute.status).toBe(200)
+    expect(a.closed).toBe(false)
+    a.ws.close()
+  })
+
+  test('多台设备时全部撤销保留当前并断开所有非当前 WS', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const t2 = new Auth(host.store).newBootstrapToken()
+    const r2 = await fetch(`${base}/?token=${t2}`, { redirect: 'manual', headers: { 'user-agent': 'Mozilla/5.0 Chrome/120.0' } })
+    const cookie2 = r2.headers.get('set-cookie')!.split(';')[0]
+    const ws1 = new WebSocket(`ws${base.slice(4)}/ws`, { headers: { cookie } } as any)
+    const ws2 = new WebSocket(`ws${base.slice(4)}/ws`, { headers: { cookie2 } } as any)
+    let closed1 = false, closed2 = false, gotHello = 0
+    ws1.onopen = () => { gotHello++ }
+    ws2.onopen = () => { gotHello++ }
+    ws1.onclose = () => { closed1 = true }
+    ws2.onclose = () => { closed2 = true }
+    await waitFor(() => gotHello === 2)
+    const r = await fetch(`${base}/api/devices/all`, { method: 'DELETE', headers: { cookie } })
+    expect(r.status).toBe(200)
+    await waitFor(() => closed2)
+    expect(closed1).toBe(false)
+    expect(host.store.deviceList().length).toBe(1)
+    ws1.close()
   })
 
   test('WS 断线补齐：cursor 之后的事件回放', async () => {
@@ -139,10 +205,16 @@ describe('认证与 API', () => {
     const cookie = await bootstrap(base, token)
     const r = await fetch(`${base}/api/permission`, {
       method: 'POST', headers: { cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ projectId: 'p1', mode: 'manual' }),
+      body: JSON.stringify({ projectId: 'p1', mode: 'workspace' }),
     })
     expect(r.status).toBe(200)
-    expect(host.permission('p1')).toBe('manual')
+    expect(host.permission('p1')).toBe('workspace')
+    // 旧枚举不再被 API 接受（历史数据已在启动迁移中改写）
+    const legacy = await fetch(`${base}/api/permission`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ projectId: 'p1', mode: 'manual' }),
+    })
+    expect(legacy.status).toBe(400)
   })
 
   test('新建项目不自动创建会话；无会话时也可切换权限；sessions 返回 eventCount', async () => {
@@ -155,7 +227,7 @@ describe('认证与 API', () => {
     expect(list.sessions.length).toBe(1)
     expect(list.sessions[0].eventCount).toBe(0)
     // 无 lead session 的项目切换权限
-    host.store.putProject({ id: 'p2', path: dir, name: 'y', permission: 'auto', createdAt: Date.now() })
+    host.store.putProject({ id: 'p2', path: dir, name: 'y', permission: 'managed', createdAt: Date.now() })
     const pr = await fetch(`${base}/api/permission`, { method: 'POST', headers, body: JSON.stringify({ projectId: 'p2', mode: 'full' }) })
     expect(pr.status).toBe(200)
     expect(host.permission('p2')).toBe('full')

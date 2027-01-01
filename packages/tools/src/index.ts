@@ -1,4 +1,4 @@
-// @aganto/tools —— Aganto 内置工具集（23 个；present_plan 由计划模式动态注入会话）
+// @aganto/tools —— Aganto 内置工具集（present_plan 由计划模式注入，request_permission 由 Host 动态注入交互会话）
 export type {
   ToolDef,
   ToolContext,
@@ -13,6 +13,8 @@ export type {
   JobService,
   JobInfo,
   ToolIntent,
+  BashSandboxSpec,
+  SystemdScope,
 } from './types.js'
 
 export { inlineOrBlob, INLINE_LIMIT, PREVIEW_LIMIT } from './util.js'
@@ -20,6 +22,11 @@ export { decodeTextBytes, materializeContent } from './text-codec.js'
 export { grepBackend, setRgPath, rgBinary } from './grep.js'
 export { bashResourceKeys } from './bash.js'
 export { analyzeBashReadOnly, type BashReadOnlyResult } from './bash-readonly.js'
+export { containsSudoCommand, verifySudoPassword, buildSudoWrapperArgv, resolveSudoBinary } from './sudo.js'
+export {
+  buildBashSpawnPlan, buildSystemdBashArgv, probeSystemdRun, resetSystemdRunCache, stopSystemdUnit, newSystemdUnitName,
+  type BashSpawnPlan, type BuildBashSpawnOpts, type SystemdBashArgvOpts, type SystemdRuntime,
+} from './systemd-run.js'
 export { discoverSkills, findSkill, parseSkillMd, formatSkillsIndex, type Skill } from './skills.js'
 
 import type { ToolDef } from './types.js'
@@ -46,6 +53,7 @@ import { webFetchTool } from './web-fetch.js'
 import { skillTool } from './skill.js'
 import { presentPlanTool } from './present-plan.js'
 import { askUserQuestionTool } from './ask-user-question.js'
+import { requestPermissionTool } from './request-permission.js'
 
 export {
   readTool,
@@ -71,6 +79,7 @@ export {
   skillTool,
   presentPlanTool,
   askUserQuestionTool,
+  requestPermissionTool,
 }
 
 /** 内置工具全集（顺序即注册顺序；present_plan 仅计划模式动态暴露给模型） */
@@ -99,5 +108,6 @@ export function createBuiltinTools(): ToolDef[] {
     skillTool,
     presentPlanTool,
     askUserQuestionTool,
+    requestPermissionTool,
   ]
 }

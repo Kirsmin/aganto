@@ -17,11 +17,11 @@ function setup(handler: (body: any, dir: string) => any, opts: { reviewer?: (pid
   const ws = path.join(dir, 'ws'); fs.mkdirSync(ws)
   const mock = mockProvider((body) => handler(body, dir))
   cleanups.push(() => mock.stop())
-  const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer, rejectGraceMs: 0 })
+  const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer })
   cleanups.push(() => host.close())
   host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' }])
   host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['Read', 'Write', 'Bash'], providerId: 'mock', injectAgentsMd: true, params: {} }])
-  host.store.putProject({ id: 'p1', path: ws, name: 'w', permission: 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: ws, name: 'w', permission: 'managed', createdAt: Date.now() })
   host.store.putSession({ id: 's1', projectId: 'p1', cwd: ws, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
   return { host, ws, mock, dir }
 }
@@ -35,20 +35,27 @@ const bashScript = (body: any) => {
   return hasTool ? { content: 'ok' } : { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: 'touch ../gate-outside-marker.txt' } }] }
 }
 
-describe('权限门 B 档 + 超时 + 审核模型', () => {
-  test('超时 execute：到点自动批准（by timeout）', async () => {
-    const { host } = setup(bashScript)
+describe('权限门：审批无超时 + 审核模式（规则 / 模型）', () => {
+  test('超时配置不生效：超过 3s 仍挂起等人；用户拒绝立即收尾', async () => {
+    const { host, dir } = setup(bashScript)
     const s = host.config.settings
-    s.approval = { timeoutSec: 1, onTimeout: 'execute' }
-    host.config.saveSettings(s)
+    // 直接写未归一 KV 并清缓存，验证即使数据库残留 timeoutSec 运行时也不读取
+    host.store.kvSet('settings', { ...s, approval: { ...s.approval, timeoutSec: 1, onTimeout: 'execute' } })
+    ;(host.config as any).cache?.delete('settings')
     host.startRun('s1', '跑')
-    await waitFor(() => done(host), 10000)
-    const decided = host.projection('s1').events.find((e) => e.t === 'approval.decided')!
-    expect((decided.payload as any).by).toBe('timeout')
-    expect(host.projection('s1').toolCalls.get('b1')?.outcome).toBe('ok')
+    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
+    await new Promise((r) => setTimeout(r, 3300))
+    expect(done(host)).toBe(false)
+    expect(host.projection('s1').pendingApprovals.length).toBe(1)
+    expect(host.projection('s1').events.filter((e) => e.t === 'approval.decided').length).toBe(0)
+    expect(fs.existsSync(path.join(dir, 'gate-outside-marker.txt'))).toBe(false)
+    host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'reject')
+    await waitFor(() => done(host), 3000)
+    expect(host.projection('s1').events.filter((e) => e.t === 'approval.decided').length).toBe(1)
+    expect(fs.existsSync(path.join(dir, 'gate-outside-marker.txt'))).toBe(false)
   }, 15000)
 
-  test('审核模型扩权 → 转人审；人审批准后执行', async () => {
+  test('审核模式：模型 approve 但改参扩资源键 → 转人工；人审只执行获批原命令，不执行越界改参', async () => {
     const { host, dir } = setup(bashScript, {
       reviewer: async () => JSON.stringify({
         decision: 'approve',
@@ -56,30 +63,30 @@ describe('权限门 B 档 + 超时 + 审核模型', () => {
       }),
     })
     const s = host.config.settings
-    s.approval = { timeoutSec: 1, onTimeout: 'reviewer', reviewerProviderId: 'mock' }
-    host.config.saveSettings(s)
+    host.config.saveSettings({ ...s, approval: { ...s.approval, reviewMode: 'model', reviewerProviderId: 'mock' } })
     host.startRun('s1', '跑')
-    await new Promise((r) => setTimeout(r, 1600))
-    expect(host.projection('s1').pendingApprovals.length).toBe(1)
+    await waitFor(() => host.projection('s1').pendingApprovals.length > 0, 10000)
     expect(done(host)).toBe(false)
+    expect(fs.existsSync(path.join(dir, 'gate-outside-mod.txt'))).toBe(false)
     host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'approve')
     await waitFor(() => done(host))
-    expect(host.projection('s1').toolCalls.get('b1')?.outcome).toBe('ok')
-    expect(fs.existsSync(path.join(dir, 'gate-outside-mod.txt'))).toBe(true)
+    expect(fs.existsSync(path.join(dir, 'gate-outside-marker.txt'))).toBe(true)
+    expect(fs.existsSync(path.join(dir, 'gate-outside-mod.txt'))).toBe(false)
   }, 15000)
 
-  test('审核模型批准（无扩权）→ 直接执行（by reviewer）', async () => {
-    const { host } = setup(bashScript, {
-      reviewer: async () => JSON.stringify({ decision: 'approve' }), // 无 modifiedPlan
+  test('审核模式：模型批准（无改参）→ 直接执行（by reviewer），不落 pending 卡', async () => {
+    const { host, dir } = setup(bashScript, {
+      reviewer: async () => JSON.stringify({ decision: 'approve' }),
     })
     const s = host.config.settings
-    s.approval = { timeoutSec: 1, onTimeout: 'reviewer', reviewerProviderId: 'mock' }
-    host.config.saveSettings(s)
+    host.config.saveSettings({ ...s, approval: { ...s.approval, reviewMode: 'model', reviewerProviderId: 'mock' } })
     host.startRun('s1', '跑')
     await waitFor(() => done(host), 10000)
     const decided = host.projection('s1').events.find((e) => e.t === 'approval.decided')!
     expect((decided.payload as any).by).toBe('reviewer')
+    expect(host.projection('s1').pendingApprovals.length).toBe(0)
     expect(host.projection('s1').toolCalls.get('b1')?.outcome).toBe('ok')
+    expect(fs.existsSync(path.join(dir, 'gate-outside-marker.txt'))).toBe(true)
   }, 15000)
 
 })

@@ -30,7 +30,7 @@ function setup(handler: (body: any, i: number) => ScriptStep) {
     tools: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash', 'git', 'Delete', 'Move', 'TodoWrite', 'expand', 'subagent', 'send_message', 'list_agents'],
     providerId: 'mock', injectAgentsMd: true, params: {},
   }])
-  const project: Project = { id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() }
+  const project: Project = { id: 'p1', path: workspace, name: 'ws', permission: 'managed', createdAt: Date.now() }
   host.store.putProject(project)
   const session: SessionHeader = {
     id: 's1', projectId: 'p1', cwd: workspace, parentSession: null, origin: 'user',
@@ -50,43 +50,41 @@ const finished = (host: Host, sid = 's1') => {
 }
 
 describe('e2e：读→plan→人审→Edit→diff（首个 demo）', () => {
-  test('manual 档：阻塞→人审→执行→journal→diff', async () => {
+  test('托管模式：工作区内 Read 免审；越界 Write 触发敏感规则人审→执行→journal→diff', async () => {
     const file = 'a.txt'
+    let outsideFile = ''
     const { host, workspace } = setup((body) => {
       const u = lastUser(body)
       if (u === '改文件') {
         const tools = body.messages.filter((m: any) => m.role === 'tool').length
         if (tools === 0) return { toolCalls: [{ id: 'c1', name: 'Read', args: { file_path: file } }] }
-        if (tools === 1) return { toolCalls: [{ id: 'c2', name: 'Edit', args: { file_path: file, old_string: 'hello', new_string: 'world' } }] }
+        if (tools === 1) return { toolCalls: [{ id: 'c2', name: 'Write', args: { file_path: outsideFile, content: 'hello outside' } }] }
         return { content: '完成' }
       }
       return { content: '完成' }
     })
     fs.writeFileSync(path.join(workspace, file), 'hello aganto')
-    host.store.commit([{ t: 'permission.change', projectId: 'p1', sessionId: 's1', payload: { from: 'auto', to: 'manual', by: 'user' } }])
+    outsideFile = path.join(path.dirname(workspace), 'out-a.txt')
     host.startRun('s1', '改文件')
-    // Read 只读免审；Edit 阻塞
     await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
+    expect(host.projection('s1').toolCalls.get('c1')?.outcome).toBe('ok')
     const pa = host.projection('s1').pendingApprovals[0]
-    expect(pa.items.some((i) => i.tool === 'Edit')).toBe(true)
+    expect(pa.items.some((i) => i.tool === 'Write')).toBe(true)
     expect(pa.reasons.length).toBeGreaterThan(0)
     const r = host.decideApproval(pa.approvalId, 'approve', undefined, false)
     expect(r.ok).toBe(true)
     await waitFor(() => finished(host))
-    expect(fs.readFileSync(path.join(workspace, file), 'utf8')).toBe('world aganto')
+    expect(fs.readFileSync(outsideFile, 'utf8')).toBe('hello outside')
     const proj = host.projection('s1')
     expect(proj.runs[0].finalText).toBe('完成')
-    // approval.decided + tool.started + intent 同事务：seq 相邻
     const decided = proj.events.find((e) => e.t === 'approval.decided')!
     const startedEdit = proj.events.find((e) => e.t === 'tool.started' && (e.payload as any).callId === 'c2')!
     expect(startedEdit.seq).toBe(decided.seq + 1)
     const journal = host.store.journalForCall('c2')
     expect(journal.some((j) => j.kind === 'intent')).toBe(true)
     expect(journal.some((j) => j.kind === 'result' && j.postHash)).toBe(true)
-    // diff 副产品
     const diff = host.diff('s1', 'c2')!
-    expect(diff.diff).toContain('-hello aganto')
-    expect(diff.diff).toContain('+world aganto')
+    expect(diff.diff).toContain('+hello outside')
   })
 
   test('auto 档：项目内 Bash 免审；越界拦截；命令记忆精确免审', async () => {
@@ -211,7 +209,7 @@ describe('崩溃恢复', () => {
     const dir = mkTmpDir('aganto-recover-')
     const dataDir = path.join(dir, 'data')
     const host1 = new Host({ dataDir, retryDelays: [1, 1, 1, 1, 1] })
-    host1.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'auto', createdAt: Date.now() })
+    host1.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'managed', createdAt: Date.now() })
     host1.store.putSession({
       id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0,
       isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now(),

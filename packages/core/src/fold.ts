@@ -55,6 +55,8 @@ export interface PendingApproval {
   items: PlanItem[]
   reasons: string[]
   seq: number
+  kind: 'tool' | 'sudo' | 'escalate'
+  targetMode?: PermissionMode
 }
 
 export interface InboxItem { messageId: string; from: string; text: string; seq: number }
@@ -171,6 +173,8 @@ export class Folder {
             approvalId: e.payload.approvalId, planId: e.payload.planId,
             items: subset ? all.filter((i) => subset.includes(i.callId)) : all,
             reasons: e.payload.reasons, seq: e.seq,
+            kind: e.payload.kind ?? 'tool',
+            ...(e.payload.targetMode ? { targetMode: e.payload.targetMode } : {}),
           })
           break
         }

@@ -5,6 +5,13 @@ export const ThinkingLevel = z.enum(['off', 'low', 'medium', 'high', 'max'])
 export type ThinkingLevel = z.infer<typeof ThinkingLevel>
 export const ThinkingLevelsMap = z.record(z.string(), z.record(z.string(), z.any()))
 
+// 权限模式：只读 / 工作区 / 完全权限 / 托管权限
+// 旧值 manual/auto 只由 store 的一次性数据迁移模块转换为新值，schema 本身不再兼容旧枚举。
+export const PermissionMode = z.enum(['readonly', 'workspace', 'full', 'managed'])
+export type PermissionMode = z.infer<typeof PermissionMode>
+export const ReviewMode = z.enum(['rule', 'model'])
+export type ReviewMode = z.infer<typeof ReviewMode>
+
 // 同一 Provider 下的单个模型配置：未填字段继承 Provider 级默认
 export const ModelEntry = z.object({
   model: z.string(),
@@ -222,12 +229,14 @@ export type HooksSettings = z.infer<typeof HooksSettings>
 export const Settings = z.object({
   bind: z.string().default('127.0.0.1'),
   port: z.number().int().min(0).max(65535).default(7887),
-  permission: z.object({ mode: z.enum(['manual', 'auto', 'full']).default('auto') }),
+  permission: z.object({ mode: PermissionMode.default('managed') }).default({ mode: 'managed' }),
   approval: z.object({
+    // timeoutSec/onTimeout 仅为旧配置对象形状保留，运行时恒不使用；迁移与保存均归一为 0/wait
     timeoutSec: z.number().min(0).default(0),
     onTimeout: z.enum(['wait', 'execute', 'reviewer']).default('wait'),
     reviewerProviderId: z.string().optional(),
-  }),
+    reviewMode: ReviewMode.default('rule'),
+  }).default({ timeoutSec: 0, onTimeout: 'wait', reviewMode: 'rule' }),
   approvalMemory: z.object({ ttlSec: z.number().min(0).default(1800), maxUses: z.number().int().min(1).default(20) }),
   subagent: z.object({
     maxDepth: z.number().int().min(0).default(1),
@@ -281,5 +290,6 @@ export const DeviceInfo = z.object({
   createdAt: z.number(),
   lastSeen: z.number(),
   fingerprint: z.string().optional(), // 仅设备标签/异常信号，不作凭证
+  isCurrent: z.boolean().optional(), // API 响应标记：是否为请求方当前设备（不落库）
 })
 export type DeviceInfo = z.infer<typeof DeviceInfo>

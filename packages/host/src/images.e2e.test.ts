@@ -32,7 +32,7 @@ function setup(vision: boolean) {
     id: 'default', name: '默认', systemPrompt: '你是测试助手',
     tools: ['Read'], providerId: 'mock', injectAgentsMd: true, params: {},
   }])
-  const project: Project = { id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() }
+  const project: Project = { id: 'p1', path: workspace, name: 'ws', permission: 'managed', createdAt: Date.now() }
   host.store.putProject(project)
   const session: SessionHeader = {
     id: 's1', projectId: 'p1', cwd: workspace, parentSession: null, origin: 'user',

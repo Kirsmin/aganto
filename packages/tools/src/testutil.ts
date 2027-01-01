@@ -191,6 +191,9 @@ export function makeCtx(cwd: string, overrides: Partial<ToolContext> = {}): { ct
           stub.questionRequests.push(questions)
           return stub.questionDecision
         },
+        async requestPermission(mode) {
+          return { decision: 'approve', mode, scope: 'temporary' as const }
+        },
       },
       getTodos: () => stub.todos,
     },

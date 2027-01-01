@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { QuestionListSchema } from './tools.js'
 import { TodoItemSchema } from './todo.js'
-import { ThinkingLevel } from './config.js'
+import { ThinkingLevel, PermissionMode } from './config.js'
 
 export const SCHEMA_VERSION = 1
 
@@ -36,9 +36,6 @@ export const PlanItem = z.object({
   preview: z.string().optional(), // diff 预览（journal pre/post 副产品）
 })
 export type PlanItem = z.infer<typeof PlanItem>
-
-export const PermissionMode = z.enum(['manual', 'auto', 'full'])
-export type PermissionMode = z.infer<typeof PermissionMode>
 
 export const StopReason = z.enum(['stop', 'aborted', 'error', 'interrupted', 'length', 'tool_calls'])
 export type StopReason = z.infer<typeof StopReason>
@@ -112,7 +109,9 @@ const P = {
   'plan.proposed': z.object({ planId: z.string(), items: z.array(PlanItem) }),
   'approval.requested': z.object({
     approvalId: z.string(), planId: z.string(), reasons: z.array(z.string()),
-    callIds: z.array(z.string()).optional(), // 仅被阻塞子集需要审批；缺省 = 全部（旧事件）
+    callIds: z.array(z.string()).optional(), // 仅被阻塞子集需要审批；缺省 = 全部
+    kind: z.enum(['tool', 'sudo', 'escalate']).optional(),
+    targetMode: PermissionMode.optional(), // kind=escalate 时 AI 申请的目标模式
   }),
   'approval.decided': z.object({
     approvalId: z.string(),
@@ -283,7 +282,7 @@ export const Project = z.object({
   id: z.string(),
   path: z.string(),
   name: z.string(),
-  permission: PermissionMode.default('auto'),
+  permission: PermissionMode.default('managed'),
   createdAt: z.number(),
 })
 export type Project = z.infer<typeof Project>

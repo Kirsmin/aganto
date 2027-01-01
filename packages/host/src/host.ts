@@ -7,11 +7,14 @@ import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   NewEvent, JournalEntry, SessionHeader, SessionWorktree, QueueItem, PlanItem,
   PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, EventSchemas, newId, isUntitledSessionName, resolveProviderModel, type ProviderProfile,
-  type Event, type UserAttachment, type QuestionItem, type ThinkingLevel,
+  type Event, type UserAttachment, type QuestionItem, type ThinkingLevel, type PendingApprovalWire,
 } from '@aganto/schema'
 import { Store, type JobRecord } from '@aganto/store'
 import { Folder, emptyProjection, seedEvents, renderContext, type SessionProjection } from '@aganto/core'
-import { createBuiltinTools, decodeTextBytes, type ToolDef, type ToolContext, type FileOpMeta } from '@aganto/tools'
+import {
+  createBuiltinTools, decodeTextBytes, verifySudoPassword, resolveSudoBinary, probeSystemdRun, stopSystemdUnit,
+  type ToolDef, type ToolContext, type FileOpMeta,
+} from '@aganto/tools'
 import { Config } from './settings.js'
 import { makeFsService, hashBytes } from './fsjournal.js'
 import { buildRequestBody, providerEndpoint, providerHeaders, type ChatTool } from './llm.js'
@@ -35,6 +38,8 @@ export interface ActiveRun {
   soft: boolean
   stopIntent: 'none' | 'soft' | 'hard' | 'shutdown'
   status: 'running' | 'waiting-approval'
+  planModeAtStart?: boolean // 本轮启动时是否处于计划模式（用于本轮锁定判断）
+  tempPermission?: PermissionMode // 本轮有效的临时提权模式（run 结束/中止自动失效）
   providerId?: string
   model?: string
   provider?: ProviderProfile
@@ -61,6 +66,9 @@ export interface Job {
   pgid?: number
   startTicks?: string | null
   status?: string
+  unit?: string // systemd-run transient unit（后台沙箱任务需要停止整个 cgroup）
+  scope?: 'user' | 'system'
+  systemctl?: string
 }
 
 export interface Runtime {
@@ -83,7 +91,6 @@ export interface Runtime {
   pendingInsert: { text: string; providerIdOverride?: string; attachments?: UserAttachment[] } | null
   queueHold: boolean // 用户硬停后暂停队列自动推进（直到新发送/继续队列）
   lastEnv: string // 最近一次 run 的环境上下文（system prompt 尾部）
-  fixedPermission: PermissionMode | null // 子 Session 创建时永久固定
   lastAccess: number // LRU / 空闲淘汰计时
   todoSteps: number // 距上次 TodoWrite 更新或 Todo 状态提醒后经过的工具轮数
 }
@@ -93,6 +100,8 @@ export interface ApprovalDecisionInternal {
   modifiedPlan?: PlanItem[]
   by: 'user' | 'reviewer' | 'memory' | 'timeout'
   feedback?: string
+  sudoPassword?: string // 仅内存返回给执行器
+  escalation?: { mode: PermissionMode; scope: 'temporary' | 'permanent' }
 }
 
 export interface HostTool {
@@ -113,7 +122,8 @@ export interface HostOptions {
   runtimeLimit?: number // 内存 runtime 上限（LRU 淘汰）
   runtimeIdleMs?: number // 空闲 runtime 淘汰阈值
   interactive?: boolean // 缺省 true；无头 CLI 传 false，禁用需要用户界面点击的交互工具
-  rejectGraceMs?: number // 拒绝挽回倒计时（默认 3000ms；0 关闭）
+  sudoBinary?: string // 可信 sudo 绝对路径覆盖（测试注入用）
+  sudoVerifier?: (password: string) => Promise<boolean> // 测试注入密码校验器；默认调用真实 sudo -v
 }
 
 export class Host {
@@ -135,7 +145,8 @@ export class Host {
   retryDelays: number[]
   runtimeLimit: number
   runtimeIdleMs: number
-  rejectGraceMs: number
+  sudoBinary: string | null
+  sudoVerifierFn: ((password: string) => Promise<boolean>) | null
   sessionApprovalRules = new Map<string, MemoryRule[]>()
   reviewerFn: (providerId: string, prompt: string) => Promise<string>
   fsService: ReturnType<typeof makeFsService>
@@ -148,7 +159,8 @@ export class Host {
   constructor(opts: HostOptions) {
     this.dataDir = opts.dataDir
     this.interactive = opts.interactive !== false
-    this.rejectGraceMs = Math.max(0, opts.rejectGraceMs ?? 3000)
+    this.sudoBinary = opts.sudoBinary || resolveSudoBinary()
+    this.sudoVerifierFn = opts.sudoVerifier ?? null
     this.store = new Store(opts.dataDir)
     this.config = new Config(this.store)
     this.retryDelays = opts.retryDelays ?? [2000, 5000, 15000, 30000, 60000]
@@ -205,6 +217,8 @@ export class Host {
         this.store.putSession(s)
       }
     }
+    // 预热 systemd-run 能力探测缓存（异步，不阻塞启动；探测本身只读自检）
+    void probeSystemdRun()
   }
 
   notePluginUse(pluginId: string, sessionId: string) { this.pluginSessions.set(pluginId, sessionId) }
@@ -328,6 +342,7 @@ export class Host {
     if (live) {
       if (live.done) return { ok: true, alreadyDone: true }
       if (live.timer) { clearTimeout(live.timer); live.timer = null }
+      if (live.unit && live.scope) stopSystemdUnit(live.unit, live.scope, live.systemctl)
       const pid = live.proc?.pid
       try { process.kill(-(live.pgid ?? pid), 'SIGKILL') } catch { try { live.proc?.kill?.() } catch {} }
       live.done = true
@@ -347,6 +362,71 @@ export class Host {
 
   // ---------- 基础设施 ----------
   broadcast(msg: WsServer) { for (const l of this.listeners) { try { l(msg) } catch {} } }
+
+  /** 所有 runtime 中仍存活（waiter 未结算）的待审队列，供全局 sudo/提权/子代理弹窗跨会话展示 */
+  pendingApprovalsList(): PendingApprovalWire[] {
+    const out: PendingApprovalWire[] = []
+    for (const [sid, rt] of [...this.runtimes]) {
+      if (!rt.approvalWaiters.size) continue
+      const proj = this.projection(sid)
+      const name = rt.header.parentSession ? `子代理 ${rt.header.name.split('/').pop() || rt.header.name}` : (rt.header.name || '主会话')
+      for (const pa of proj.pendingApprovals) {
+        if (!rt.approvalWaiters.has(pa.approvalId)) continue
+        out.push({
+          approvalId: pa.approvalId, planId: pa.planId, sessionId: sid, projectId: rt.header.projectId,
+          sessionLabel: name, kind: pa.kind ?? 'tool',
+          ...(pa.targetMode ? { targetMode: pa.targetMode } : {}),
+          reasons: pa.reasons, items: pa.items, seq: pa.seq,
+        })
+      }
+    }
+    return out.sort((a, b) => a.seq - b.seq)
+  }
+
+  broadcastPendingApprovals(): void {
+    this.broadcast({ type: 'pending-approvals', items: this.pendingApprovalsList() })
+  }
+
+  async verifySudoPasswordForUser(password: string): Promise<boolean> {
+    if (this.sudoVerifierFn) return this.sudoVerifierFn(password)
+    return verifySudoPassword(password, { sudoBin: this.sudoBinary })
+  }
+
+  /** request_permission 工具执行入口：发 escalate 待审并无限期挂起（仅响应用户决策或中止信号） */
+  requestPermissionInteractive(
+    sessionId: string, callId: string, planId: string, mode: PermissionMode, reason: string, signal: AbortSignal,
+  ): Promise<{ decision: 'approve' | 'reject'; mode?: PermissionMode; scope?: 'temporary' | 'permanent'; feedback?: string }> {
+    if (!this.interactive) return Promise.resolve({ decision: 'reject', feedback: '非交互模式不支持提权弹窗' })
+    const rt = this.runtime(sessionId)
+    const active = rt.activeRun
+    if (!active || active.abort.signal.aborted || signal.aborted) return Promise.resolve({ decision: 'reject', feedback: '运行已结束或中止' })
+    const proj = this.projection(sessionId)
+    let pid = planId
+    let item = proj.plans.get(pid)?.find((it) => it.callId === callId)
+    if (!item) {
+      for (const [p, arr] of proj.plans) {
+        const found = arr.find((it) => it.callId === callId)
+        if (found) { pid = p; item = found; break }
+      }
+    }
+    const it: PlanItem = item ?? {
+      callId, tool: 'request_permission', argv: { mode, ...(reason ? { reason } : {}) }, resourceKeys: [],
+      readonly: true, destructive: false, intent: { kind: 'none', resourceKeys: [], summary: `申请权限 ${mode}` },
+    }
+    const approvalId = newId('ap')
+    const reasons = [reason || `申请切换到 ${mode} 权限`]
+    this.commit([{
+      t: 'approval.requested', projectId: rt.header.projectId, sessionId, runId: active.runId,
+      payload: { approvalId, planId: pid, reasons, callIds: [callId], kind: 'escalate', targetMode: mode },
+    }])
+    active.status = 'waiting-approval'
+    this.broadcastRun(sessionId, active.runId, 'waiting-approval')
+    return this.approvalGate.waitApproval(sessionId, approvalId, [it], reasons, active, { kind: 'escalate', targetMode: mode, signal })
+      .then((d) => {
+        if (d.decision === 'approve' && d.escalation) return { decision: 'approve' as const, mode: d.escalation.mode, scope: d.escalation.scope }
+        return { decision: 'reject' as const, ...(d.feedback ? { feedback: d.feedback } : {}) }
+      })
+  }
 
   commit(events: NewEvent[], journal: JournalEntry[] = [], opts: { queueDelete?: string[]; queueInsert?: QueueItem[] } = {}): Event[] {
     if (this.closed) return []
@@ -383,7 +463,6 @@ export class Host {
         agentsMdKnown: new Map(), agentsMdSeeded: false,
         reads: new Set(), readHashes: new Map(), contextCache: null,
         folder: null, projCache: null, pinnedTools: null, pendingInsert: null, queueHold: false, lastEnv: '',
-        fixedPermission: header.parentSession ? this.store.kvGet(`fixedPerm:${sessionId}`, null) : null,
         lastAccess: Date.now(),
         todoSteps: 0,
       }
@@ -439,10 +518,94 @@ export class Host {
       ?? this.config.settings.permission.mode
   }
 
+  rootSessionId(sessionId: string): string {
+    let cur = sessionId
+    const seen = new Set<string>()
+    while (!seen.has(cur)) {
+      seen.add(cur)
+      const h = this.store.getSession(cur) ?? this.runtimes.get(cur)?.header
+      if (!h?.parentSession) return cur
+      cur = h.parentSession
+    }
+    return cur
+  }
+
+  private tempPermissionInChain(sessionId: string): PermissionMode | undefined {
+    const seen = new Set<string>()
+    let cur: string | null = sessionId
+    while (cur && !seen.has(cur)) {
+      seen.add(cur)
+      const rt = this.runtimes.get(cur)
+      const active = rt?.activeRun
+      if (active?.tempPermission && !active.soft && !active.abort.signal.aborted) return active.tempPermission
+      const h: SessionHeader | null | undefined = this.store.getSession(cur) ?? rt?.header
+      if (!h?.parentSession) break
+      cur = h.parentSession
+    }
+    return undefined
+  }
+
+  /** 会话当前实际生效权限：沿会话链取未中止活跃 run 的临时提权，否则项目基础权限（子会话跟随父链/项目） */
   sessionPermission(sessionId: string): PermissionMode {
-    const rt = this.runtime(sessionId)
-    // 子会话跟随项目权限档位（人类可通过 /api/permission 调整整棵树，代理自身无权修改）
-    return this.permission(rt.header.projectId)
+    const temp = this.tempPermissionInChain(sessionId)
+    if (temp) return temp
+    const h = this.store.getSession(sessionId) ?? this.runtimes.get(sessionId)?.header
+    const projectId = h?.projectId
+    if (!projectId) return this.config.settings.permission.mode
+    return this.permission(projectId)
+  }
+
+  sessionPermissionTemporary(sessionId: string): boolean {
+    return this.tempPermissionInChain(sessionId) !== undefined
+  }
+
+  private broadcastSessionPermissions(projectId: string) {
+    for (const [sid, rt] of [...this.runtimes]) {
+      if (rt.header.projectId !== projectId) continue
+      this.broadcast({
+        type: 'session-permission', sessionId: sid, rootSessionId: this.rootSessionId(sid),
+        mode: this.sessionPermission(sid), temporary: this.sessionPermissionTemporary(sid),
+      })
+    }
+  }
+
+  /** 项目基础权限切换（用户手动切或提权弹窗选择永久）：清除项目临时覆盖、持久化并广播 */
+  setPermissionMode(projectId: string, mode: PermissionMode): void {
+    const project = this.store.getProject(projectId)
+    if (!project) throw new Error('未知 project')
+    PermissionMode.parse(mode)
+    const from = this.permission(projectId)
+    project.permission = mode
+    this.store.putProject(project)
+    for (const rt of this.runtimes.values()) {
+      if (rt.header.projectId === projectId && rt.activeRun) rt.activeRun.tempPermission = undefined
+    }
+    const all = this.store.listSessions(projectId)
+    const roots = all.filter((s) => !s.parentSession)
+    if (roots.length) {
+      this.commit(roots.map((lead) => ({ t: 'permission.change' as const, projectId, sessionId: lead.id, payload: { from, to: mode, by: 'user' as const } })))
+    }
+    this.broadcast({ type: 'permission', projectId, mode })
+    this.broadcastSessionPermissions(projectId)
+  }
+
+  /** request_permission 获批后的落地：temporary 仅绑定当前活跃 run；permanent 写项目权限 */
+  applyApprovedEscalation(sessionId: string, mode: PermissionMode, scope: 'temporary' | 'permanent'): void {
+    const header = this.store.getSession(sessionId)
+    if (!header) throw new Error('未知 session')
+    if (scope === 'permanent') {
+      this.setPermissionMode(header.projectId, mode)
+      return
+    }
+    const rootId = this.rootSessionId(sessionId)
+    const rootRt = this.runtimes.get(rootId)
+    const ownRt = this.runtimes.get(sessionId) ?? this.runtime(sessionId)
+    const targetActive = (rootRt?.activeRun && !rootRt.activeRun.soft && !rootRt.activeRun.abort.signal.aborted)
+      ? rootRt.activeRun
+      : ownRt.activeRun
+    if (!targetActive || targetActive.soft || targetActive.abort.signal.aborted) throw new Error('本轮对话已结束，无法应用本轮临时提权')
+    targetActive.tempPermission = mode
+    this.broadcastSessionPermissions(header.projectId)
   }
 
   profileFor(sessionId: string): WorkProfile {
@@ -500,8 +663,37 @@ export class Host {
     return this.projection(sessionId).planMode
   }
 
+  /** 本轮开始时处于计划模式的执行，在批准计划 / 中止对话 / 本轮结束前禁止用户手动取消 */
+  planModeLocked(sessionId: string): boolean {
+    if (!this.interactive) return false
+    const header = this.store.getSession(sessionId)
+    if (!header || header.parentSession) return false
+    const active = this.runtimes.get(sessionId)?.activeRun
+    if (!active || !active.planModeAtStart) return false
+    if (active.soft || active.abort.signal.aborted) return false
+    return this.planModeEffective(sessionId)
+  }
+
+  broadcastRun(sessionId: string, runId: string | null, status: 'running' | 'idle' | 'waiting-approval'): void {
+    this.broadcast({
+      type: 'run', sessionId, runId, status,
+      planModeLocked: this.planModeLocked(sessionId),
+      permission: this.sessionPermission(sessionId),
+      permissionTemporary: this.sessionPermissionTemporary(sessionId),
+    })
+  }
+
   private planHostTool(): HostTool {
     const def = this.builtin.get('present_plan')!
+    return {
+      name: def.name, description: def.description,
+      jsonSchema: zodToJsonSchema(def.params as any, { target: 'openApi3' }),
+      readonly: def.readonly, version: def.version, def,
+    }
+  }
+
+  private permissionHostTool(): HostTool {
+    const def = this.builtin.get('request_permission')!
     return {
       name: def.name, description: def.description,
       jsonSchema: zodToJsonSchema(def.params as any, { target: 'openApi3' }),
@@ -512,6 +704,9 @@ export class Host {
   setPlanMode(sessionId: string, enabled: boolean, reason: 'user' | 'approved' | 'slash' = 'user'): { ok: true; planMode: boolean } {
     const header = this.store.getSession(sessionId)
     if (!header) throw new Error('未知 session')
+    if (!enabled && reason !== 'approved' && this.planModeLocked(sessionId)) {
+      throw new Error('计划模式已在本轮执行中锁定：请批准计划、中止当前对话或等待本轮结束后再关闭')
+    }
     if (enabled) {
       if (!this.interactive) throw new Error('非交互模式不支持计划模式')
       if (header.parentSession) throw new Error('子会话不支持计划模式')
@@ -538,9 +733,10 @@ export class Host {
       try { w?.({ decision: 'reject', feedback: '用户手动关闭了计划模式' }) } catch { /* ignore */ }
       if (rt.activeRun && rt.planWaiters.size === 0 && rt.approvalWaiters.size === 0) {
         rt.activeRun.status = 'running'
-        this.broadcast({ type: 'run', sessionId, runId: rt.activeRun.runId, status: 'running' })
+        this.broadcastRun(sessionId, rt.activeRun.runId, 'running')
       }
     }
+    this.broadcastRun(sessionId, rt.activeRun?.runId ?? null, rt.activeRun?.status ?? 'idle')
     return { ok: true, planMode: enabled }
   }
 
@@ -552,7 +748,7 @@ export class Host {
     this.commit([{ t: 'plan.presented', projectId: rt.header.projectId, sessionId, runId: active?.runId ?? null, payload: { planId, callId, plan } }])
     if (active) {
       active.status = 'waiting-approval'
-      this.broadcast({ type: 'run', sessionId, runId: active.runId, status: 'waiting-approval' })
+      this.broadcastRun(sessionId, active.runId, 'waiting-approval')
     }
     return new Promise((resolve) => {
       let settled = false
@@ -563,7 +759,7 @@ export class Host {
         rt.planWaiters.delete(planId)
         if (active && !active.abort.signal.aborted && rt.planWaiters.size === 0 && rt.approvalWaiters.size === 0) {
           active.status = 'running'
-          this.broadcast({ type: 'run', sessionId, runId: active.runId, status: 'running' })
+          this.broadcastRun(sessionId, active.runId, 'running')
         }
         resolve(r)
       }
@@ -575,7 +771,7 @@ export class Host {
   }
 
   decidePlan(planId: string, decision: 'approve' | 'reject', feedback?: string): { ok: boolean; error?: string; planMode?: boolean } {
-    for (const [sessionId, rt] of this.runtimes) {
+    for (const [sessionId, rt] of [...this.runtimes]) {
       const proj = this.projection(sessionId)
       if (proj.pendingPlan?.planId !== planId) continue
       const waiter = rt.planWaiters.get(planId)
@@ -600,6 +796,7 @@ export class Host {
       // 先落盘并更新增量投影，再唤醒工具执行，保证同轮下一次工具调用立即看到新 planMode
       this.commit(evs)
       rt.planWaiters.delete(planId)
+      this.broadcastRun(sessionId, rt.activeRun?.runId ?? null, rt.activeRun?.status ?? 'running')
       waiter({ decision, ...(fb ? { feedback: fb } : {}) })
       return { ok: true, planMode: this.planModeEffective(sessionId) }
     }
@@ -614,7 +811,7 @@ export class Host {
     this.commit([{ t: 'question.presented', projectId: rt.header.projectId, sessionId, runId: rt.activeRun?.runId ?? null, payload: { questionId, callId, questions } }])
     if (rt.activeRun) {
       rt.activeRun.status = 'waiting-approval'
-      this.broadcast({ type: 'run', sessionId, runId: rt.activeRun.runId, status: 'waiting-approval' })
+      this.broadcastRun(sessionId, rt.activeRun.runId, 'waiting-approval')
     }
     return new Promise((resolve) => {
       let settled = false
@@ -625,7 +822,7 @@ export class Host {
         rt.questionWaiters.delete(questionId)
         if (rt.activeRun && !rt.activeRun.abort.signal.aborted && rt.planWaiters.size === 0 && rt.questionWaiters.size === 0 && rt.approvalWaiters.size === 0) {
           rt.activeRun.status = 'running'
-          this.broadcast({ type: 'run', sessionId, runId: rt.activeRun.runId, status: 'running' })
+          this.broadcastRun(sessionId, rt.activeRun.runId, 'running')
         }
         resolve(r)
       }
@@ -637,7 +834,7 @@ export class Host {
   }
 
   decideQuestion(questionId: string, outcome: 'answered' | 'dismissed', answers?: Record<string, string>): { ok: boolean; error?: string } {
-    for (const [sessionId, rt] of this.runtimes) {
+    for (const [sessionId, rt] of [...this.runtimes]) {
       const proj = this.projection(sessionId)
       if (proj.pendingQuestion?.questionId !== questionId) continue
       const waiter = rt.questionWaiters.get(questionId)
@@ -678,7 +875,7 @@ export class Host {
     const rt = this.runtime(sessionId)
     const out: HostTool[] = []
     for (const name of profile.tools) {
-      if (name === 'present_plan') continue // present_plan 仅由计划模式动态注入
+      if (name === 'present_plan' || name === 'request_permission') continue // 由 Host 按模式动态注入
       if (name === 'ask_user_question' && (!this.interactive || rt.header.parentSession)) continue
       const def = this.builtin.get(name)
       if (!def) continue
@@ -723,18 +920,18 @@ export class Host {
       })
     }
     if (this.planModeEffective(sessionId) && !out.some((t) => t.name === 'present_plan')) out.push(this.planHostTool())
+    if (this.interactive && !out.some((t) => t.name === 'request_permission')) out.push(this.permissionHostTool())
     return out
   }
 
   hostTools(sessionId: string): HostTool[] {
     const rt = this.runtime(sessionId)
-    // run 期间钉住静态工具集；present_plan 按实时计划模式动态增删（批准后同轮退出计划模式立即撤下）
+    // run 期间钉住工具集：一旦本轮含 present_plan，整轮不撤回（用户无法中途关掉计划模式；获批后由 policyFor 给明确提示）
     const base = (rt.activeRun && rt.pinnedTools) ? rt.pinnedTools : this.buildToolList(sessionId)
-    const wantPlan = this.planModeEffective(sessionId)
-    const hasPlan = base.some((t) => t.name === 'present_plan')
-    if (wantPlan === hasPlan) return base
-    if (!wantPlan) return base.filter((t) => t.name !== 'present_plan')
-    return [...base, this.planHostTool()]
+    let out = base
+    if (this.planModeEffective(sessionId) && !base.some((t) => t.name === 'present_plan')) out = [...out, this.planHostTool()]
+    if (this.interactive && !out.some((t) => t.name === 'request_permission')) out = [...out, this.permissionHostTool()]
+    return out
   }
 
   chatTools(sessionId: string): ChatTool[] {
@@ -756,14 +953,11 @@ export class Host {
   previewFor(tool: string, argv: any, ctx: ToolContext): string | undefined {
     return this.toolExecutor.previewFor(tool, argv, ctx)
   }
-  waitApproval(sessionId: string, approvalId: string, items: PlanItem[], reasons: string[], active: ActiveRun, opts?: { autoRejectMs?: number }): Promise<ApprovalDecisionInternal> {
+  waitApproval(sessionId: string, approvalId: string, items: PlanItem[], reasons: string[], active: ActiveRun, opts?: Parameters<ApprovalGate['waitApproval']>[5]): Promise<ApprovalDecisionInternal> {
     return this.approvalGate.waitApproval(sessionId, approvalId, items, reasons, active, opts)
   }
-  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user', feedback?: string, opts?: { sessionRemember?: boolean }): { ok: boolean; error?: string } {
+  decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user', feedback?: string, opts?: Parameters<ApprovalGate['decideApproval']>[6]): { ok: boolean; error?: string } {
     return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by, feedback, opts)
-  }
-  onPermissionModeChanged(projectId: string, mode: PermissionMode) {
-    this.approvalGate.onPermissionModeChanged(projectId, mode)
   }
   startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
     return this.runLoop.startRun(sessionId, text, opts)
@@ -909,9 +1103,11 @@ export class Host {
         this.settleWaiters.delete(id)
         for (const w of waiters) { try { w({ runId: '', stopReason: 'aborted', finalText: '会话已删除' }) } catch {} }
       }
+      for (const finish of [...(rt?.approvalWaiters.values() ?? [])]) { try { finish({ decision: 'reject', by: 'user' }) } catch {} }
       this.runtimes.delete(id)
       this.sessionApprovalRules.delete(id)
     }
+    this.broadcastPendingApprovals()
     // 永久删除：移除关联 worktree 目录（git worktree remove --force），**保留分支** aganto/<id> 供用户查看/合并
     const worktrees = ids.map((id) => this.store.getSession(id)?.worktree).filter((w): w is SessionWorktree => !!w)
     this.store.deleteSessions(ids)
@@ -1074,7 +1270,10 @@ export class Host {
         for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
         this.cancelPendingInteractions(rt)
       }
+      active.status = 'running'
+      this.broadcastRun(sid, active.runId, 'running')
     }
+    this.broadcastPendingApprovals()
     return { ok: true }
   }
 
@@ -1424,7 +1623,12 @@ export class Host {
   }
 
 
-  saveSettingsSafe(s: any) { this.config.saveSettings(s) }
+  saveSettingsSafe(s: any) {
+    const prevMode = this.config.settings.approval.reviewMode
+    this.config.saveSettings(s)
+    const nextMode = this.config.settings.approval.reviewMode
+    if (prevMode !== nextMode) this.broadcast({ type: 'approval-review', mode: nextMode })
+  }
 
   /** 优雅停机：停止接收新 run → abort 活跃 run → 宽限期等待收尾事件 → 关 DB */
   async shutdown(graceMs = 5000): Promise<void> {
@@ -1454,14 +1658,15 @@ export class Host {
 
   close() {
     this.closed = true
-    this.approvalGate.clearAllGraces()
     this.sessionApprovalRules.clear()
     for (const rt of this.runtimes.values()) {
       rt.activeRun?.abort.abort()
+      for (const finish of [...rt.approvalWaiters.values()]) finish({ decision: 'reject', by: 'user' })
       this.cancelPendingInteractions(rt)
     }
     for (const [, job] of this.jobs) {
       if (job.timer) clearTimeout(job.timer)
+      if (job.unit && job.scope) stopSystemdUnit(job.unit, job.scope, job.systemctl)
       if (!job.done) {
         try { process.kill(-(job.pgid ?? job.proc.pid), 'SIGKILL') } catch { try { job.proc.kill() } catch {} }
         job.done = true

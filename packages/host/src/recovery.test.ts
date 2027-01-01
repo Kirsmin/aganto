@@ -12,7 +12,7 @@ function setup() {
   const dir = mkTmpDir('aganto-recovery-')
   const host = new Host({ dataDir: path.join(dir, 'data') })
   cleanups.push(() => { try { host.close() } catch {} })
-  host.store.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'managed', createdAt: Date.now() })
   const mk = (id: string, extra: any = {}) => host.store.putSession({
     id, projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0,
     isSeeded: false, profileId: 'default', name: id, branchId: 'main', createdAt: Date.now(), ...extra,

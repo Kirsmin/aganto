@@ -1,12 +1,13 @@
 // RunLoop：主循环（无步数上限）+ 环境上下文 + 注入排空。
 import * as os from 'node:os'
 import { newId, formatTodoList, type NewEvent, type UserAttachment, type WorkProfile, type ThinkingLevel, type TodoItem } from '@aganto/schema'
-import { renderContext } from '@aganto/core'
+import { renderContext, sanitizeToolCallId } from '@aganto/core'
 import { discoverSkills, formatSkillsIndex } from '@aganto/tools'
-import { buildRequestBody, inlineBlobImages, streamChat } from './llm.js'
+import { buildRequestBody, inlineBlobImages, streamChat, normalizeMessageToolCallIds } from './llm.js'
 import { enrichAttachment } from './attachments.js'
 import { findChainAgentsMd, readAgentsMdFile, formatAgentsMdBlock } from './agentsmd.js'
 import type { Host, ActiveRun, Injection, Runtime } from './host.js'
+import { permissionRuleSummary } from './gate.js'
 
 export const PLAN_MODE_PROMPT =
   '当前处于计划模式：先充分调研现状，只做只读操作，不要修改文件或变更环境。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更（用户同意时可能附带补充说明，届时直接按补充说明与计划一并执行，无需重新呈递计划）。'
@@ -117,7 +118,12 @@ export class RunLoop {
     const env = this.ensureEnv(rt, profile)
     const todoSuffix = profile.tools.includes('TodoWrite') ? `\n\n${TODO_PROMPT}` : ''
     const planSuffix = this.host.planModeEffective(sessionId) ? `\n\n${PLAN_MODE_PROMPT}` : ''
-    return profile.systemPrompt + env + todoSuffix + planSuffix
+    const mode = this.host.sessionPermission(sessionId)
+    const reviewText = this.host.config.settings.approval.reviewMode === 'model'
+      ? '审核模式（敏感规则命中项先由审核模型裁决，拿不准或异常时转人工）'
+      : '规则模式（敏感规则命中项转人工确认）'
+    const permSuffix = `\n\n[权限]\n${permissionRuleSummary(mode)}\n敏感项审核：${reviewText}。需要更高权限时调用 request_permission（用户可在弹窗选择本轮临时或永久）。sudo 命令会触发用户密码弹窗：绝不要求用户在聊天中发送密码，也绝不把密码写进命令或工具参数。`
+    return profile.systemPrompt + env + todoSuffix + planSuffix + permSuffix
   }
 
   /** 距上次 Todo 更新/提醒满 TODO_REMINDER_INTERVAL 个工具轮且清单非空时，经注入队列在下一次模型请求前以 system-reminder 送达 */
@@ -157,7 +163,7 @@ export class RunLoop {
     }
     let resolveDone = () => {}
     const done = new Promise<void>((r) => { resolveDone = r })
-    const active: ActiveRun = { runId, abort: new AbortController(), soft: false, stopIntent: 'none', status: 'running', providerId: provider?.id, model: provider?.model, provider: provider ?? undefined, done, resolveDone }
+    const active: ActiveRun = { runId, abort: new AbortController(), soft: false, stopIntent: 'none', status: 'running', providerId: provider?.id, model: provider?.model, provider: provider ?? undefined, planModeAtStart: host.planModeEffective(sessionId), done, resolveDone }
     rt.activeRun = active
     rt.pinnedTools = host.buildToolList(sessionId)
     rt.lastEnv = this.buildEnvContext(rt, profile)
@@ -179,7 +185,7 @@ export class RunLoop {
     ], [], { queueDelete: opts.queueDeleteIds })
     // 第一次发送成功：为尚无标题的根会话自动生成标题（兜底即时生效，模型结果异步覆盖）
     if (source === 'user') host.titleGen.maybeGenerate(sessionId, text, attachments, opts.providerIdOverride)
-    host.broadcast({ type: 'run', sessionId, runId, status: 'running' })
+    host.broadcastRun(sessionId, runId, 'running')
 
     const loop = async () => {
       let stopReason: any = 'stop'
@@ -251,8 +257,11 @@ export class RunLoop {
           host.config.calibrate(provider.id, rendered.estimateTokens, result.usage.inputTokens, provider.model)
           this.normalizeCallIds(sessionId, result.message)
           host.commit([{ t: 'llm.response', ...base, payload: { raw: result.message, usage: result.usage, stopReason: result.stopReason } }])
-          if (active.soft) { stopReason = 'interrupted'; break }
-          if (result.stopReason === 'error') {
+          if (active.soft || result.stopReason === 'error') {
+            if (result.message.tool_calls?.length) {
+              this.synthesizeCallResults(sessionId, result.message.tool_calls.map((t: any) => t.id), 'aborted', active.soft ? '已中断，工具未执行' : '模型流错误终止，工具未执行', runId)
+            }
+            if (active.soft) { stopReason = 'interrupted'; break }
             stopReason = 'error'
             errorText = 'provider 终止生成（content_filter 或流错误）'
             finalText = result.message.content
@@ -281,12 +290,13 @@ export class RunLoop {
           try { if (host.store.getSession(sessionId)) this.synthesizeUnfinished(sessionId, runId, 'aborted') } catch {}
         }
       } finally {
+        active.tempPermission = undefined
         rt.activeRun = null
         rt.pinnedTools = null
         if (active.stopIntent === 'shutdown') errorText = errorText ?? 'host shutdown'
         if (!host.closed) {
           host.commit([{ t: 'run.finished', ...base, payload: { stopReason, finalText, error: errorText } }])
-          host.broadcast({ type: 'run', sessionId, runId: null, status: 'idle' })
+          host.broadcastRun(sessionId, null, 'idle')
           try { host.onRunSettled(sessionId, runId, stopReason, finalText || errorText || '') } catch {}
           try { await host.runStopHooks(sessionId, { stopReason, finalText: finalText || '', error: errorText || '' }) } catch {}
           // 队列推进：硬停（queueHold）或宿主停机时不自动推进
@@ -328,38 +338,58 @@ export class RunLoop {
     return Math.max(4000, Math.floor(cw * 0.8) - outReserve - toolTokens)
   }
 
-  /** 入口规范化 tool_call id：provider 复用 call_0 等重复 id 时重映射，保证内部唯一 */
+  /** 入口规范化 tool_call id：字符集标准化（[a-zA-Z0-9_-] ≤64）且相对会话内全部历史调用/响应唯一，同步 responses_items */
   private normalizeCallIds(sessionId: string, message: any) {
-    const tcs = message?.tool_calls
-    if (!Array.isArray(tcs) || !tcs.length) return
-    const used = new Set<string>(this.host.projection(sessionId).toolCalls.keys())
-    const map = new Map<string, string>()
-    message.tool_calls = tcs.map((tc: any) => {
-      const original = typeof tc?.id === 'string' ? tc.id : ''
-      let id = original
-      if (!id || used.has(id)) id = newId('c')
-      used.add(id)
-      if (original && original !== id) map.set(original, id)
-      return { ...tc, id }
-    })
-    if (map.size && Array.isArray(message.responses_items)) {
-      message.responses_items = message.responses_items.map((it: any) =>
-        it && it.type === 'function_call' && map.has(it.call_id) ? { ...it, call_id: map.get(it.call_id) } : it)
+    const proj = this.host.projection(sessionId)
+    const used = new Set<string>(proj.toolCalls.keys())
+    for (const e of proj.events) {
+      if (e.t !== 'llm.response') continue
+      const tcs = (e.payload as any)?.raw?.tool_calls
+      if (!Array.isArray(tcs)) continue
+      for (const tc of tcs) {
+        if (tc?.id) {
+          const s = String(tc.id)
+          used.add(s)
+          used.add(sanitizeToolCallId(s))
+        }
+      }
     }
+    normalizeMessageToolCallIds(message, used)
+  }
+
+  synthesizeCallResults(sessionId: string, callIds: string[], outcome: 'aborted' | 'indeterminate', detail: string, runId: string | null = null) {
+    const host = this.host
+    if (host.closed || !host.store.getSession(sessionId) || !callIds.length) return
+    const proj = host.projection(sessionId)
+    const finished = new Set<string>()
+    for (const e of proj.events) if (e.t === 'tool.finished') finished.add(String((e.payload as any).callId))
+    const projectId = host.runtime(sessionId).header.projectId
+    const events: NewEvent[] = []
+    const seen = new Set<string>()
+    for (const rawId of callIds) {
+      const callId = String(rawId ?? '')
+      if (!callId || finished.has(callId) || seen.has(callId)) continue
+      seen.add(callId)
+      events.push({ t: 'tool.finished', projectId, sessionId, runId, payload: { callId, outcome, error: detail } })
+    }
+    if (events.length) host.commit(events)
   }
 
   synthesizeUnfinished(sessionId: string, runId: string, outcome: 'aborted' | 'indeterminate', detail?: string) {
     const host = this.host
     const proj = host.projection(sessionId)
-    const events: NewEvent[] = []
+    const callIds: string[] = []
     for (const [, tc] of proj.toolCalls) {
       if (tc.finishedSeq === undefined && proj.events.some((e) => e.runId === runId && e.t === 'tool.started' && (e.payload as any).callId === tc.callId)) {
-        events.push({
-          t: 'tool.finished', projectId: proj.events[0]?.projectId ?? '', sessionId, runId,
-          payload: { callId: tc.callId, outcome, error: detail ?? (outcome === 'aborted' ? '执行被中断' : '结果未知') },
-        })
+        callIds.push(tc.callId)
       }
     }
-    if (events.length) host.commit(events)
+    // llm.response 已落盘但尚未 tool.started 就崩溃/中断的调用同样补终态
+    for (const e of proj.events) {
+      if (e.runId !== runId || e.t !== 'llm.response') continue
+      const tcs = (e.payload as any)?.raw?.tool_calls
+      if (Array.isArray(tcs)) for (const tc of tcs) if (tc?.id) callIds.push(String(tc.id))
+    }
+    this.synthesizeCallResults(sessionId, callIds, outcome, detail ?? (outcome === 'aborted' ? '执行被中断' : '结果未知'), runId)
   }
 }

@@ -23,7 +23,11 @@ export class Config {
     return this.cached('settings', () => Settings.parse(this.store.kvGet('settings', DEFAULT_SETTINGS)))
   }
   saveSettings(s: Settings) {
-    this.store.kvSet('settings', Settings.parse(s))
+    const normalized: Settings = {
+      ...s,
+      approval: { ...s.approval, timeoutSec: 0, onTimeout: 'wait', reviewMode: s.approval?.reviewMode === 'model' ? 'model' : 'rule' },
+    }
+    this.store.kvSet('settings', Settings.parse(normalized))
     this.cache.delete('settings')
   }
 

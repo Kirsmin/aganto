@@ -42,7 +42,7 @@ function setup() {
     },
   ])
   host.config.saveProfiles([{ id: 'default', name: '默认', systemPrompt: 'sys', tools: ['subagent'], providerId: 'mock2', injectAgentsMd: false, params: { temperature: 0.7 } }])
-  host.store.putProject({ id: 'p1', path: ws, name: 'w', permission: 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: ws, name: 'w', permission: 'managed', createdAt: Date.now() })
   host.store.putSession({
     id: 's1', projectId: 'p1', cwd: ws, parentSession: null, origin: 'user', delegationDepth: 0,
     isSeeded: false, profileId: 'default', name: '', branchId: 'main', createdAt: Date.now(),

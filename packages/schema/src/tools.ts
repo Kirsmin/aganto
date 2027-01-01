@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { TodoWriteParams } from './todo.js'
+import { PermissionMode } from './config.js'
 
 export const QuestionOptionSchema = z.object({
   label: z.string().min(1),
@@ -133,6 +134,10 @@ export const ToolParams = {
   }),
   ask_user_question: z.object({
     questions: QuestionListSchema,
+  }),
+  request_permission: z.object({
+    mode: PermissionMode,
+    reason: z.string().max(1000).optional(),
   }),
 } as const
 

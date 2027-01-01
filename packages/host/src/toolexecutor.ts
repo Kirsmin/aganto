@@ -1,10 +1,13 @@
 // ToolExecutor：硬执行策略（计划模式封锁等）→ 权限审批门 → 分批并行/独占执行 + 工具上下文构造。
 import * as path from 'node:path'
 import * as fs from 'node:fs'
-import { newId, GIT_READONLY_OPS, type NewEvent, type JournalEntry, type PlanItem, type TodoItem } from '@aganto/schema'
-import { analyzeBashReadOnly, type ToolContext, type FileOpMeta, type ToolResultValue } from '@aganto/tools'
+import { newId, GIT_READONLY_OPS, type NewEvent, type JournalEntry, type PlanItem, type TodoItem, type PermissionMode } from '@aganto/schema'
+import {
+  analyzeBashReadOnly, containsSudoCommand, buildBashSpawnPlan, stopSystemdUnit,
+  type ToolContext, type FileOpMeta, type ToolResultValue, type BashSandboxSpec,
+} from '@aganto/tools'
 import { scanIntent, resultEntries } from './fsjournal.js'
-import { evaluatePlan, memoryCovers, memoryKeysOf, resolveRealPath, sessionRulesCover } from './gate.js'
+import { evaluatePlan, evaluateCapability, memoryCovers, memoryKeysOf, resolveRealPath, sessionRulesCover, modifiedPlanWithinBounds } from './gate.js'
 import { diffText, type Host, type ActiveRun, type Job } from './host.js'
 import { readProcStat } from './jobs.js'
 import { takeWorkspaceSnapshot, snapshotJournalEntries, type SnapStamp } from './wssnapshot.js'
@@ -28,14 +31,22 @@ export function batchItems<T>(items: T[], cap: number, safe: (a: T, b: T) => boo
   return batches
 }
 
-export class ToolExecutor {
-  policyRescuePending = new Map<string, PlanItem[]>()
+function cleanSudoJobEnv(): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue
+    if (k === 'BASH_ENV' || k === 'ENV' || k === 'SHELLOPTS' || k === 'BASHOPTS' || k === 'BASH_XTRACEFD') continue
+    out[k] = v
+  }
+  return out
+}
 
+export class ToolExecutor {
   constructor(private host: Host) {}
 
   makeToolContext(
     sessionId: string, signal: AbortSignal, deadlineMs: number, metaSink: FileOpMeta[],
-    opts: { callId?: string } = {},
+    opts: { callId?: string; planId?: string; bashSandbox?: BashSandboxSpec; sudoPassword?: string } = {},
   ): ToolContext {
     const host = this.host
     const rt = host.runtime(sessionId)
@@ -44,6 +55,9 @@ export class ToolExecutor {
       sessionId, callId: opts.callId, projectId: rt.header.projectId, cwd: rt.header.cwd,
       workspaceRoot,
       signal, deadlineMs,
+      ...(opts.bashSandbox ? { bashSandbox: opts.bashSandbox } : {}),
+      ...(opts.sudoPassword ? { sudoPassword: opts.sudoPassword } : {}),
+      ...(host.sudoBinary ? { sudoBinary: host.sudoBinary } : {}),
       enabledTools: host.hostTools(sessionId).map((t) => t.name),
       services: {
         fs: {
@@ -77,14 +91,27 @@ export class ToolExecutor {
           retire: (agentKey, reason) => host.agentRetire(sessionId, agentKey, reason),
         },
         jobs: {
-          start: async (command, cwd, timeoutSec) => {
+          start: async (command, cwd, timeoutSec, jobOpts) => {
             if (host.jobs.size >= JOB_MAX) {
               const oldestDone = [...host.jobs.entries()].find(([, j]) => j.done)
               if (oldestDone) host.jobs.delete(oldestDone[0])
               else throw new Error(`后台任务数已达上限 ${JOB_MAX}，请先 job_kill 旧任务`)
             }
+            const plan = await buildBashSpawnPlan({
+              command, cwd,
+              ...(jobOpts?.sandbox ? { sandbox: jobOpts.sandbox } : {}),
+              ...(jobOpts?.sudoPassword ? { sudoPassword: jobOpts.sudoPassword } : {}),
+              ...(jobOpts?.sudoBinary || host.sudoBinary ? { sudoBinary: jobOpts?.sudoBinary || host.sudoBinary } : {}),
+            })
+            if (!plan.ok) throw new Error(plan.error)
             const jobId = newId('job')
-            const proc = Bun.spawn(['bash', '-c', command], { cwd, stdout: 'pipe', stderr: 'pipe', detached: true } as any)
+            const proc = Bun.spawn(plan.argv, {
+              cwd, stdin: plan.stdinData !== undefined ? 'pipe' : 'ignore', stdout: 'pipe', stderr: 'pipe', detached: true,
+              ...(plan.stdinData !== undefined ? { env: cleanSudoJobEnv() } : {}),
+            } as any)
+            if (plan.stdinData !== undefined) {
+              try { (proc.stdin as any).write(plan.stdinData); await (proc.stdin as any).end() } catch { /* ignore */ }
+            }
             const startedAt = Date.now()
             const stat = readProcStat(proc.pid)
             const pgid = stat?.pgid ?? proc.pid
@@ -92,6 +119,9 @@ export class ToolExecutor {
             const job: Job = {
               jobId, projectId: rt.header.projectId, command, cwd, sessionId, buf: '', base: 0, done: false, exitCode: null,
               proc, timer: null, startedAt, pid: proc.pid, pgid, startTicks, status: 'running',
+              ...(plan.unit ? { unit: plan.unit } : {}),
+              ...(plan.scope ? { scope: plan.scope } : {}),
+              ...(plan.systemctl ? { systemctl: plan.systemctl } : {}),
             }
             host.jobs.set(jobId, job)
             try {
@@ -123,6 +153,7 @@ export class ToolExecutor {
             if (timeoutSec > 0) {
               job.timer = setTimeout(() => {
                 job.status = 'timeout'
+                if (job.unit && job.scope) stopSystemdUnit(job.unit, job.scope, job.systemctl)
                 try { process.kill(-(pgid || proc.pid), 'SIGKILL') } catch { try { proc.kill() } catch {} }
               }, timeoutSec * 1000)
             }
@@ -153,6 +184,7 @@ export class ToolExecutor {
         interaction: {
           presentPlan: (plan, sig) => host.presentPlanInteractive(sessionId, opts.callId ?? '', plan, sig),
           askQuestion: (questions, sig) => host.askQuestionInteractive(sessionId, opts.callId ?? '', questions, sig),
+          requestPermission: (mode, reason, sig) => host.requestPermissionInteractive(sessionId, opts.callId ?? '', opts.planId ?? '', mode, reason, sig),
         },
         getTodos: () => host.projection(sessionId).todos,
       },
@@ -200,8 +232,17 @@ export class ToolExecutor {
     const rt = host.runtime(sessionId)
     const planOn = host.planModeEffective(sessionId)
 
+    if (item.tool === 'request_permission') {
+      if (!host.interactive) return { kind: 'deny', reason: '非交互模式不支持提权弹窗' }
+      return { kind: 'exec' }
+    }
+    if (item.tool === 'Bash' && containsSudoCommand(String(item.argv?.command ?? ''))) {
+      if (!host.interactive) return { kind: 'deny', reason: '非交互模式不支持 sudo 密码审核，命令未执行' }
+      if (planOn) return { kind: 'deny', reason: '计划模式禁止执行 sudo 命令；请使用只读命令调研并通过 present_plan 呈递计划，获批后再执行' }
+    }
+
     if (item.tool === 'present_plan' && !planOn) {
-      return { kind: 'deny', reason: 'present_plan 仅在计划模式开启时可用。计划模式未开启（或已在计划获批后退出），请直接回复或执行当前任务。' }
+      return { kind: 'deny', reason: 'present_plan 仅在计划模式开启时可用。若计划已批准，请直接执行已批准的计划，无需重复呈递。' }
     }
     if (item.tool === 'ask_user_question') {
       if (!host.interactive || rt.header.parentSession) {
@@ -298,203 +339,264 @@ export class ToolExecutor {
     const workspaceRoots = roots.slice(1)
     const rules = host.config.settings.sensitiveRules
 
-    // 按当前实时策略把本轮调用切成连续段：策略拒绝段交互主会话先给 3 秒挽回窗口（超时拒绝后继续后续段）；
-    // 普通执行段过权限审批门（只读命令分析已在 PlanItem.readOnlyCmd 标记）。批准后下一段即时读取新 planMode 与权限档位。
+    // 严格按模型给定顺序推进：硬拒绝段直接返回错误（不弹 3 秒挽回审批）；sudo 项逐个走密码弹窗；
+    // 其余项先过能力层，再过敏感规则门（规则模式人审 / 审核模式模型裁决，转人工后无限挂起）。
+    const evalGate = (arr: PlanItem[], mode?: PermissionMode) =>
+      evaluatePlan({ items: arr, mode: mode ?? host.sessionPermission(sessionId), rules, projectPath, workspaceRoots })
+    const capabilityOf = (it: PlanItem) =>
+      evaluateCapability({ item: it, mode: host.sessionPermission(sessionId), projectPath, workspaceRoots, cwd: rt.header.cwd })
+    const classify = (it: PlanItem): { type: 'deny' | 'sudo' | 'normal'; reason: string } => {
+      const pol = this.policyFor(sessionId, it)
+      if (pol.kind === 'deny') return { type: 'deny', reason: pol.reason }
+      if (it.tool === 'Bash' && containsSudoCommand(String(it.argv?.command ?? ''))) return { type: 'sudo', reason: '' }
+      const cap = capabilityOf(it)
+      if (cap.kind === 'deny') return { type: 'deny', reason: cap.reason }
+      return { type: 'normal', reason: '' }
+    }
+
     let i = 0
     while (i < items.length) {
       if (active.soft || active.abort.signal.aborted) {
         this.synthesizeAborted(sessionId, runId, items.slice(i), active.soft ? '软中断：未执行' : '中断：未执行')
         return
       }
-      const mode = host.sessionPermission(sessionId)
-      const pol0 = this.policyFor(sessionId, items[i])
-      if (pol0.kind === 'deny') {
+      const cls = classify(items[i])
+
+      if (cls.type === 'deny') {
         let j = i
-        const reasons: string[] = []
+        const entries: Array<{ item: PlanItem; reason: string }> = []
         while (j < items.length) {
-          const p = this.policyFor(sessionId, items[j])
-          if (p.kind !== 'deny') break
-          reasons.push(p.reason)
+          const c = classify(items[j])
+          if (c.type !== 'deny') break
+          entries.push({ item: items[j], reason: c.reason })
           j++
         }
-        const denyRun = items.slice(i, j)
-        let k = 0
-        while (k < denyRun.length) {
-          const rescuable = this.canPolicyRescue(sessionId, denyRun[k])
-          let m = k + 1
-          while (m < denyRun.length && this.canPolicyRescue(sessionId, denyRun[m]) === rescuable) m++
-          const sub = denyRun.slice(k, m)
-          if (!rescuable) {
-            this.denyItems(sessionId, runId, sub.map((item, idx) => ({ item, reason: reasons[k + idx] })))
-          } else {
-            const goOn = await this.runPolicyRescue(sessionId, runId, planId, sub, active, reasons.slice(k, m))
-            if (!goOn) return
-          }
-          k = m
-        }
+        this.denyItems(sessionId, runId, entries)
         i = j
         continue
       }
 
-      let j = i
-      while (j < items.length && this.policyFor(sessionId, items[j]).kind === 'exec') j++
-      const originalSeg = items.slice(i, j)
+      if (cls.type === 'sudo') {
+        const state = await this.runOneSudo(sessionId, runId, planId, items[i], items.slice(i), active)
+        if (state === 'stop') return
+        i++
+        continue
+      }
 
-      const segEval = evaluatePlan({ items: originalSeg, mode, rules, projectPath, workspaceRoots })
-      if (!segEval.blocked.length) {
-        await this.execItems(sessionId, runId, originalSeg, active, null)
+      // normal：连续免审段合并执行
+      if (!evalGate([items[i]]).blocked.length) {
+        let j = i + 1
+        while (j < items.length && classify(items[j]).type === 'normal' && !evalGate([items[j]]).blocked.length) j++
+        await this.execItems(sessionId, runId, items.slice(i, j), active, [], undefined, planId)
         i = j
         continue
       }
 
-      const blockedIds = new Set(segEval.blocked.map((b) => b.callId))
+      // 连续需审核段（一个 barrier）
+      let j = i + 1
+      while (j < items.length && classify(items[j]).type === 'normal' && evalGate([items[j]]).blocked.length) j++
+      const segItems = items.slice(i, j)
+      const reasons = evalGate(segItems).reasons
 
-      // 严格按模型给的调用顺序推进：连续免审段整体执行；遇阻塞段先审批（作为 barrier）
-      let k = 0
-      while (k < originalSeg.length) {
-        if (active.soft || active.abort.signal.aborted) {
-          this.synthesizeAborted(sessionId, runId, items.slice(i + k), active.soft ? '软中断：未执行' : '中断：未执行')
+      const sessionCovered = sessionRulesCover(host.sessionApprovalRules.get(sessionId) ?? [], segItems)
+      if (sessionCovered || memoryCovers(host.store, projectId, segItems)) {
+        if (!sessionCovered) for (const b of segItems) host.store.memoryConsume(projectId, b.tool, memoryKeysOf(b))
+        const approvalId = newId('ap')
+        const pair: NewEvent[] = [
+          { t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: segItems.map((b) => b.callId), kind: 'tool' } },
+          { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', by: 'memory' } },
+        ]
+        await this.execItems(sessionId, runId, segItems, active, pair, undefined, planId)
+        i = j
+        continue
+      }
+
+      const approvalId = newId('ap')
+      let modelNote: string | undefined
+      if (host.config.settings.approval.reviewMode === 'model') {
+        const mr = await this.reviewSegmentByModel(sessionId, runId, planId, approvalId, segItems, reasons, active)
+        if (mr.kind === 'abort') {
+          this.synthesizeAborted(sessionId, runId, items.slice(i), active.soft ? '软中断：未执行' : '中断：未执行')
           return
         }
-        const curMode = host.sessionPermission(sessionId)
-        if (!blockedIds.has(originalSeg[k].callId) && evaluatePlan({ items: [originalSeg[k]], mode: curMode, rules, projectPath, workspaceRoots }).blocked.length === 0) {
-          let m = k
-          while (m < originalSeg.length && !blockedIds.has(originalSeg[m].callId)
-            && evaluatePlan({ items: [originalSeg[m]], mode: host.sessionPermission(sessionId), rules, projectPath, workspaceRoots }).blocked.length === 0) m++
-          await this.execItems(sessionId, runId, originalSeg.slice(k, m), active, null)
-          k = m
+        if (mr.kind === 'reject') {
+          this.synthesizeAborted(sessionId, runId, items.slice(i), mr.message)
+          return
+        }
+        if (mr.kind === 'approve') {
+          await this.execItems(sessionId, runId, mr.items, active, mr.events, undefined, planId)
+          i = j
           continue
         }
-        let m = k
-        while (m < originalSeg.length && blockedIds.has(originalSeg[m].callId)) m++
-        const segItems = originalSeg.slice(k, m)
-        let segPending = segItems
-        let segApprovalId = newId('ap')
-        let segDecided: NewEvent | null = null
-
-        const sessionCovered = sessionRulesCover(host.sessionApprovalRules.get(sessionId) ?? [], segItems)
-        if (sessionCovered || memoryCovers(host.store, projectId, segItems)) {
-          if (!sessionCovered) {
-            for (const b of segItems) host.store.memoryConsume(projectId, b.tool, memoryKeysOf(b))
-          }
-          const g = evaluatePlan({ items: segItems, mode: curMode, rules, projectPath, workspaceRoots })
-          host.commit([{ t: 'approval.requested', ...base, payload: { approvalId: segApprovalId, planId, reasons: g.reasons, callIds: segItems.map((b) => b.callId) } }])
-          segDecided = { t: 'approval.decided', ...base, payload: { approvalId: segApprovalId, decision: 'approve', by: 'memory' } }
-        } else {
-          let pendingReasons = evaluatePlan({ items: segPending, mode: curMode, rules, projectPath, workspaceRoots }).reasons
-          let approved = false
-          for (let round = 0; round < 4; round++) {
-            host.commit([{ t: 'approval.requested', ...base, payload: { approvalId: segApprovalId, planId, reasons: pendingReasons, callIds: segPending.map((b) => b.callId) } }])
-            active.status = 'waiting-approval'
-            host.broadcast({ type: 'run', sessionId, runId, status: 'waiting-approval' })
-            const decision = await host.waitApproval(sessionId, segApprovalId, segPending, pendingReasons, active)
-            active.status = 'running'
-            host.broadcast({ type: 'run', sessionId, runId, status: 'running' })
-
-            if (active.soft || active.abort.signal.aborted) {
-              host.commit([{ t: 'approval.decided', ...base, payload: { approvalId: segApprovalId, decision: 'reject', by: 'user' } }])
-              this.synthesizeAborted(sessionId, runId, items.slice(i + k), active.soft ? '软中断：未执行' : '中断：未执行')
-              return
-            }
-            if (decision.decision === 'reject') {
-              host.commit([{
-                t: 'approval.decided', ...base,
-                payload: { approvalId: segApprovalId, decision: 'reject', by: decision.by, ...(decision.feedback ? { feedback: decision.feedback } : {}) },
-              }])
-              const msg = decision.feedback
-                ? `用户拒绝了该操作，并给出反馈：${decision.feedback}\n请根据用户反馈调整方案或询问用户，不要原样重试被拒绝的调用。`
-                : '用户拒绝了该操作。请调整方案或询问用户。'
-              this.synthesizeAborted(sessionId, runId, items.slice(i + k), msg)
-              return
-            }
-
-            if (decision.modifiedPlan && decision.by !== 'user') {
-              const re = await this.recomputeModifiedPlan(sessionId, segPending, decision.modifiedPlan, active, deadlineMs)
-              if (!re.ok) {
-                host.commit([{ t: 'approval.decided', ...base, payload: { approvalId: segApprovalId, decision: 'reject', by: decision.by } }])
-                segApprovalId = newId('ap')
-                pendingReasons = [...pendingReasons, `审核模型修改计划无效（${re.error}），转人审`]
-                continue
-              }
-              const g2 = evaluatePlan({ items: re.items, mode: host.sessionPermission(sessionId), rules, projectPath, workspaceRoots })
-              if (g2.blocked.length) {
-                host.commit([{ t: 'approval.decided', ...base, payload: { approvalId: segApprovalId, decision: 'reject', by: decision.by } }])
-                segPending = re.items
-                segApprovalId = newId('ap')
-                pendingReasons = g2.reasons.map((r) => `审核修改后仍需确认：${r}`)
-                continue
-              }
-              host.commit([{ t: 'approval.decided', ...base, payload: { approvalId: segApprovalId, decision: 'approve', modifiedPlan: re.items, by: decision.by } }])
-              segDecided = null
-              segPending = re.items
-              approved = true
-              break
-            }
-
-            segDecided = { t: 'approval.decided', ...base, payload: { approvalId: segApprovalId, decision: 'approve', modifiedPlan: decision.modifiedPlan, by: decision.by, ...(decision.feedback ? { feedback: decision.feedback } : {}) } }
-            approved = true
-            break
-          }
-          if (!approved) {
-            this.synthesizeAborted(sessionId, runId, items.slice(i + k), '审批未完成，未执行')
-            return
-          }
-        }
-
-        const keptIds = new Set(segPending.map((b) => b.callId))
-        const dropped = segItems.filter((b) => !keptIds.has(b.callId))
-        if (dropped.length) this.synthesizeAborted(sessionId, runId, dropped, '审核模型移除该调用，未执行')
-        if (segPending.length) {
-          await this.execItems(sessionId, runId, segPending, active, segDecided)
-        } else if (segDecided) {
-          host.commit([segDecided])
-        }
-        k = m
+        modelNote = mr.note
       }
+
+      // 人工确认：无任何超时，waitApproval 的 finish 负责落唯一 approval.decided
+      const pendingReasons = [...new Set([...reasons, ...(modelNote ? [modelNote] : [])])]
+      host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons: pendingReasons, callIds: segItems.map((b) => b.callId), kind: 'tool' } }])
+      active.status = 'waiting-approval'
+      host.broadcastRun(sessionId, runId, 'waiting-approval')
+      const decision = await host.waitApproval(sessionId, approvalId, segItems, pendingReasons, active, { kind: 'tool' })
+
+      if (active.soft || active.abort.signal.aborted) {
+        this.synthesizeAborted(sessionId, runId, items.slice(i), active.soft ? '软中断：未执行' : '中断：未执行')
+        return
+      }
+      if (decision.decision === 'reject') {
+        const msg = decision.feedback
+          ? `用户拒绝了该操作，并给出反馈：${decision.feedback}\n请根据用户反馈调整方案或询问用户，不要原样重试被拒绝的调用。`
+          : '用户拒绝了该操作。请调整方案或询问用户。'
+        this.synthesizeAborted(sessionId, runId, items.slice(i), msg)
+        return
+      }
+      await this.execItems(sessionId, runId, segItems, active, [], undefined, planId)
       i = j
     }
   }
 
-  private canPolicyRescue(sessionId: string, item: PlanItem): boolean {
-    const host = this.host
-    const rt = host.runtime(sessionId)
-    return host.interactive && !rt.header.parentSession && host.rejectGraceMs > 0 && item.tool !== 'present_plan'
-  }
-
-  /** 策略硬拒绝段的 3 秒挽回窗口：人显式同意则直接执行这一段并继续后续段；倒计时结束/人拒绝则拒绝该段并继续后续段。 */
-  private async runPolicyRescue(sessionId: string, runId: string, planId: string, segItems: PlanItem[], active: ActiveRun, reasons: string[]): Promise<boolean> {
+  /** 单个 sudo 命令：专属密码弹窗无限挂起；验证通过后才把一次性密码放入内存 map 供该调用消费 */
+  private async runOneSudo(sessionId: string, runId: string, planId: string, it: PlanItem, remaining: PlanItem[], active: ActiveRun): Promise<'continue' | 'stop'> {
     const host = this.host
     const rt = host.runtime(sessionId)
     const base = { projectId: rt.header.projectId, sessionId, runId }
     const approvalId = newId('ap')
-    this.policyRescuePending.set(approvalId, segItems)
-    host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: segItems.map((b) => b.callId) } }])
+    const reasons = ['sudo 命令需要用户审核并验证系统密码']
+    host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: [it.callId], kind: 'sudo' } }])
     active.status = 'waiting-approval'
-    host.broadcast({ type: 'run', sessionId, runId, status: 'waiting-approval' })
-    try {
-      const decision = await host.waitApproval(sessionId, approvalId, segItems, reasons, active, { autoRejectMs: host.rejectGraceMs })
-      active.status = 'running'
-      host.broadcast({ type: 'run', sessionId, runId, status: 'running' })
+    host.broadcastRun(sessionId, runId, 'waiting-approval')
+    const d = await host.waitApproval(sessionId, approvalId, [it], reasons, active, { kind: 'sudo' })
 
-      if (active.soft || active.abort.signal.aborted) {
-        host.commit([{ t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: 'user' } }])
-        this.synthesizeAborted(sessionId, runId, segItems, active.soft ? '软中断：未执行' : '中断：未执行')
-        return false
-      }
-      if (decision.decision === 'approve') {
-        const decidedEv: NewEvent = { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', by: decision.by, ...(decision.feedback ? { feedback: decision.feedback } : {}) } }
-        await this.execItems(sessionId, runId, segItems, active, decidedEv)
-        return true
-      }
-      host.commit([{
-        t: 'approval.decided', ...base,
-        payload: { approvalId, decision: 'reject', by: decision.by, ...(decision.feedback ? { feedback: decision.feedback } : {}) },
-      }])
-      this.denyItems(sessionId, runId, segItems.map((item, idx) => ({ item, reason: reasons[idx] || '权限策略拒绝' })))
-      return true
-    } finally {
-      this.policyRescuePending.delete(approvalId)
+    if (active.soft || active.abort.signal.aborted) {
+      this.synthesizeAborted(sessionId, runId, remaining, active.soft ? '软中断：未执行' : '中断：未执行')
+      return 'stop'
     }
+    if (d.decision !== 'approve' || !d.sudoPassword) {
+      const msg = d.feedback ? `用户未批准 sudo 执行：${d.feedback}` : '用户拒绝了 sudo 命令，未执行。'
+      this.synthesizeAborted(sessionId, runId, remaining, msg)
+      return 'stop'
+    }
+    const secrets = new Map<string, string>([[it.callId, d.sudoPassword]])
+    try {
+      await this.execItems(sessionId, runId, [it], active, [], secrets, planId)
+    } finally {
+      secrets.clear()
+    }
+    if (active.soft || active.abort.signal.aborted) {
+      this.synthesizeAborted(sessionId, runId, remaining.slice(1), active.soft ? '软中断：未执行' : '中断：未执行')
+      return 'stop'
+    }
+    return 'continue'
+  }
+
+  /** 审核模式：模型 approve / reject / escalate；escalate 或任何失败转人工（不在模型失败时自动拒绝审批） */
+  private async reviewSegmentByModel(
+    sessionId: string, runId: string, planId: string, approvalId: string, segItems: PlanItem[], reasons: string[], active: ActiveRun,
+  ): Promise<
+    | { kind: 'approve'; items: PlanItem[]; events: NewEvent[] }
+    | { kind: 'reject'; message: string }
+    | { kind: 'human'; note?: string }
+    | { kind: 'abort' }
+  > {
+    const host = this.host
+    const rt = host.runtime(sessionId)
+    const providerId = host.config.settings.approval.reviewerProviderId || ''
+    if (!providerId) return { kind: 'human' }
+
+    const compactItems = segItems.map((it) => ({ tool: it.tool, argv: it.argv, resourceKeys: it.resourceKeys, readonly: it.readonly, destructive: it.destructive, preview: it.preview?.slice(0, 2000) }))
+    const itemsJson = JSON.stringify(compactItems, null, 2).slice(0, 80_000)
+    const prompt =
+      `你是操作审核员。根据操作风险决定 approve（安全且符合当前模式）、reject（明显有害/不应执行）或 escalate（影响不明、需用户本人判断）。\n` +
+      `只输出 JSON：{"decision":"approve"|"reject"|"escalate","feedback":"可选说明","modifiedPlan":可选（仅限不扩大原资源范围的同 callId argv 修订）}\n` +
+      `当前模式：${host.sessionPermission(sessionId)}；工作目录：${rt.header.cwd}\n触发原因：\n${reasons.join('\n')}\n待审操作(JSON)：\n${itemsJson}`
+
+    let onAbort: (() => void) | null = null
+    const abortP = new Promise<'abort'>((resolve) => {
+      if (active.abort.signal.aborted || active.soft) resolve('abort')
+      else { onAbort = () => resolve('abort'); active.abort.signal.addEventListener('abort', onAbort, { once: true }) }
+    })
+    let result: { kind: 'ok'; text: string } | { kind: 'err'; error: string } | { kind: 'abort' }
+    try {
+      result = await Promise.race([
+        host.reviewerFn(providerId, prompt)
+          .then((text) => ({ kind: 'ok' as const, text }))
+          .catch((e: any) => ({ kind: 'err' as const, error: String(e?.message ?? e).slice(0, 300) })),
+        abortP.then(() => ({ kind: 'abort' as const })),
+      ])
+    } finally {
+      if (onAbort) active.abort.signal.removeEventListener('abort', onAbort)
+    }
+
+    if (result.kind === 'abort' || active.soft || active.abort.signal.aborted) return { kind: 'abort' }
+
+    const base = { projectId: rt.header.projectId, sessionId, runId }
+    const emitFailed = (error: string) => {
+      try { host.commit([{ t: 'approval.reviewer_failed', ...base, payload: { approvalId, error } }]) } catch { /* ignore */ }
+    }
+
+    if (result.kind === 'err') {
+      emitFailed(`审核模型请求失败，转人工确认：${result.error}`)
+      return { kind: 'human', note: `审核模型暂不可用（${result.error.slice(0, 120)}），请人工确认` }
+    }
+
+    let j: any = null
+    try {
+      const m = result.text.match(/\{[\s\S]*\}/)
+      j = m ? JSON.parse(m[0]) : null
+    } catch { j = null }
+
+    if (j?.decision === 'reject') {
+      const feedbackText = String(j.feedback || '').trim().slice(0, 1000)
+      host.commit([
+        { t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: segItems.map((b) => b.callId), kind: 'tool' } },
+        { t: 'approval.decided', ...base, payload: { approvalId, decision: 'reject', by: 'reviewer', ...(feedbackText ? { feedback: feedbackText } : {}) } },
+      ])
+      return {
+        kind: 'reject',
+        message: feedbackText
+          ? `审核模型拒绝了该操作，理由：${feedbackText}\n请调整方案或询问用户，不要原样重试。`
+          : '审核模型拒绝了该操作。请调整方案或询问用户。',
+      }
+    }
+
+    if (j?.decision === 'approve') {
+      let runItems = segItems
+      let modified = false
+      if (Array.isArray(j.modifiedPlan) && j.modifiedPlan.length) {
+        if (!modifiedPlanWithinBounds(segItems, j.modifiedPlan)) {
+          emitFailed('审核模型修改计划扩大资源键集合，转人工确认')
+          return { kind: 'human', note: '审核模型修改计划超出原范围，请人工确认' }
+        }
+        const deadlineMs = host.config.settings.tool.deadlineSec * 1000
+        const re = await this.recomputeModifiedPlan(sessionId, segItems, j.modifiedPlan, active, deadlineMs)
+        if (!re.ok || !modifiedPlanWithinBounds(segItems, re.items)) {
+          emitFailed(`审核模型修改计划无效（${re.ok ? '资源键越界' : re.error}），转人工确认`)
+          return { kind: 'human', note: '审核模型修改计划无效，请人工确认' }
+        }
+        // 能力层/计划策略/不引入 sudo 校验：审核模型不能借改参绕过沙箱与模式边界
+        for (const it of re.items) {
+          const roots = host.workspaceRootsFor(sessionId)
+          const pol = this.policyFor(sessionId, it)
+          const cap = evaluateCapability({
+            item: it, mode: host.sessionPermission(sessionId), projectPath: roots[0], workspaceRoots: roots.slice(1), cwd: rt.header.cwd,
+          })
+          const hasSudo = it.tool === 'Bash' && containsSudoCommand(String(it.argv?.command ?? ''))
+          if (pol.kind !== 'exec' || cap.kind !== 'exec' || hasSudo) {
+            emitFailed('审核模型修改后的计划超出当前能力边界，转人工确认')
+            return { kind: 'human', note: '审核模型修改后的计划超出当前能力边界，请人工确认（可批准原操作或改申请提权）' }
+          }
+        }
+        runItems = re.items
+        modified = true
+      }
+      const events: NewEvent[] = [
+        { t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: segItems.map((b) => b.callId), kind: 'tool' } },
+        { t: 'approval.decided', ...base, payload: { approvalId, decision: 'approve', by: 'reviewer', ...(modified ? { modifiedPlan: runItems } : {}) } },
+      ]
+      return { kind: 'approve', items: runItems, events }
+    }
+
+    // escalate 或非标准 JSON：不执行、不拒绝，直接转人工确认
+    return { kind: 'human', ...(j?.decision === 'escalate' && j.feedback ? { note: `审核模型建议人工确认：${String(j.feedback).slice(0, 200)}` } : {}) }
   }
 
   private async recomputeModifiedPlan(sessionId: string, original: PlanItem[], modified: PlanItem[], active: ActiveRun, deadlineMs: number): Promise<{ ok: true; items: PlanItem[] } | { ok: false; error: string }> {
@@ -539,7 +641,7 @@ export class ToolExecutor {
 
   /** 并行安全：只读可并行；普通写资源键（真实路径）不相交可并行；Bash/TodoWrite/交互提问/计划呈递/插件写/unknown 独占；git 写独占仓库 */
   parallelSafe(a: PlanItem, b: PlanItem): boolean {
-    const exclTool = (i: PlanItem) => i.tool === 'Bash' || i.tool === 'TodoWrite' || i.tool === 'present_plan' || i.tool === 'ask_user_question'
+    const exclTool = (i: PlanItem) => i.tool === 'Bash' || i.tool === 'TodoWrite' || i.tool === 'present_plan' || i.tool === 'ask_user_question' || i.tool === 'request_permission'
     if (exclTool(a) || exclTool(b)) return false
     if (a.readonly && b.readonly) return true
     const exclusive = (i: PlanItem) => !this.host.builtin.has(i.tool) || i.resourceKeys.some((k) => k === 'unknown' || k.startsWith('cmd:'))
@@ -551,8 +653,21 @@ export class ToolExecutor {
     return locks(b).every((k) => !ka.has(k))
   }
 
-  /** 分批执行：批内并行、批间顺序；首个 tool.started 与 approval.decided、journal intent 同事务 */
-  async execItems(sessionId: string, runId: string, items: PlanItem[], active: ActiveRun, decidedEvent: NewEvent | null) {
+  private bashSandboxFor(sessionId: string, item: PlanItem, isSudo: boolean): BashSandboxSpec | undefined {
+    if (item.tool !== 'Bash' || isSudo) return undefined
+    const roots = this.host.workspaceRootsFor(sessionId)
+    if (this.host.planModeEffective(sessionId)) return { mode: 'readonly', roots }
+    const mode = this.host.sessionPermission(sessionId)
+    if (mode === 'readonly') return { mode: 'readonly', roots }
+    if (mode === 'workspace') return { mode: 'workspace', roots }
+    return undefined
+  }
+
+  /** 分批执行：批内并行、批间顺序；首个 tool.started 与授权审计事件、journal intent 同事务 */
+  async execItems(
+    sessionId: string, runId: string, items: PlanItem[], active: ActiveRun,
+    extraCommitEvents: NewEvent[] = [], sudoPasswords?: Map<string, string>, planId?: string,
+  ) {
     const host = this.host
     const rt = host.runtime(sessionId)
     const base = { projectId: rt.header.projectId, sessionId, runId }
@@ -561,16 +676,30 @@ export class ToolExecutor {
     const cap = Math.max(1, host.config.settings.tool.parallel)
     const wsRoot = host.workspaceRootsFor(sessionId)[0]
 
-    const batches = batchItems(items, cap, (a, b) => this.parallelSafe(a, b))
+    // 纵深防御：没有已验证密码授权记录的 sudo 命令绝不进入执行
+    const unauth: Array<{ item: PlanItem; reason: string }> = []
+    const workItems: PlanItem[] = []
+    for (const it of items) {
+      if (it.tool === 'Bash' && containsSudoCommand(String(it.argv?.command ?? '')) && !sudoPasswords?.has(it.callId)) {
+        unauth.push({ item: it, reason: 'sudo 命令未经用户密码弹窗授权，未执行' })
+      } else workItems.push(it)
+    }
+    if (unauth.length) this.denyItems(sessionId, runId, unauth)
+    if (!workItems.length) {
+      if (extraCommitEvents.length) host.commit(extraCommitEvents)
+      return
+    }
 
-    let first = true
+    const batches = batchItems(workItems, cap, (a, b) => this.parallelSafe(a, b))
+
     for (const batch of batches) {
       if (active.soft || active.abort.signal.aborted) {
-        if (decidedEvent) { host.commit([decidedEvent]); decidedEvent = null }
+        extraCommitEvents = []
         this.synthesizeAborted(sessionId, runId, batch, active.soft ? '软中断：未执行' : '中断：未执行')
         continue
       }
       const txEvents: NewEvent[] = []
+      if (extraCommitEvents.length) { txEvents.push(...extraCommitEvents); extraCommitEvents = [] }
       const txJournal: JournalEntry[] = []
       const sinks = new Map<string, FileOpMeta[]>()
       const txIds = new Map<string, string>()
@@ -585,10 +714,8 @@ export class ToolExecutor {
           t: 'tool.started', ...base,
           payload: { callId: item.callId, tool: item.tool, toolVersion: ht.version, argv: item.argv, resourceKeys: item.resourceKeys, readonly: item.readonly, destructive: item.destructive, intent: item.intent },
         }
-        if (first && decidedEvent) { txEvents.push(decidedEvent); decidedEvent = null }
         txEvents.push(startedEv)
         sinks.set(item.callId, [])
-        first = false
       }
       host.commit(txEvents, txJournal)
 
@@ -613,7 +740,7 @@ export class ToolExecutor {
         const timeoutPromise = new Promise<'timeout'>((resolve) => { resolveTimeout = () => resolve('timeout') })
 
         // 交互等待工具不设外层超时；Bash 外层兜底必须晚于自身 timeout（ms），防止提前杀成 indeterminate
-        const isWaitTool = item.tool === 'present_plan' || item.tool === 'ask_user_question'
+        const isWaitTool = item.tool === 'present_plan' || item.tool === 'ask_user_question' || item.tool === 'request_permission'
         let outerDeadlineMs = deadlineMs
         let ctxDeadlineMs = deadlineMs
         if (isWaitTool) {
@@ -626,7 +753,15 @@ export class ToolExecutor {
         const timer = outerDeadlineMs > 0
           ? setTimeout(() => { timedOut = true; ac.abort(); resolveTimeout?.() }, outerDeadlineMs)
           : null
-        const ctx = this.makeToolContext(sessionId, ac.signal, ctxDeadlineMs, metas, { callId: item.callId })
+        const sudoSecret = sudoPasswords?.get(item.callId)
+        sudoPasswords?.delete(item.callId) // 立即从 map 移除，仅留在本次 ctx 闭包中，用完即清
+        const bashSandbox = this.bashSandboxFor(sessionId, item, !!sudoSecret)
+        const ctx = this.makeToolContext(sessionId, ac.signal, ctxDeadlineMs, metas, {
+          callId: item.callId,
+          ...(planId ? { planId } : {}),
+          ...(bashSandbox ? { bashSandbox } : {}),
+          ...(sudoSecret ? { sudoPassword: sudoSecret } : {}),
+        })
         const t0 = Date.now()
         let outcome: 'ok' | 'error' | 'aborted' | 'indeterminate' = 'ok'
         let result: ToolResultValue['content'] | undefined
@@ -644,6 +779,25 @@ export class ToolExecutor {
             // 不执行
           } else if (ac.signal.aborted && !timedOut) throw new DOMException('aborted', 'AbortError')
           else {
+            // preToolUse hook 期间用户可能改了权限模式：执行前再核一次硬能力边界（sudo 密码已授权项按原命令执行）
+            if (!sudoSecret) {
+              const polNow = this.policyFor(sessionId, item)
+              const rootsNow = host.workspaceRootsFor(sessionId)
+              const capNow = evaluateCapability({
+                item, mode: host.sessionPermission(sessionId), projectPath: rootsNow[0], workspaceRoots: rootsNow.slice(1), cwd: rt.header.cwd,
+              })
+              if (polNow.kind !== 'exec' || capNow.kind !== 'exec') {
+                outcome = 'error'
+                error = truncateError(`当前权限模式已变更，禁止执行该操作（${polNow.kind !== 'exec' ? polNow.reason : capNow.kind === 'deny' ? capNow.reason : ''}）`)
+              } else {
+                const sbNow = this.bashSandboxFor(sessionId, item, false)
+                if (sbNow) ctx.bashSandbox = sbNow
+                else delete ctx.bashSandbox
+              }
+            }
+            if (outcome === 'error') {
+              // 已被上述能力复查拦截
+            } else {
             const execPromise: Promise<ToolResultValue> = (async () => {
               if (ht.def) return await ht.def.execute(item.argv, ctx)
               if (ht.mcp) {
@@ -680,6 +834,7 @@ export class ToolExecutor {
                 if (Array.isArray(value.todos)) todosSnapshot = value.todos
               }
             }
+            }
           }
         } catch (err: any) {
           if (timedOut && outerDeadlineMs > 0) { outcome = 'indeterminate'; error = truncateError(`工具超时 ${outerDeadlineMs}ms，已取消执行，结果未知`) }
@@ -687,6 +842,7 @@ export class ToolExecutor {
           else if (err?.indeterminate) { outcome = 'indeterminate'; error = truncateError(`结果未知：${err?.message ?? err}`) }
           else { outcome = 'error'; error = truncateError(String(err?.message ?? err)) }
         } finally {
+          ctx.sudoPassword = undefined
           if (timer) clearTimeout(timer)
           active.abort.signal.removeEventListener('abort', onOuterAbort)
         }

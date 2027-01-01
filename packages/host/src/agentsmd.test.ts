@@ -30,7 +30,7 @@ function setup() {
     id: 'default', name: '默认', systemPrompt: '系统提示词',
     tools: ['Read'], providerId: 'mock', injectAgentsMd: true, params: {},
   }])
-  host.store.putProject({ id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() } as Project)
+  host.store.putProject({ id: 'p1', path: workspace, name: 'ws', permission: 'managed', createdAt: Date.now() } as Project)
   const mkSession = (id: string): SessionHeader => ({
     id, projectId: 'p1', cwd: workspace, parentSession: null, origin: 'user',
     delegationDepth: 0, isSeeded: false, profileId: 'default', name: '', branchId: 'main', createdAt: Date.now(),

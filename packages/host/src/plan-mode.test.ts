@@ -14,7 +14,7 @@ afterEach(() => {
 })
 
 async function setup(opts: {
-  tools?: string[]; permission?: 'manual' | 'auto' | 'full'; profileId?: string; providerId?: string; injectAgentsMd?: boolean; interactive?: boolean
+  tools?: string[]; permission?: 'readonly' | 'workspace' | 'full' | 'managed'; profileId?: string; providerId?: string; injectAgentsMd?: boolean; interactive?: boolean
   handler?: (body: any) => any
 } = {}) {
   const dir = mkTmpDir('aganto-plan-test-')
@@ -38,7 +38,7 @@ async function setup(opts: {
     id: pid, name: pid, systemPrompt: 'sys', tools: opts.tools ?? ['Read', 'Write', 'Edit', 'Bash'],
     providerId: opts.providerId ?? 'mock', injectAgentsMd: opts.injectAgentsMd ?? false, params: {},
   }])
-  host.store.putProject({ id: 'p1', path: ws, name: 'ws', permission: opts.permission ?? 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: ws, name: 'ws', permission: opts.permission ?? 'managed', createdAt: Date.now() })
   host.store.putSession({
     id: 's1', projectId: 'p1', cwd: ws, parentSession: null, origin: 'user',
     delegationDepth: 0, isSeeded: false, profileId: pid, name: '', branchId: 'main', createdAt: Date.now(),
@@ -86,7 +86,7 @@ describe('执行器内置模式与 provider 回退', () => {
     await waitFor(runFinished, 10000)
     await waitFor(() => host.store.getSession('s1')!.name === '自动标题', 10000)
     const chatReq = mock.requests.find((b) => b.stream !== false)!
-    expect(toolNamesIn(chatReq)).toEqual(['Bash', 'Read', 'Edit', 'git'])
+    expect(toolNamesIn(chatReq)).toEqual(['Bash', 'Read', 'Edit', 'git', 'request_permission'])
     const sys = String(chatReq.messages.find((m: any) => m.role === 'system')?.content ?? '')
     expect(sys).not.toContain('SKILL_INDEX_MARKER_XYZ')
     expect(host.config.providerForProfile(host.profileFor('s1'))?.id).toBe('mock')
@@ -163,7 +163,8 @@ describe('计划模式：present_plan 与权限硬策略保护', () => {
     expect(fs.existsSync(path.join(ws, 'forbidden.txt'))).toBe(false)
     expect(fs.existsSync(path.join(ws, 'bash-bad.txt'))).toBe(false)
     expect(toolsAfterApproval.length).toBeGreaterThan(0)
-    for (const names of toolsAfterApproval) expect(names).not.toContain('present_plan')
+    // 用户要求：run 内一旦包含 present_plan 就不撤回（获批后由策略拒绝重复呈递）
+    for (const names of toolsAfterApproval) expect(names).toContain('present_plan')
     expect(host.planModeEffective('s1')).toBe(false)
     expect(host.projection('s1').pendingPlan).toBeNull()
 
@@ -283,7 +284,7 @@ async function readPlanCallId(host: Host): Promise<string | undefined> {
 
 describe('结构化提问 ask_user_question 与无头/子会话隔离', () => {
   test('auto 档提问免普通审批并返回 answers JSON', async () => {
-    const { host, http, runFinished, setHandler } = await setup({ tools: ['Read', 'ask_user_question'], permission: 'auto' })
+    const { host, http, runFinished, setHandler } = await setup({ tools: ['Read', 'ask_user_question'], permission: 'managed' })
     let answerContent = ''
     const qText = '选择数据库'
     setHandler((body) => {
@@ -346,7 +347,7 @@ function await0SetupInteractiveFalse() {
     const dir = mkTmpDir('aganto-noninter-')
     const h = new Host({ dataDir: path.join(dir, 'data'), interactive: false })
     cleanups.push(() => { try { h.close() } catch {} })
-    h.store.putProject({ id: 'p1', path: dir, name: 'w', permission: 'auto', createdAt: Date.now() })
+    h.store.putProject({ id: 'p1', path: dir, name: 'w', permission: 'managed', createdAt: Date.now() })
     h.store.putSession({
       id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user',
       delegationDepth: 0, isSeeded: false, profileId: 'default', name: 's', branchId: 'main', createdAt: Date.now(),
@@ -402,7 +403,11 @@ describe('Bash/git 快照 journal 与回合撤销、审批拒绝 feedback、只�
   }, 20000)
 
   test('审批拒绝 feedback 进入模型工具结果，被拒绝的 Write 不落盘', async () => {
-    const { host, ws, runFinished, setHandler } = await setup({ permission: 'manual', tools: ['Write'] })
+    const { host, ws, runFinished, setHandler } = await setup({ permission: 'managed', tools: ['Write'] })
+    host.config.saveSettings({
+      ...host.config.settings,
+      sensitiveRules: [...host.config.settings.sensitiveRules, { id: 'never-rule', kind: 'path-glob', pattern: '**/never.txt', enabled: true }],
+    })
     let sawFeedback = false
     setHandler((body) => {
       const tm = (body.messages as any[]).find((m) => m.role === 'tool')
@@ -422,7 +427,7 @@ describe('Bash/git 快照 journal 与回合撤销、审批拒绝 feedback、只�
   }, 20000)
 
   test('只读 Bash（ls/cat/git status）在 manual/auto 下免审且 PlanItem.readonly 保持 false（独占）', async () => {
-    const { host, runFinished, setHandler } = await setup({ permission: 'manual', tools: ['Bash', 'Read'] })
+    const { host, runFinished, setHandler } = await setup({ permission: 'managed', tools: ['Bash', 'Read'] })
     setHandler((body) => {
       const ids = toolIdsIn(body)
       if (!ids.has('ls1')) return { toolCalls: [{ id: 'ls1', name: 'Bash', args: { command: 'ls -la' } }] }

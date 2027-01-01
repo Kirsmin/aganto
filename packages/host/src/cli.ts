@@ -1,19 +1,19 @@
 // Headless CLI：进程内 Host（不启 HTTP）运行一次任务，适合脚本/CI。
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { newId, type Project, type SessionHeader } from '@aganto/schema'
+import { newId, type Project, type SessionHeader, type PermissionMode } from '@aganto/schema'
 import { Host } from './host.js'
 
 export const CLI_USAGE = `用法:
   aganto [serve|link] [--data-dir DIR] [--bind ADDR] [--port N]
-  aganto run -p "任务描述" [--json] [--project DIR] [--permission manual|auto|full]
+  aganto run -p "任务描述" [--json] [--project DIR] [--permission readonly|workspace|full|managed]
              [--max-steps N] [--provider ID] [--profile ID] [--data-dir DIR]
 
 run 选项:
   -p, --prompt TEXT      任务文本（缺省或 - 时读取 stdin）
   --json                 输出 JSON 结果（成功/失败/退出码）
   --project DIR          项目目录（默认当前目录）
-  --permission MODE      本次运行的确认方式（manual/auto/full；默认项目设置）
+  --permission MODE      本次运行的权限模式（readonly/workspace/full/managed；默认项目设置）
   --max-steps N          LLM 步数上限（超出自动硬停）
   --provider ID          覆盖模型服务
   --profile ID           工作模式（默认第一个）
@@ -26,7 +26,7 @@ export interface RunCliOptions {
   prompt?: string
   json: boolean
   project?: string
-  permission?: 'manual' | 'auto' | 'full'
+  permission?: PermissionMode
   maxSteps?: number
   providerId?: string
   profileId?: string
@@ -52,7 +52,7 @@ export function parseRunArgs(argv: string[], defaultDataDir: string): { opts?: R
     }
     if (a === '--permission') {
       const v = argValue(argv, i)
-      if (v !== 'manual' && v !== 'auto' && v !== 'full') return { error: '--permission 只能是 manual/auto/full' }
+      if (v !== 'readonly' && v !== 'workspace' && v !== 'full' && v !== 'managed') return { error: '--permission 只能是 readonly/workspace/full/managed' }
       opts.permission = v; i++; continue
     }
     if (a === '--max-steps') {

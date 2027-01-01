@@ -16,7 +16,7 @@ afterEach(() => {
   for (const c of cleanups.splice(0)) { try { c() } catch {} }
 })
 
-async function setup(opts: { tools?: string[]; permission?: 'manual' | 'auto' | 'full'; handler?: (body: any) => any } = {}) {
+async function setup(opts: { tools?: string[]; permission?: 'readonly' | 'workspace' | 'full' | 'managed'; handler?: (body: any) => any } = {}) {
   const dir = mkTmpDir('aganto-todo-test-')
   const ws = path.join(dir, 'ws')
   fs.mkdirSync(ws, { recursive: true })

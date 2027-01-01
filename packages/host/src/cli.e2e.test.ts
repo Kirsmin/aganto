@@ -5,6 +5,7 @@ import { Host } from './host.js'
 import { Store } from '@aganto/store'
 import { mockProvider } from './mock-provider.js'
 import { mkTmpDir } from './test-utils.js'
+import { DEFAULT_SETTINGS } from '@aganto/schema'
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) { try { c() } catch {} } })
@@ -79,7 +80,11 @@ describe('Headless CLI（aganto run）', () => {
       if (!hasTool) return { toolCalls: [{ id: 'w1', name: 'Write', args: { file_path: 'hack.txt', content: 'x' } }] }
       return { content: '已收到拒绝' }
     }, { tools: ['Write'] })
-    const r = await spawnCli(['run', '--data-dir', dataDir, '--project', ws, '--permission', 'manual', '-p', '写文件', '--json'])
+    // 预置命中 hack.txt 的敏感规则，使其进入托管模式的人审队列；无头 CLI 轮询拒绝该待审
+    const seed = new Store(dataDir)
+    seed.kvSet('settings', { ...DEFAULT_SETTINGS, sensitiveRules: [{ id: 'hack', kind: 'path-glob', pattern: '**/hack.txt', enabled: true }] })
+    seed.close()
+    const r = await spawnCli(['run', '--data-dir', dataDir, '--project', ws, '--permission', 'managed', '-p', '写文件', '--json'])
     expect(r.exitCode).toBe(0)
     const j = JSON.parse(r.stdout.trim())
     expect(j.finalText).toBe('已收到拒绝')

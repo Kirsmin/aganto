@@ -4,6 +4,17 @@ import { ToolParams, TOOL_VERSION } from '@aganto/schema'
 import type { z } from 'zod'
 import type { ToolDef, ToolContext, ToolResultValue } from './types.js'
 import { errResult } from './util.js'
+import { buildBashSpawnPlan, stopSystemdUnit } from './systemd-run.js'
+
+function cleanWrapperEnv(): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue
+    if (k === 'BASH_ENV' || k === 'ENV' || k === 'SHELLOPTS' || k === 'BASHOPTS' || k === 'BASH_XTRACEFD') continue
+    out[k] = v
+  }
+  return out
+}
 
 type Args = z.infer<typeof ToolParams.Bash>
 
@@ -126,7 +137,11 @@ export const bashTool: ToolDef = {
     if (argv.run_in_background) {
       const timeoutSec = argv.timeout ? Math.max(1, Math.round(Math.min(argv.timeout, 86_400_000) / 1000)) : 0
       try {
-        const job = await ctx.services.jobs.start(argv.command, cwd, timeoutSec)
+        const job = await ctx.services.jobs.start(argv.command, cwd, timeoutSec, {
+          ...(ctx.bashSandbox ? { sandbox: ctx.bashSandbox } : {}),
+          ...(ctx.sudoPassword ? { sudoPassword: ctx.sudoPassword } : {}),
+          ...(ctx.sudoBinary ? { sudoBinary: ctx.sudoBinary } : {}),
+        })
         const enabled = ctx.enabledTools
         const hintParts: string[] = []
         if (!enabled || enabled.includes('job_output')) hintParts.push(`job_output(job_id="${job.jobId}") 读取输出`)
@@ -138,20 +153,34 @@ export const bashTool: ToolDef = {
     }
 
     const timeoutMs = Math.max(1, Math.min(argv.timeout ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS))
+    const plan = await buildBashSpawnPlan({
+      command: argv.command, cwd,
+      ...(ctx.bashSandbox ? { sandbox: ctx.bashSandbox } : {}),
+      ...(ctx.sudoPassword ? { sudoPassword: ctx.sudoPassword } : {}),
+      ...(ctx.sudoBinary ? { sudoBinary: ctx.sudoBinary } : {}),
+    })
+    if (!plan.ok) return errResult(plan.error)
+
     let proc: Bun.Subprocess
     try {
-      proc = Bun.spawn(['bash', '-c', argv.command], {
+      proc = Bun.spawn(plan.argv, {
         cwd,
+        stdin: plan.stdinData !== undefined ? 'pipe' : 'ignore',
         stdout: 'pipe',
         stderr: 'pipe',
         detached: true,
+        ...(plan.stdinData !== undefined ? { env: cleanWrapperEnv() } : {}),
       })
     } catch (e: any) {
       return errResult(`启动 bash 失败：${e?.message ?? e}`)
     }
+    if (plan.stdinData !== undefined) {
+      try { (proc.stdin as any).write(plan.stdinData); await (proc.stdin as any).end() } catch { /* ignore */ }
+    }
 
     let timedOut = false
     const killGroup = () => {
+      if (plan.unit && plan.scope) stopSystemdUnit(plan.unit, plan.scope)
       try { process.kill(-proc.pid, 'SIGKILL') }
       catch {
         try { process.kill(proc.pid, 'SIGKILL') }

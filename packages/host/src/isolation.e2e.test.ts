@@ -41,7 +41,7 @@ function setup(handler: (body: any) => any, opts: { git?: boolean } = {}) {
     { id: 'default', name: 'd', systemPrompt: 's', tools: ['Write', 'Edit', 'Read', 'Move', 'subagent', 'Bash'], providerId: 'mock', injectAgentsMd: true, params: {} } as any,
     { id: 'p2', name: 'p2', systemPrompt: 's2', tools: ['Write', 'Read'], providerId: 'mock2', injectAgentsMd: true, params: {} } as any,
   ])
-  host.store.putProject({ id: 'p1', path: ws, name: 'ws', permission: 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: ws, name: 'ws', permission: 'managed', createdAt: Date.now() })
   host.store.putSession({ id: 's1', projectId: 'p1', cwd: ws, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
   return { host, ws, dir, dataDir, mock }
 }

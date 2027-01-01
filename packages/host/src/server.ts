@@ -7,7 +7,7 @@ import {
   Settings, ProviderProfile, WorkProfile, PluginManifest, SessionHeader, Project,
   RunRequest, InterruptRequest, ApprovalDecision, CtxEditRequest,
   PlanModeRequest, PlanDecision, QuestionDecision,
-  WsClient, newId, type Event,
+  WsClient, PermissionMode, ReviewMode, newId, type Event,
 } from '@aganto/schema'
 import { renderContext, applyCtxEdits, applyCompactions, baseMessages, parseBlobImageUrl } from '@aganto/core'
 import { Host, diffText } from './host.js'
@@ -67,6 +67,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
 
   const deviceOf = (c: any) => auth.deviceFromCookie(auth.parseCookie(c.req.header('cookie'), COOKIE_NAME))
+  const devicesWithCurrent = (currentId?: string) =>
+    host.store.deviceList()
+      .map((d) => ({ ...d, isCurrent: d.id === currentId }))
+      .sort((a, b) => Number(!!b.isCurrent) - Number(!!a.isCurrent) || a.createdAt - b.createdAt)
 
   // API 认证
   app.use('/api/*', async (c, next) => {
@@ -90,7 +94,8 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     profiles: host.config.profiles,
     plugins: host.supervisor.list(),
     mcp: host.mcp.list(),
-    devices: host.store.deviceList(),
+    devices: devicesWithCurrent(deviceOf(c)?.id),
+    pendingApprovals: host.pendingApprovalsList(),
     runtime: { bind: opts.bind, port: opts.port },
   }))
 
@@ -315,18 +320,25 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     } else {
       events = proj.events
     }
-    const pending = proj.pendingApprovals[proj.pendingApprovals.length - 1] ?? null
+    const livePending = proj.pendingApprovals.filter((a) => rt.approvalWaiters.has(a.approvalId))
+    const toolPending = livePending.filter((a) => (a.kind ?? 'tool') === 'tool')
+    const pending = toolPending[0] ?? null
+    const packAp = (a: typeof livePending[number]) => ({
+      approvalId: a.approvalId, planId: a.planId, items: a.items, reasons: a.reasons,
+      kind: a.kind ?? 'tool', ...(a.targetMode ? { targetMode: a.targetMode } : {}), seq: a.seq,
+    })
     return c.json({
       session, events, hasMore,
-      run: { runId: rt.activeRun?.runId ?? null, status: rt.activeRun?.status ?? 'idle' },
+      run: { runId: rt.activeRun?.runId ?? null, status: rt.activeRun?.status ?? 'idle', planModeLocked: host.planModeLocked(id) },
       queueHold: rt.queueHold,
       queue: host.store.queueList(session.projectId),
       permission: host.sessionPermission(id),
+      permissionTemporary: host.sessionPermissionTemporary(id),
       agents: host.agentList(id, 'children'),
       todos: proj.todos,
-      pendingApproval: pending ? { approvalId: pending.approvalId, planId: pending.planId, items: pending.items, reasons: pending.reasons } : null,
-      pendingApprovals: proj.pendingApprovals.map((a) => ({ approvalId: a.approvalId, planId: a.planId, items: a.items, reasons: a.reasons })),
-      approvalGrace: host.approvalGate.graceMapForSession(id),
+      pendingApproval: pending ? packAp(pending) : null,
+      pendingApprovals: toolPending.map(packAp),
+      planModeLocked: host.planModeLocked(id),
       planMode: host.planModeEffective(id),
       pendingPlan: proj.pendingPlan,
       pendingQuestion: proj.pendingQuestion,
@@ -391,9 +403,36 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   // POST /api/session/:id/queue/resume；run.pause / run.resume 事件 schema 仅为历史日志读兼容保留。
 
   // ---------- approval / permission ----------
+  app.get('/api/approvals/pending', (c) => c.json({ items: host.pendingApprovalsList() }))
+
   app.post('/api/approval', async (c) => {
-    const body = ApprovalDecision.parse(await c.req.json())
-    const r = host.decideApproval(body.approvalId, body.decision, undefined, body.remember ?? false, 'user', body.feedback, { sessionRemember: body.sessionRemember })
+    let body: ReturnType<typeof ApprovalDecision.parse>
+    try { body = ApprovalDecision.parse(await c.req.json()) } catch { return c.json({ ok: false, error: '审批请求参数不合法' }, 400) }
+    const kind = host.approvalGate.kindOf(body.approvalId)
+    if (!kind || !host.approvalGate.hasWaiter(body.approvalId)) {
+      return c.json({ ok: false, error: '无此待审或审批已失效' }, 400)
+    }
+    const toolKind = kind === 'tool'
+    let targetMode: PermissionMode | undefined
+    if (body.decision === 'approve' && kind === 'sudo') {
+      if (!body.password) return c.json({ ok: false, error: '请输入系统密码' }, 400)
+      // 先验证系统密码：错误时 waiter 保持挂起，弹窗可继续输入，AI 不会收到假批准
+      const ok = await host.verifySudoPasswordForUser(body.password)
+      if (!ok) return c.json({ ok: false, error: '系统密码验证失败，请重新输入' }, 403)
+      if (!host.approvalGate.hasWaiter(body.approvalId)) return c.json({ ok: false, error: '审批已失效' }, 400)
+    }
+    if (body.decision === 'approve' && kind === 'escalate') {
+      const tm = body.targetMode ?? host.approvalGate.metaOf(body.approvalId)?.targetMode
+      const parsed = PermissionMode.safeParse(tm)
+      if (!parsed.success) return c.json({ ok: false, error: '提权目标模式非法' }, 400)
+      targetMode = parsed.data
+    }
+    const r = host.decideApproval(body.approvalId, body.decision, undefined, toolKind ? (body.remember ?? false) : false, 'user', body.feedback, {
+      ...(toolKind && body.sessionRemember ? { sessionRemember: true } : {}),
+      ...(body.decision === 'approve' && body.password && kind === 'sudo' ? { sudoPassword: body.password } : {}),
+      ...(targetMode ? { targetMode } : {}),
+      ...(body.scope ? { scope: body.scope } : {}),
+    })
     return c.json(r, r.ok ? 200 : 400)
   })
 
@@ -423,20 +462,20 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
 
   app.post('/api/permission', async (c) => {
     const { projectId, mode } = await c.req.json()
-    const project = host.store.getProject(projectId)
-    if (!project) return c.json({ error: '未知 project' }, 404)
-    if (!['manual', 'auto', 'full'].includes(mode)) return c.json({ error: '非法档位' }, 400)
-    const from = host.permission(projectId)
-    project.permission = mode
-    host.store.putProject(project)
-    const leads = host.store.listSessions(projectId).filter((s) => !s.parentSession)
-    if (leads.length) {
-      // 事件写进所有根会话（审计 + 兼容 latestPermission），并广播项目级权限消息给所有设备
-      host.commit(leads.map((lead) => ({ t: 'permission.change' as const, projectId, sessionId: lead.id, payload: { from, to: mode, by: 'user' as const } })))
-    }
-    host.broadcast({ type: 'permission', projectId, mode })
-    host.onPermissionModeChanged(projectId, mode)
+    if (!host.store.getProject(projectId)) return c.json({ error: '未知 project' }, 404)
+    const parsed = PermissionMode.safeParse(mode)
+    if (!parsed.success) return c.json({ error: '非法权限模式' }, 400)
+    try { host.setPermissionMode(projectId, parsed.data) } catch (e: any) { return c.json({ error: e.message }, 400) }
     return c.json({ ok: true })
+  })
+
+  app.post('/api/permission/review-mode', async (c) => {
+    const body = await c.req.json().catch(() => null)
+    const parsed = ReviewMode.safeParse(body?.reviewMode ?? body?.mode)
+    if (!parsed.success) return c.json({ error: '非法审核方式' }, 400)
+    const s = host.config.settings
+    host.saveSettingsSafe({ ...s, approval: { ...s.approval, reviewMode: parsed.data } })
+    return c.json({ ok: true, reviewMode: parsed.data })
   })
 
   // ---------- journal / diff / blob ----------
@@ -745,24 +784,30 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
 
   // ---------- devices ----------
-  app.get('/api/devices', (c) => c.json({ devices: host.store.deviceList() }))
-  const revokeDevice = (id: string) => {
+  app.get('/api/devices', (c) => c.json({ devices: devicesWithCurrent(deviceOf(c)?.id) }))
+  const revokeDevice = (id: string, currentId?: string): boolean => {
+    if (id === currentId) return false // 撤销授权只适用于非当前设备
     host.store.deviceRevoke(id)
-    for (const s of sockets) {
+    for (const s of [...sockets]) {
       if (s.deviceId === id) {
         try { s.ws?.send(JSON.stringify({ type: 'revoked' })); s.ws?.close(4001, 'revoked') } catch {}
         sockets.delete(s)
       }
     }
+    return true
   }
-  const revokeAll = () => {
-    const ids = host.store.deviceList().map((d) => d.id)
-    for (const id of ids) revokeDevice(id)
-    return { ok: true }
+  const revokeAll = (currentId?: string) => {
+    const ids = host.store.deviceList().map((d) => d.id).filter((id) => id !== currentId)
+    for (const id of ids) revokeDevice(id, currentId)
+    return { ok: true, revoked: ids.length, devices: devicesWithCurrent(currentId) }
   }
-  app.delete('/api/devices/all', (c) => c.json(revokeAll()))
-  app.delete('/api/devices', (c) => c.json(revokeAll()))
-  app.delete('/api/devices/:id', (c) => { revokeDevice(c.req.param('id')); return c.json({ ok: true }) })
+  app.delete('/api/devices/all', (c) => c.json(revokeAll(deviceOf(c)?.id)))
+  app.delete('/api/devices', (c) => c.json(revokeAll(deviceOf(c)?.id)))
+  app.delete('/api/devices/:id', (c) => {
+    const currentId = deviceOf(c)?.id
+    if (!revokeDevice(c.req.param('id'), currentId)) return c.json({ error: '不能撤销当前设备授权' }, 400)
+    return c.json({ ok: true })
+  })
 
   app.get('/api/link', (c) => {
     // 复用未消费的 bootstrap token（不废旧链接）；已被消费才生成新的一次性 token
@@ -878,8 +923,10 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
               if (!filtered.length) return
               state.cursor = Math.max(state.cursor, ...filtered.map((e: any) => e.seq))
               ws.send(JSON.stringify({ type: 'events', events: filtered }))
-            } else if (msg.type === 'delta' || msg.type === 'run' || msg.type === 'session' || msg.type === 'approval-grace') {
+            } else if (msg.type === 'delta' || msg.type === 'run' || msg.type === 'session') {
               if (state.sessions.has(msg.sessionId)) ws.send(JSON.stringify(msg))
+            } else if (msg.type === 'session-permission' || msg.type === 'permission' || msg.type === 'approval-review' || msg.type === 'pending-approvals') {
+              ws.send(JSON.stringify(msg))
             } else if (msg.type === 'queue') {
               // 仅推送给订阅了该项目会话的设备
               let interested = false

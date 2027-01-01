@@ -1,6 +1,6 @@
 import { z } from 'zod'
-import { Event, QueueItem, UserAttachment } from './events.js'
-import { ThinkingLevel } from './config.js'
+import { Event, QueueItem, UserAttachment, PlanItem } from './events.js'
+import { ThinkingLevel, PermissionMode, ReviewMode } from './config.js'
 
 // ---------- WebSocket 协议 ----------
 // client → server
@@ -9,6 +9,20 @@ export const WsClient = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ping') }),
 ])
 export type WsClient = z.infer<typeof WsClient>
+
+export const PendingApprovalWire = z.object({
+  approvalId: z.string(),
+  planId: z.string(),
+  sessionId: z.string(),
+  projectId: z.string(),
+  sessionLabel: z.string().optional(),
+  kind: z.enum(['tool', 'sudo', 'escalate']).default('tool'),
+  targetMode: PermissionMode.optional(),
+  reasons: z.array(z.string()),
+  items: z.array(PlanItem),
+  seq: z.number(),
+})
+export type PendingApprovalWire = z.infer<typeof PendingApprovalWire>
 
 // server → client
 export const WsServer = z.discriminatedUnion('type', [
@@ -21,6 +35,9 @@ export const WsServer = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('run'), sessionId: z.string(), runId: z.string().nullable(),
     status: z.enum(['running', 'idle', 'waiting-approval']),
+    planModeLocked: z.boolean().optional(),
+    permission: PermissionMode.optional(),
+    permissionTemporary: z.boolean().optional(),
   }),
   // LLM 请求失败重试的可视化（瞬态，不落事件日志）
   z.object({
@@ -35,8 +52,13 @@ export const WsServer = z.discriminatedUnion('type', [
     profileId: z.string().optional(), cwd: z.string().optional(),
     modelProviderId: z.string().optional(), modelName: z.string().optional(),
   }),
-  z.object({ type: z.literal('permission'), projectId: z.string(), mode: z.enum(['manual', 'auto', 'full']) }),
-  z.object({ type: z.literal('approval-grace'), sessionId: z.string(), approvalId: z.string(), graceUntil: z.number() }),
+  z.object({ type: z.literal('permission'), projectId: z.string(), mode: PermissionMode }),
+  z.object({
+    type: z.literal('session-permission'), sessionId: z.string(), rootSessionId: z.string(),
+    mode: PermissionMode, temporary: z.boolean(),
+  }),
+  z.object({ type: z.literal('approval-review'), mode: ReviewMode }),
+  z.object({ type: z.literal('pending-approvals'), items: z.array(PendingApprovalWire) }),
   z.object({ type: z.literal('revoked') }),
   z.object({ type: z.literal('pong') }),
 ])
@@ -66,9 +88,12 @@ export const InterruptRequest = z.object({
 export const ApprovalDecision = z.object({
   approvalId: z.string(),
   decision: z.enum(['approve', 'reject']),
-  remember: z.boolean().optional(), // 写入项目审批记忆
-  sessionRemember: z.boolean().optional(), // 本次会话内始终同意同类操作
+  remember: z.boolean().optional(), // 写入项目审批记忆（sudo/提权强制忽略）
+  sessionRemember: z.boolean().optional(), // 本次会话内始终同意同类操作（sudo/提权强制忽略）
   feedback: z.string().max(4000).optional(),
+  password: z.string().min(1).max(1024).optional(), // 仅 sudo 审批内存使用，绝不落事件/日志
+  scope: z.enum(['temporary', 'permanent']).optional(), // 仅提权审批使用
+  targetMode: PermissionMode.optional(), // 仅提权审批：用户可在弹窗调整后选中的目标模式
 })
 export const PlanModeRequest = z.object({ enabled: z.boolean() })
 export const PlanDecision = z.object({

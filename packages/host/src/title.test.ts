@@ -34,7 +34,7 @@ function setup(name: string, handler: (body: any) => any) {
     id: 'default', name: '默认', systemPrompt: '你是测试助手',
     tools: [], providerId: 'mock', injectAgentsMd: true, params: {},
   }])
-  const project: Project = { id: 'p1', path: dir, name: 'ws', permission: 'auto', createdAt: Date.now() }
+  const project: Project = { id: 'p1', path: dir, name: 'ws', permission: 'managed', createdAt: Date.now() }
   host.store.putProject(project)
   host.store.putSession(mkSession(name))
   return { host, mock, dir }
@@ -125,7 +125,7 @@ describe('自动生成标题', () => {
     const dir = mkTmpDir('aganto-title-migrate-')
     const dataDir = path.join(dir, 'data')
     const s = new Store(dataDir)
-    s.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'auto', createdAt: Date.now() })
+    s.putProject({ id: 'p1', path: dir, name: 'ws', permission: 'managed', createdAt: Date.now() })
     s.putSession(mkSession('lead'))
     s.putSession({ ...mkSession('lead/agent-1'), id: 's2', parentSession: 's1', origin: 'spawn', delegationDepth: 1 })
     s.close()

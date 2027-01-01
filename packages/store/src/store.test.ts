@@ -13,7 +13,7 @@ let dir: string
 function setup() {
   dir = mkTmpDir('aganto-store-')
   store = new Store(dir)
-  const proj: Project = { id: 'p1', path: dir, name: 'test', permission: 'auto', createdAt: Date.now() }
+  const proj: Project = { id: 'p1', path: dir, name: 'test', permission: 'managed', createdAt: Date.now() }
   store.putProject(proj)
   const sess: SessionHeader = {
     id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user',
@@ -97,8 +97,8 @@ describe('store', () => {
   test('permission.change 项目级最新值', () => {
     expect(store.latestPermission('p1')).toBeNull()
     store.commit([
-      { t: 'permission.change', projectId: 'p1', sessionId: 's1', payload: { from: 'auto', to: 'manual', by: 'user' } },
-      { t: 'permission.change', projectId: 'p1', sessionId: 's2', payload: { from: 'manual', to: 'full', by: 'user' } },
+      { t: 'permission.change', projectId: 'p1', sessionId: 's1', payload: { from: 'managed', to: 'readonly', by: 'user' } },
+      { t: 'permission.change', projectId: 'p1', sessionId: 's2', payload: { from: 'readonly', to: 'full', by: 'user' } },
     ], [])
     expect(store.latestPermission('p1')).toBe('full')
   })

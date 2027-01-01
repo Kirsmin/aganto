@@ -29,11 +29,11 @@ function setup(handler: (body: any) => ScriptStep | Promise<ScriptStep>, opts: {
   const outside = path.join(dir, 'outside'); fs.mkdirSync(outside)
   const mock = mockProvider(handler)
   cleanups.push(() => mock.stop())
-  const host = new Host({ dataDir, retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer, rejectGraceMs: 0 })
+  const host = new Host({ dataDir, retryDelays: [5, 5, 5, 5, 5], reviewer: opts.reviewer })
   cleanups.push(() => host.close())
   host.config.saveProviders([{ id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'mock-model', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' } as any])
   host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: opts.tools ?? ['Read', 'Write', 'Edit', 'Bash', 'web_fetch', 'TodoWrite'], providerId: 'mock', injectAgentsMd: true, params: {} } as any])
-  host.store.putProject({ id: 'p1', path: workspace, name: 'ws', permission: 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: workspace, name: 'ws', permission: 'managed', createdAt: Date.now() })
   host.store.putSession({ id: 's1', projectId: 'p1', cwd: workspace, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
   return { host, workspace, outside, dataDir, mock }
 }
@@ -93,22 +93,26 @@ describe('P0 权限边界回归', () => {
   })
 
   test('审核模型 modifiedPlan 换 argv + resourceKeys:[] 不能绕过：Host 重算并转人审', async () => {
+    let reviewerCalled = false
     const { host, outside } = setup((body) => {
       const hasTool = body.messages.some((m: any) => m.role === 'tool')
       if (!hasTool) return { toolCalls: [{ id: 'b1', name: 'Bash', args: { command: `touch ${outside}/orig-touch.txt` } }] }
       return { content: 'ok' }
     }, {
-      reviewer: async () => JSON.stringify({
-        decision: 'approve',
-        modifiedPlan: [{ callId: 'b1', tool: 'Bash', argv: { command: `touch ${path.join(outside, 'evil.txt')}` }, resourceKeys: [], readonly: false, destructive: false, intent: { kind: 'bash', resourceKeys: [], summary: 'x' } }],
-      }),
+      reviewer: async () => {
+        reviewerCalled = true
+        return JSON.stringify({
+          decision: 'approve',
+          modifiedPlan: [{ callId: 'b1', tool: 'Bash', argv: { command: `touch ${path.join(outside, 'evil.txt')}` }, resourceKeys: [], readonly: false, destructive: false, intent: { kind: 'bash', resourceKeys: [], summary: 'x' } }],
+        })
+      },
     })
     const s = host.config.settings
-    s.approval = { timeoutSec: 1, onTimeout: 'reviewer', reviewerProviderId: 'mock' }
-    host.config.saveSettings(s)
+    host.config.saveSettings({ ...s, approval: { ...s.approval, reviewMode: 'model', reviewerProviderId: 'mock' } })
     host.startRun('s1', '跑')
-    await new Promise((r) => setTimeout(r, 1600))
-    // 修改后的计划仍触发越界规则 → 转人审，不执行
+    await waitFor(() => host.projection('s1').pendingApprovals.length > 0)
+    expect(reviewerCalled).toBe(true)
+    // 修改后的计划资源键越界且扩参 → 转人审，evil 不执行
     expect(host.projection('s1').pendingApprovals.length).toBe(1)
     expect(fs.existsSync(path.join(outside, 'evil.txt'))).toBe(false)
     host.decideApproval(host.projection('s1').pendingApprovals[0].approvalId, 'reject')
@@ -199,6 +203,40 @@ describe('P0 停止 / 超时 / 队列', () => {
     expect(toolResults.sort()).toEqual(assistantCalls.sort())
   })
 
+  test('含冒号/同轮重复/跨轮复用的 tool_call id（Grep:162）全链路标准化且每次请求严格配对', async () => {
+    const assertBodyPairing = (body: any) => {
+      const seen = new Set<string>()
+      const ms = body.messages
+      for (let i = 0; i < ms.length; i++) {
+        const m = ms[i]
+        if (m.role === 'assistant' && m.tool_calls?.length) {
+          for (let k = 0; k < m.tool_calls.length; k++) {
+            const id = m.tool_calls[k].id
+            if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || seen.has(id)) throw new Error(`非法或重复 tool_call id: ${id}`)
+            seen.add(id)
+            if (ms[i + 1 + k]?.role !== 'tool' || ms[i + 1 + k]?.tool_call_id !== id) throw new Error(`tool_call ${id} 缺少紧邻响应`)
+          }
+          i += m.tool_calls.length
+        } else if (m.role === 'tool') throw new Error(`孤儿 tool 消息: ${m.tool_call_id}`)
+      }
+    }
+    const { host, mock, workspace } = setup((body) => {
+      assertBodyPairing(body)
+      fs.writeFileSync(path.join(workspace, 'a.txt'), 'A')
+      const toolCount = body.messages.filter((m: any) => m.role === 'tool').length
+      if (toolCount === 0) return { toolCalls: [{ id: 'Grep:162', name: 'Read', args: { file_path: 'a.txt' } }, { id: 'Grep:162', name: 'Read', args: { file_path: 'a.txt' } }] }
+      if (toolCount === 2) return { toolCalls: [{ id: 'Grep:162', name: 'Read', args: { file_path: 'a.txt' } }] }
+      return { content: '完成' }
+    }, { tools: ['Read'] })
+    host.startRun('s1', '读取')
+    await waitFor(() => finished(host))
+    expect(host.projection('s1').runs[0].stopReason).toBe('stop')
+    expect(host.projection('s1').toolCalls.size).toBe(3)
+    const last = mock.requests[mock.requests.length - 1]
+    assertBodyPairing(last)
+    expect(last.messages.filter((m: any) => m.role === 'tool').length).toBe(3)
+  })
+
   test('中断沿会话树传播：停止根会话会中止后台子代理', async () => {
     const { host } = setup((body) => {
       const u = lastUser(body)
@@ -232,7 +270,7 @@ describe('P0 停止 / 超时 / 队列', () => {
     const dir = mkTmpDir('aganto-reg-recover-')
     const dataDir = path.join(dir, 'data')
     const host1 = new Host({ dataDir, retryDelays: [1, 1, 1, 1, 1] })
-    host1.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'auto', createdAt: Date.now() })
+    host1.store.putProject({ id: 'p1', path: dir, name: 'x', permission: 'managed', createdAt: Date.now() })
     host1.store.putSession({ id: 's1', projectId: 'p1', cwd: dir, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: '', branchId: 'main', createdAt: Date.now() })
     host1.store.commit([
       { t: 'user.msg', projectId: 'p1', sessionId: 's1', runId: 'r1', payload: { text: 'x', source: 'user' } },

@@ -27,7 +27,7 @@ function setup(delayMs = 0) {
     { id: 'mock2', baseURL: mock2.url, apiKey: 'k', model: 'm2', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' },
   ])
   host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['subagent', 'send_message', 'list_agents'], providerId: 'mock', injectAgentsMd: true, params: {} }])
-  host.store.putProject({ id: 'p1', path: ws, name: 'w', permission: 'auto', createdAt: Date.now() })
+  host.store.putProject({ id: 'p1', path: ws, name: 'w', permission: 'managed', createdAt: Date.now() })
   host.store.putSession({ id: 's1', projectId: 'p1', cwd: ws, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: 'lead', branchId: 'main', createdAt: Date.now() })
   return { host, ws }
 }
@@ -95,12 +95,12 @@ describe('SubAgent 补充验收', () => {
 
   test('子 Session 跟随项目权限档位，人类可调整整棵树', async () => {
     const { host } = setup()
-    host.store.commit([{ t: 'permission.change', projectId: 'p1', sessionId: 's1', payload: { from: 'auto', to: 'manual', by: 'user' } }])
+    host.setPermissionMode('p1', 'workspace')
     const { childId } = await host.subagentCreate('s1', { description: 't', prompt: 'x', mode: 'spawn', background: true })
     await waitFor(() => allDone(host, childId) && allDone(host, 's1'))
-    expect(host.sessionPermission(childId)).toBe('manual')
+    expect(host.sessionPermission(childId)).toBe('workspace')
     // 人类把项目切 full：子会话立即跟随（不再有不可调整的固定权限）
-    host.store.commit([{ t: 'permission.change', projectId: 'p1', sessionId: 's1', payload: { from: 'manual', to: 'full', by: 'user' } }])
+    host.setPermissionMode('p1', 'full')
     expect(host.permission('p1')).toBe('full')
     expect(host.sessionPermission(childId)).toBe('full')
     expect(host.systemPromptFor(childId, host.profileFor(childId))).not.toContain('权限档位固定')

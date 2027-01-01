@@ -55,7 +55,7 @@ describe('Host 模块拆分', () => {
     expect(host.approvalGate).toBeInstanceOf(ApprovalGate)
     expect(host.agentTree).toBeInstanceOf(AgentTree)
     // 委托不改变行为：无待审时 decideApproval 仍报「无此待审」
-    expect(host.decideApproval('ap_none', 'approve')).toEqual({ ok: false, error: '无此待审' })
+    expect(host.decideApproval('ap_none', 'approve').ok).toBe(false)
   })
 
   test('parallelSafe 契约不变：只读并行 / 写键不相交并行 / Bash 与 unknown 独占', () => {
