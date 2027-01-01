@@ -1,8 +1,9 @@
-# Aganto GitCode 镜像发布流水线：从 GitHub 拉取指定 Tag 源码，在 GitCode CI 并行构建 Linux AMD64 / ARM64 并发布 GitCode Release
+# Aganto GitCode 构建流水线：从 GitHub 拉取指定 Tag 源码，在 GitCode CI 并行构建 Linux AMD64 / ARM64 并产出构建制品
 # 说明：
 # 1. 本仓库（agantoBuilds）只承载 Release 与 CI 配置，main 分支不放业务源码；业务源码在流水线内从 GitHub 实时拉取。
-# 2. GitCode 底层 shell 插件会预处理 run 文本中的 ${...}，因此 run 脚本内统一只用不带花括号的 $VAR，表达式只放在 step 的 env 中。
-name: 发布 Release 镜像（GitHub 拉取构建）
+# 2. 本流水线只负责构建并上传构建制品（制品名 aganto-linux-amd64 / aganto-linux-arm64）；Release 由本地收尾进程用安全存储的 PAT 自动发布。
+# 3. GitCode 底层 shell 插件会预处理 run 文本中的 ${...}，因此 run 脚本内统一只用不带花括号的 $VAR，表达式只放在 step 的 env 中。
+name: 构建 Release 产物（GitHub 拉取构建）
 
 on:
   workflow_dispatch:
@@ -32,7 +33,6 @@ jobs:
             Ver.*) ;;
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
-          echo "AGANTO_TAG=$AGANTO_TAG" >> "$ATOMGIT_ENV"
           ok=0
           for i in 1 2 3 4 5; do
             rm -rf src
@@ -154,7 +154,7 @@ jobs:
       - name: 上传 AMD64 构建产物
         uses: upload-artifact
         with:
-          name: artifact-linux-amd64
+          name: aganto-linux-amd64
           path: out/
 
   build_arm64:
@@ -172,7 +172,6 @@ jobs:
             Ver.*) ;;
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
-          echo "AGANTO_TAG=$AGANTO_TAG" >> "$ATOMGIT_ENV"
           ok=0
           for i in 1 2 3 4 5; do
             rm -rf src
@@ -326,88 +325,5 @@ jobs:
       - name: 上传 ARM64 构建产物
         uses: upload-artifact
         with:
-          name: artifact-linux-arm64
+          name: aganto-linux-arm64
           path: out/
-
-  release:
-    name: 发布 GitCode Release
-    needs: [build_amd64, build_arm64]
-    runs-on: [ubuntu-latest, x64, small]
-    timeout-minutes: 45
-    steps:
-      - name: 下载 AMD64 构建产物
-        uses: download-artifact
-        with:
-          name: artifact-linux-amd64
-          path: dl-amd64
-
-      - name: 下载 ARM64 构建产物
-        uses: download-artifact
-        with:
-          name: artifact-linux-arm64
-          path: dl-arm64
-
-      - name: 整理产物目录
-        run: |
-          set -eo pipefail
-          mkdir -p dist
-          AMD=$(find dl-amd64 -type f -name aganto-linux-amd64 -print -quit)
-          ARM=$(find dl-arm64 -type f -name aganto-linux-arm64 -print -quit)
-          [ -n "$AMD" ] && [ -n "$ARM" ]
-          cp "$AMD" dist/aganto-linux-amd64
-          cp "$ARM" dist/aganto-linux-arm64
-          chmod +x dist/aganto-linux-amd64 dist/aganto-linux-arm64
-          ls -lh dist/
-
-      - name: 克隆 GitHub 仓库并接收版本参数
-        env:
-          AGANTO_TAG: ${{ inputs.tag }}
-        run: |
-          set -eo pipefail
-          echo "Release 阶段收到目标 Tag：[$AGANTO_TAG]"
-          case "$AGANTO_TAG" in
-            Ver.*) ;;
-            *) echo "Tag 格式不合法或为空"; exit 1 ;;
-          esac
-          echo "AGANTO_TAG=$AGANTO_TAG" >> "$ATOMGIT_ENV"
-          ok=0
-          for i in 1 2 3 4 5; do
-            rm -rf src
-            if git clone https://github.com/Kirsmin/aganto.git src; then
-              ok=1; break
-            fi
-            echo "git clone 第 $i 次失败，稍后重试..."; sleep 5
-          done
-          [ "$ok" = "1" ]
-          cd src
-          git fetch --tags --force origin
-          git checkout "$AGANTO_TAG"
-
-      - name: 创建 GitCode Release 并上传附件和回填链接
-        env:
-          GC_RELEASE_TOKEN: ${{ secrets.GC_RELEASE_TOKEN }}
-          ATOMGIT_TOKEN_CTX: ${{ secrets.ATOMGIT_TOKEN }}
-          REPO_FULL: ${{ atomgit.repository }}
-        run: |
-          set -eo pipefail
-          case "$AGANTO_TAG" in
-            Ver.*) ;;
-            *) echo "Tag 参数为空"; exit 1 ;;
-          esac
-          TOKEN="$GC_RELEASE_TOKEN"
-          if [ -z "$TOKEN" ]; then TOKEN="$ATOMGIT_TOKEN"; fi
-          if [ -z "$TOKEN" ]; then TOKEN="$ATOMGIT_TOKEN_CTX"; fi
-          export GITCODE_TOKEN="$TOKEN"
-          FULL="$REPO_FULL"
-          case "$FULL" in
-            */*) ;;
-            *) FULL="KirsminX/agantoBuilds" ;;
-          esac
-          IFS='/' read -r OWNER REPO <<< "$FULL"
-          python3 src/scripts/gitcode_release.py \
-            --tag "$AGANTO_TAG" \
-            --dist-dir dist \
-            --repo-dir src \
-            --owner "$OWNER" \
-            --repo "$REPO" \
-            --target-commitish main
