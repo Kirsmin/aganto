@@ -10,7 +10,7 @@ import type { Host, ActiveRun, Injection, Runtime } from './host.js'
 import { permissionRuleSummary } from './gate.js'
 
 export const PLAN_MODE_PROMPT =
-  '当前处于计划模式：先充分调研现状，只做只读操作，不要修改文件或变更环境。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更（用户同意时可能附带补充说明，届时直接按补充说明与计划一并执行，无需重新呈递计划）。'
+  '当前处于计划模式：先充分调研现状，只做只读操作，不要修改文件或变更环境。调研中若存在影响方案的关键歧义，可先用 ask_user_question 向用户弹窗提问澄清（无需等 present_plan 之后）。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更（用户同意时可能附带补充说明，届时直接按补充说明与计划一并执行，无需重新呈递计划）。'
 
 export const TODO_PROMPT =
   '当前会话启用了 TodoWrite（任务清单）工具。复杂任务（需要拆分为多个步骤、跨多个文件/模块协作、或预计需多轮工具调用才能完成）应当使用 TodoWrite 建立并维护任务清单；一两步即可完成的简单任务不必使用。\n' +

@@ -16,7 +16,7 @@ import { isInsideDir, findChainAgentsMd, readAgentsMdFile, isAgentsMdName, forma
 export const JOB_BUF_CAP = 200_000
 export const JOB_MAX = 50
 
-const PLAN_SAFE_TOOLS = new Set(['Read', 'Glob', 'Grep', 'expand', 'skill', 'list_agents', 'job_output', 'web_fetch', 'TodoWrite', 'present_plan'])
+const PLAN_SAFE_TOOLS = new Set(['Read', 'Glob', 'Grep', 'expand', 'skill', 'list_agents', 'agent_output', 'job_output', 'web_fetch', 'TodoWrite', 'present_plan', 'ask_user_question'])
 
 type PolicyDecision = { kind: 'exec' } | { kind: 'deny'; reason: string }
 

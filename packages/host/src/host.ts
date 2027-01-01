@@ -701,6 +701,15 @@ export class Host {
     }
   }
 
+  private questionHostTool(): HostTool {
+    const def = this.builtin.get('ask_user_question')!
+    return {
+      name: def.name, description: def.description,
+      jsonSchema: zodToJsonSchema(def.params as any, { target: 'openApi3' }),
+      readonly: def.readonly, version: def.version, def,
+    }
+  }
+
   setPlanMode(sessionId: string, enabled: boolean, reason: 'user' | 'approved' | 'slash' = 'user'): { ok: true; planMode: boolean } {
     const header = this.store.getSession(sessionId)
     if (!header) throw new Error('未知 session')
@@ -920,6 +929,7 @@ export class Host {
       })
     }
     if (this.planModeEffective(sessionId) && !out.some((t) => t.name === 'present_plan')) out.push(this.planHostTool())
+    if (this.planModeEffective(sessionId) && this.interactive && !rt.header.parentSession && !out.some((t) => t.name === 'ask_user_question')) out.push(this.questionHostTool())
     if (this.interactive && !out.some((t) => t.name === 'request_permission')) out.push(this.permissionHostTool())
     return out
   }
@@ -930,6 +940,7 @@ export class Host {
     const base = (rt.activeRun && rt.pinnedTools) ? rt.pinnedTools : this.buildToolList(sessionId)
     let out = base
     if (this.planModeEffective(sessionId) && !base.some((t) => t.name === 'present_plan')) out = [...out, this.planHostTool()]
+    if (this.planModeEffective(sessionId) && this.interactive && !rt.header.parentSession && !out.some((t) => t.name === 'ask_user_question')) out = [...out, this.questionHostTool()]
     if (this.interactive && !out.some((t) => t.name === 'request_permission')) out = [...out, this.permissionHostTool()]
     return out
   }

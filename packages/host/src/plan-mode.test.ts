@@ -174,6 +174,48 @@ describe('计划模式：present_plan 与权限硬策略保护', () => {
     expect(offSeq).toBeLessThan(writeStartSeq)
   }, 20000)
 
+  test('计划模式呈递计划前可弹窗 ask_user_question 澄清（不被只读策略拦截，退出提问后仍保持计划模式）', async () => {
+    // 刻意不在 profile.tools 里配 ask_user_question：计划模式下 Host 动态注入，且 policyFor 放行
+    const { host, http, runFinished, setHandler } = await setup({
+      permission: 'full', tools: ['Read'], injectAgentsMd: false,
+    })
+    let questionToolResult = ''
+    setHandler((body) => {
+      const ids = toolIdsIn(body)
+      if (!ids.has('q_plan')) {
+        return { toolCalls: [{ id: 'q_plan', name: 'ask_user_question', args: { questions: [{ question: '选哪种截断语义？', header: '语义', options: [{ label: '截掉范围' }, { label: '只保留范围' }], multi_select: false }] } }] }
+      }
+      if (!ids.has('pp_after_q')) {
+        const tm = (body.messages as any[]).find((m) => m.role === 'tool' && m.tool_call_id === 'q_plan')
+        questionToolResult = String(tm?.content ?? '')
+        return { toolCalls: [{ id: 'pp_after_q', name: 'present_plan', args: { plan: '按所选语义实现' } }] }
+      }
+      return { content: '计划执行完毕' }
+    })
+
+    host.setPlanMode('s1', true)
+    host.startRun('s1', '先问清楚再出计划')
+    await waitFor(() => host.projection('s1').pendingQuestion !== null, 10000)
+    expect(host.projection('s1').toolCalls.get('q_plan')?.finishedSeq).toBeUndefined()
+    expect(host.projection('s1').pendingApprovals.length).toBe(0)
+    expect(host.planModeEffective('s1')).toBe(true)
+
+    const qid = host.projection('s1').pendingQuestion!.questionId
+    const qr = await http('/api/question', 'POST', { questionId: qid, outcome: 'answered', answers: { '选哪种截断语义？': '截掉范围' } })
+    expect(qr.status).toBe(200)
+
+    await waitFor(() => host.projection('s1').pendingPlan !== null, 10000)
+    expect(host.projection('s1').toolCalls.get('q_plan')?.outcome).toBe('ok')
+    expect(JSON.parse(questionToolResult).answers['选哪种截断语义？']).toBe('截掉范围')
+    expect(host.planModeEffective('s1')).toBe(true)
+    expect(host.projection('s1').pendingQuestion).toBeNull()
+
+    const planId = host.projection('s1').pendingPlan!.planId
+    const dec = await http('/api/plan', 'POST', { planId, decision: 'approve' })
+    expect(dec.status).toBe(200)
+    await waitFor(runFinished, 10000)
+  }, 20000)
+
   test('退回修改携带 feedback 给模型且保持计划模式；批准后恢复写权限；执行器模式下自动有 present_plan', async () => {
     const { host, ws, runFinished, setHandler } = await setup({
       profileId: 'executor', tools: ['Bash', 'Read', 'Edit', 'git'],
