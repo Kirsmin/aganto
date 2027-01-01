@@ -22,16 +22,16 @@ jobs:
     steps:
       - name: 从 GitHub 拉取指定 Tag 源码
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          AGANTO_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-}"
+          TAG="${AGANTO_TAG:-}"
           echo "AMD64 收到目标 Tag 参数：${TAG}"
           case "$TAG" in
             Ver.*) ;;
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
-          echo "INPUT_TAG=$TAG" >> "$ATOMGIT_ENV"
+          echo "AGANTO_TAG=$TAG" >> "$ATOMGIT_ENV"
           ok=0
           for i in 1 2 3 4 5; do
             rm -rf src
@@ -163,16 +163,16 @@ jobs:
     steps:
       - name: 从 GitHub 拉取指定 Tag 源码
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          AGANTO_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-}"
+          TAG="${AGANTO_TAG:-}"
           echo "ARM64 收到目标 Tag 参数：${TAG}"
           case "$TAG" in
             Ver.*) ;;
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
-          echo "INPUT_TAG=$TAG" >> "$ATOMGIT_ENV"
+          echo "AGANTO_TAG=$TAG" >> "$ATOMGIT_ENV"
           ok=0
           for i in 1 2 3 4 5; do
             rm -rf src
@@ -361,16 +361,16 @@ jobs:
 
       - name: 克隆 GitHub 仓库并接收版本参数
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          AGANTO_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-}"
+          TAG="${AGANTO_TAG:-}"
           echo "Release 阶段收到目标 Tag：${TAG}"
           case "$TAG" in
             Ver.*) ;;
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
-          echo "INPUT_TAG=$TAG" >> "$ATOMGIT_ENV"
+          echo "AGANTO_TAG=$TAG" >> "$ATOMGIT_ENV"
           ok=0
           for i in 1 2 3 4 5; do
             rm -rf src
@@ -391,7 +391,7 @@ jobs:
           REPO_FULL: ${{ atomgit.repository }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-}"
+          TAG="${AGANTO_TAG:-}"
           case "$TAG" in
             Ver.*) ;;
             *) echo "Tag 参数为空"; exit 1 ;;
