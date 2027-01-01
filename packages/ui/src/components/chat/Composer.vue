@@ -9,6 +9,8 @@ import {
 import { exportSessionById } from '../../sessionExport'
 import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, permissionLabel } from '../../utils'
 import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
+import { inputPrefs, detectTouchMobile } from '../../inputPrefs'
+import { composerKeyAction } from '../../composerKeys'
 import { mentionTokenAt, insertMentionAt } from '../../mention'
 import { loadInputHistory, appendInputHistory, createHistoryBrowser } from '../../inputHistory'
 import { providerModels, type UserAttachment, type ThinkingLevel, type PermissionMode } from '@aganto/schema'
@@ -33,6 +35,11 @@ const modelOptions = computed(() => listModelOptions(store.providers))
 const awaitingApproval = computed(() => store.run?.status === 'waiting-approval')
 const running = computed(() => store.run?.status === 'running' || awaitingApproval.value)
 const isRetired = computed(() => !!store.session?.retiredAt)
+const isTouchMobile = ref(detectTouchMobile())
+const sendButtonTitle = computed(() => {
+  if (isTouchMobile.value) return '发送'
+  return inputPrefs.value.sendKey === 'enter' ? '发送（Enter）' : '发送（Shift/Ctrl+Enter）'
+})
 
 const phRef = ref<HTMLTextAreaElement | null>(null)
 const composerEl = ref<HTMLElement | null>(null)
@@ -402,7 +409,7 @@ function onKeydown(e: KeyboardEvent) {
     const n = mentionItems.value.length
     if (e.key === 'ArrowDown' && n) { e.preventDefault(); mentionIdx.value = (mentionIdx.value + 1) % n; return }
     if (e.key === 'ArrowUp' && n) { e.preventDefault(); mentionIdx.value = (mentionIdx.value - 1 + n) % n; return }
-    if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) && n > 0) {
+    if (e.key === 'Tab' && n > 0) {
       e.preventDefault(); e.stopPropagation()
       pickMention(mentionItems.value[mentionIdx.value])
       return
@@ -423,18 +430,32 @@ function onKeydown(e: KeyboardEvent) {
       return
     }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); slashDismissed.value = true; return }
-    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-      const act = slashEnterAction(draft.value, slashScope.value)
-      if (act.kind === 'run' && act.cmd) { e.preventDefault(); runSlash(act.cmd); return }
-    }
   }
   if ((e.key === 'ArrowUp' && (draft.value.trim().length === 0 || historyBrowser.isBrowsing())) || (e.key === 'ArrowDown' && historyBrowser.isBrowsing())) {
     if (recallHistory(e.key === 'ArrowUp' ? 'older' : 'newer')) { e.preventDefault(); return }
   }
   if (openMenu.value && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenus(); return }
-  if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); send() }
-  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && running.value) {
-    e.preventDefault(); send('insert')
+  if (e.key === 'Enter') {
+    const act = composerKeyAction({
+      key: e.key, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey,
+      isComposing: e.isComposing, keyCode: (e as any).keyCode,
+      sendKey: inputPrefs.value.sendKey,
+      isMobile: isTouchMobile.value,
+      slashOpen: slashOpen.value, hasSlashItems: slashItems.value.length > 0,
+      mentionOpen: mentionOpen.value, hasMentionItems: mentionItems.value.length > 0,
+    })
+    if (act.kind === 'send') { e.preventDefault(); send(); return }
+    if (act.kind === 'confirm-mention') {
+      const it = mentionItems.value[mentionIdx.value]
+      if (it) { e.preventDefault(); e.stopPropagation(); pickMention(it) }
+      return
+    }
+    if (act.kind === 'confirm-slash') {
+      const exact = slashEnterAction(draft.value, slashScope.value)
+      const target = (exact.kind === 'run' && exact.cmd) ? exact.cmd : slashItems.value[slashIdx.value]
+      if (target) { e.preventDefault(); e.stopPropagation(); runSlash(target) }
+      return
+    }
   }
 }
 
@@ -472,7 +493,7 @@ watch(() => store.sessionId, (newId, oldId) => {
   openArchExp.value = false
   nextTick(autosize)
 })
-onMounted(() => nextTick(autosize))
+onMounted(() => { isTouchMobile.value = detectTouchMobile(); nextTick(autosize) })
 
 let attSeq = 0
 function attId() { return `att-${Date.now()}-${++attSeq}` }
@@ -690,7 +711,7 @@ onUnmounted(() => {
           </button>
           <div v-if="!slashItems.length" class="slash-empty">无匹配命令</div>
         </div>
-        <div class="composer-menu-hints">
+        <div v-if="!isTouchMobile" class="composer-menu-hints">
           <span class="cmh-hint"><span class="kbd">↑</span><span class="kbd">↓</span>切换</span>
           <span class="cmh-hint"><span class="kbd">⏎</span>执行</span>
           <span class="cmh-hint"><span class="kbd">esc</span>关闭</span>
@@ -871,7 +892,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <button class="send" type="button" :disabled="!canSend" :title="running ? '发送' : '发送（Enter）'" @click="send()">
+          <button class="send" type="button" :disabled="!canSend" :title="sendButtonTitle" @click="send()">
             <Icon name="arrow-up" size="md" />
           </button>
         </div>

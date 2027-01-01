@@ -16,6 +16,7 @@ import {
 } from '../providerForm'
 import { listModelOptions, modelSelectionKey, parseModelSelectionKey } from '../modelOptions'
 import { fontPrefs, type FontTarget } from '../fontPrefs'
+import { inputPrefs, setSendKey, type SendKeyMode } from '../inputPrefs'
 import ProviderModelsEditor from '../components/settings/ProviderModelsEditor.vue'
 import AssistedConfigPage from '../components/settings/AssistedConfigPage.vue'
 import RulesAssistedPage from '../components/settings/RulesAssistedPage.vue'
@@ -32,6 +33,11 @@ import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import StatusDot from '../components/ui/StatusDot.vue'
 
 const emit = defineEmits<{ close: [] }>()
+
+const SEND_KEY_OPTIONS: Array<{ value: SendKeyMode; label: string }> = [
+  { value: 'mod-enter', label: 'Shift/Ctrl+Enter 发送' },
+  { value: 'enter', label: 'Enter 发送' },
+]
 
 const SECTIONS = [
   { id: 'general', label: '通用', icon: 'sliders' },
@@ -719,6 +725,24 @@ const FONT_OPTS = [
                     <span class="rlabel">代码与等宽字体</span>
                     <span class="row-ctl font-row-val"><span class="font-sum">{{ fontSummary('mono') }}</span><Icon name="chevron-right" size="sm" /></span>
                   </button>
+                </div>
+              </div>
+
+              <div class="sec">
+                <h3 class="sec-title">输入</h3>
+                <div class="settings-group">
+                  <div class="sg-row">
+                    <span class="rlabel">发送快捷键</span>
+                    <SegmentedControl
+                      :model-value="inputPrefs.sendKey"
+                      :options="SEND_KEY_OPTIONS"
+                      size="sm"
+                      @update:model-value="v => setSendKey(v as SendKeyMode)"
+                    />
+                  </div>
+                  <div class="sg-row">
+                    <span class="dim">仅作用于当前设备键盘；手机/触屏端输入法回车始终换行，仅点击发送按钮才发送。菜单打开时电脑端回车确定当前项、Esc 关闭菜单。</span>
+                  </div>
                 </div>
               </div>
 
