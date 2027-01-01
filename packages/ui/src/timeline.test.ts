@@ -57,6 +57,22 @@ describe('回合时间线（buildTurns）', () => {
     expect(items.length).toBe(1)
     expect(items[0]).toMatchObject({ kind: 'cue', text: '继续' })
   })
+
+  test('连续相同 op 的 ctx.edit 通知合并为一条分隔行；不同 op 或被其它事件隔开时不合并', () => {
+    const items = buildTurns([
+      ev(1, 'user.msg', { text: 'hi', source: 'user' }),
+      ev(2, 'ctx.edit', { op: 'remove', anchorSeq: 1 }),
+      ev(3, 'ctx.edit', { op: 'remove', anchorSeq: 2 }),
+      ev(4, 'ctx.edit', { op: 'remove', anchorSeq: 3 }),
+      ev(5, 'ctx.edit', { op: 'truncate', anchorSeq: 4, inclusive: true }),
+      ev(6, 'ctx.edit', { op: 'remove', anchorSeq: 5 }),
+      ev(7, 'ctx.edit', { op: 'remove', anchorSeq: 6 }),
+      ev(8, 'user.msg', { text: '分隔', source: 'agent-message' }),
+      ev(9, 'ctx.edit', { op: 'remove', anchorSeq: 7 }),
+    ])
+    const dividers = items.filter(i => i.kind === 'divider')
+    expect(dividers.length).toBe(4)
+  })
 })
 
 describe('活动条带分组与摘要', () => {

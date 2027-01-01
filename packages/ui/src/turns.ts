@@ -216,6 +216,7 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
   const items: TimelineItem[] = []
   const state: { cur: AssistantTurn | null } = { cur: null }
   let lastReqTs = 0
+  let lastCtxMerge: { block: any; op: string; count: number } | null = null
   const toolByCall = new Map<string, ToolPair>()
   const toolKeyCount = new Map<string, number>()
   // 上下文条目顺序号：ctx.edit 的 anchorSeq 是全局事件序号，直接显示成「第 N 条」会误导
@@ -312,6 +313,7 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
 
   for (const ev of evs) {
     if (typeof ev.ts === 'number') lastEvTs = Math.max(lastEvTs, ev.ts)
+    if (ev.t !== 'ctx.edit') lastCtxMerge = null
     switch (ev.t) {
       case 'user.msg': {
         const p = ev.payload || {}
@@ -417,10 +419,27 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
         closeTurn()
         break
       }
-      default: {
-        const ord = ev.t === 'ctx.edit' ? msgOrdinal.get(ev.payload?.anchorSeq) : undefined
-        if (ev.t === 'ctx.edit' && ev.payload?.op === 'insert') noteMsgSeq(ev)
+      case 'ctx.edit': {
+        // 同一批连续相同 op 的 ctx.edit 合并成一条分隔行，避免批量裁切几十条刷屏
+        const p = ev.payload || {}
+        const op = String(p.op || '')
+        if (lastCtxMerge && lastCtxMerge.op === op) {
+          lastCtxMerge.count++
+          lastCtxMerge.block.text = `已${CTX_OP_LABELS[op] || '调整'}上下文 · 共 ${lastCtxMerge.count} 条`
+          break
+        }
+        const ord = msgOrdinal.get(p.anchorSeq)
+        if (op === 'insert') noteMsgSeq(ev)
         const n = noticeText(ev, ord)
+        if (n) {
+          pushDivider(ev, n.text, n.tone)
+          const block = state.cur ? state.cur.blocks[state.cur.blocks.length - 1] : items[items.length - 1]
+          lastCtxMerge = block && block.kind === 'divider' ? { block, op, count: 1 } : null
+        }
+        break
+      }
+      default: {
+        const n = noticeText(ev)
         if (n) pushDivider(ev, n.text, n.tone)
         else if (ev.t === 'approval.decided' || ev.t === 'plan.proposed' || ev.t === 'approval.requested') {
           // 审批类事件不产生分隔行；content 已在审批卡和工具行中体现

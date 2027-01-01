@@ -477,6 +477,53 @@ describe('附件上传 API 与会话命名', () => {
     expect(ce.status).toBe(400)
   })
 
+  test('truncate 报价 inclusive 与真实提交结果完全一致；批量裁切含非法项时整体拒绝零落盘', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const headers = { cookie, 'content-type': 'application/json' }
+    host.store.grant(host.store.deviceList()[0].id, 's1')
+    host.commit([1, 2, 3, 4].map((n) => ({
+      t: 'user.msg' as const, projectId: 'p1', sessionId: 's1',
+      payload: { text: `段落${n} ` + String(n).repeat(1500 + n * 100), source: 'user' as const },
+    })))
+
+    const getItems = async () => (await (await fetch(`${base}/api/context/s1`, { headers })).json()).items as any[]
+    const before = await getItems()
+    expect(before.length).toBe(4)
+    const anchorSeq = before[1].seq
+
+    const quote = async (inclusive: boolean) => (await (await fetch(`${base}/api/ctx/quote`, {
+      method: 'POST', headers, body: JSON.stringify({ sessionId: 's1', ops: [{ op: 'truncate', anchorSeq, inclusive }] }),
+    })).json())
+    const qIncl = await quote(true)
+    const qExcl = await quote(false)
+    // 含锚点应比不含锚点多保留该条正文的 token
+    expect(qIncl.estimateTokens).toBeGreaterThan(qExcl.estimateTokens)
+
+    const tr = await fetch(`${base}/api/ctxedit`, {
+      method: 'POST', headers, body: JSON.stringify({ sessionId: 's1', op: 'truncate', anchorSeq, inclusive: true }),
+    })
+    expect(tr.status).toBe(200)
+    const afterTrunc = await getItems()
+    expect(afterTrunc.map((i) => i.seq)).toEqual(before.slice(0, 2).map((i) => i.seq))
+    const estAfter = await (await fetch(`${base}/api/context/estimate/s1`, { headers })).json()
+    expect(qIncl.estimateTokens).toBe(estAfter.estimateTokens)
+
+    // 批量里第 2 条 op 非法：第一条 remove 也绝不能落盘
+    const badBatch = await fetch(`${base}/api/ctxedit`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ sessionId: 's1', ops: [{ op: 'remove', anchorSeq: before[0].seq }, { op: 'not-an-op', anchorSeq }] }),
+    })
+    expect(badBatch.status).toBe(400)
+    const tooMany = await fetch(`${base}/api/ctxedit`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ sessionId: 's1', ops: Array.from({ length: 5001 }, () => ({ op: 'remove', anchorSeq })) }),
+    })
+    expect(tooMany.status).toBe(400)
+    const afterBad = await getItems()
+    expect(afterBad.map((i) => i.seq)).toEqual(afterTrunc.map((i) => i.seq))
+  })
+
   test('回放接口已移除；/api/session/:id 返回 usageSeq 与 usage', async () => {
     const { base, token, host } = setup()
     const cookie = await bootstrap(base, token)

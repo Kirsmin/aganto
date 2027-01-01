@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { store, toast } from '../store'
 import { api } from '../api'
 import { fmtTok, blobImageSrc, TOOL_OUTCOME_LABELS } from '../utils'
 import { toolIcon } from '../toolsMeta'
 import {
   ROLE_FILTERS, roleLabel, roleTagClass, filterByRole, countByRole,
-  toolCallSummary, previewText, type RoleFilter,
+  toolCallSummary, previewText, buildRangeTruncateOps, moveFocusSeq, type RoleFilter, type FocusNavAction,
 } from '../contextItems'
+import { isEditableTarget } from '../approvalKeys'
+import { dialogStack } from '../dialogStack'
 import Icon from '../components/Icon.vue'
 import Dialog from '../components/ui/Dialog.vue'
 import SegmentedControl from '../components/ui/SegmentedControl.vue'
@@ -27,6 +29,8 @@ const quoting = ref(false)
 const busy = ref(false)
 const roleFilter = ref<RoleFilter>('all')
 const viewMode = ref<'edit' | 'model'>('edit')
+const focusSeq = ref<number | null>(null)
+const listEl = ref<HTMLElement | null>(null)
 
 const expandedText = reactive<Record<string, boolean>>({})
 const expandedArgs = reactive<Record<string, boolean>>({})
@@ -58,16 +62,52 @@ async function load() {
     for (const k of Object.keys(sel)) {
       if (!alive.has(Number(k))) delete sel[Number(k)]
     }
+    if (focusSeq.value != null && !alive.has(focusSeq.value)) focusSeq.value = null
     quote.value = null
   } catch (e: any) { toast('读取上下文失败：' + e.message, true) }
   finally { if (store.sessionId === sid) loadingCtx.value = false }
 }
 
-function setFilter(f: RoleFilter) { roleFilter.value = f }
+function setFilter(f: RoleFilter) {
+  roleFilter.value = f
+  if (focusSeq.value != null && !filteredItems.value.some(h => h.seq === focusSeq.value)) focusSeq.value = null
+}
 function toggleSel(seq: number) {
   const item = items.value.find(h => h.seq === seq)
   if (item?.isCompaction) return
   sel[seq] = !sel[seq]
+}
+function onRowClick(seq: number) {
+  focusSeq.value = seq
+  toggleSel(seq)
+}
+
+const NAV_KEY_ACTION: Record<string, FocusNavAction> = { u: 'up', d: 'down', t: 'start', b: 'end' }
+function navFocus(action: FocusNavAction) {
+  if (viewMode.value !== 'edit') return
+  const next = moveFocusSeq(filteredItems.value, focusSeq.value, action)
+  focusSeq.value = next
+  if (next == null) return
+  void nextTick(() => {
+    const root = listEl.value
+    if (!root) return
+    const el = Array.from(root.querySelectorAll<HTMLElement>('.ctx-row')).find(r => Number(r.dataset.seq) === next)
+    if (!el) return
+    el.focus({ preventScroll: true })
+    el.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+function onCtxKeydown(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+  if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+  if (dialogStack.count > 1 || viewMode.value !== 'edit') return
+  const t = e.target as HTMLElement | null
+  if (isEditableTarget(t?.tagName, !!t?.isContentEditable)) return
+  const action = NAV_KEY_ACTION[String(e.key || '').toLowerCase()]
+  if (!action) return
+  e.preventDefault()
+  navFocus(action)
 }
 
 const selectableItems = computed(() => items.value.filter(h => !h.isCompaction))
@@ -111,13 +151,18 @@ async function doRemove() {
   finally { busy.value = false }
 }
 
-function doTruncate() {
-  const s = selectedSeqs.value
-  if (!s.length) { toast('请先勾选要保留到哪一条', true); return }
-  // 以当前渲染顺序的“最后一条所选”为锚点，显式 inclusive（不再用 max(seq)+1 的数值 hack）
-  const ordered = items.value.filter((h: any) => sel[h.seq])
-  const anchorSeq = ordered[ordered.length - 1]?.seq ?? s[s.length - 1]
-  runOp({ op: 'truncate', anchorSeq, inclusive: true }, '截断')
+async function doTruncateRange() {
+  const ops = buildRangeTruncateOps(filteredItems.value, selectedSeqs.value)
+  if (ops.length < 2) { if (selectedSeqs.value.length < 2) toast('请至少勾选两条以截断此范围', true); return }
+  if (!store.sessionId || busy.value) return
+  busy.value = true
+  try {
+    // 删除当前可见列表中首个与末个所选位置之间的整段（含未勾选项），一次事务提交
+    await api.ctxEditMany(store.sessionId, ops)
+    toast(`已截断 ${ops.length} 条记录`)
+    await load()
+  } catch (e: any) { toast('截断失败：' + e.message, true) }
+  finally { busy.value = false }
 }
 
 function doInsert() {
@@ -231,8 +276,14 @@ function mToolCalls(m: any): any[] {
   return Array.isArray(m?.tool_calls) ? m.tool_calls.map((tc: any) => ({ name: tc.function?.name || tc.name || 'tool', arguments: tc.function?.arguments ?? '' })) : []
 }
 
-onMounted(load)
-onUnmounted(() => clearTimeout(quoteTimer))
+onMounted(() => {
+  load()
+  window.addEventListener('keydown', onCtxKeydown)
+})
+onUnmounted(() => {
+  clearTimeout(quoteTimer)
+  window.removeEventListener('keydown', onCtxKeydown)
+})
 </script>
 
 <template>
@@ -279,10 +330,17 @@ onUnmounted(() => clearTimeout(quoteTimer))
         <div v-if="viewMode === 'edit'" class="ctx-pane">
           <div class="ctx-tools">
             <button class="lnk muted" type="button" @click="selAll">{{ allVisibleSelected ? '取消全选' : (roleFilter === 'all' ? '全选' : '全选当前筛选') }}</button>
+            <span class="ctx-nav" role="group" aria-label="焦点导航">
+              <button class="nav-btn" type="button" title="焦点上一条 (U)" data-testid="ctx-nav-up" :disabled="!filteredItems.length" @click="navFocus('up')">↑</button>
+              <button class="nav-btn" type="button" title="焦点下一条 (D)" data-testid="ctx-nav-down" :disabled="!filteredItems.length" @click="navFocus('down')">↓</button>
+              <span class="nav-pair">
+                <button class="nav-btn" type="button" title="跳到首条 (T)" data-testid="ctx-nav-start" :disabled="!filteredItems.length" @click="navFocus('start')">始</button><button class="nav-btn" type="button" title="跳到末条 (B)" data-testid="ctx-nav-end" :disabled="!filteredItems.length" @click="navFocus('end')">末</button>
+              </span>
+            </span>
             <span class="sel-count">{{ selectedSeqs.length ? `已选 ${selectedSeqs.length}` : '' }}</span>
             <span class="sp"></span>
             <button class="btn xs sec" type="button" :disabled="busy || !selectedSeqs.length" @click="doRemove">移除</button>
-            <button class="btn xs sec" type="button" :disabled="busy || !selectedSeqs.length" title="仅保留到所选的最后一条（含该条）" @click="doTruncate">截断至此</button>
+            <button class="btn xs sec" type="button" :disabled="busy || selectedSeqs.length < 2" title="截断所选起止位置之间的范围（含区间内未勾选项）" data-testid="ctx-truncate-range" @click="doTruncateRange">截断此范围</button>
             <button class="icon-btn xs" type="button" title="所选条目上移" :disabled="busy || !selectedSeqs.length" @click="doReorder(-1)"><Icon name="arrow-up" size="sm" /></button>
             <button class="icon-btn xs" type="button" title="所选条目下移" :disabled="busy || !selectedSeqs.length" @click="doReorder(1)"><Icon name="arrow-down" size="sm" /></button>
             <button class="btn xs" :class="showInsert ? 'sec' : 'outline'" type="button" :disabled="busy" @click="showInsert = !showInsert">{{ showInsert ? '取消插入' : '插入' }}</button>
@@ -321,15 +379,16 @@ onUnmounted(() => clearTimeout(quoteTimer))
             </div>
           </div>
 
-          <div class="ctx-list">
+          <div ref="listEl" class="ctx-list">
             <div
               v-for="h in filteredItems" :key="h.seq"
-              class="ctx-row" :class="{ sel: sel[h.seq] && !h.isCompaction, 'ctx-row-compact': !!h.isCompaction }"
+              class="ctx-row" :class="{ sel: sel[h.seq] && !h.isCompaction, focused: focusSeq === h.seq, 'ctx-row-compact': !!h.isCompaction }"
               :data-seq="h.seq" :data-role="h.role" :data-compaction="h.isCompaction ? '1' : undefined"
-              @click="toggleSel(h.seq)"
+              tabindex="-1"
+              @click="onRowClick(h.seq)"
             >
               <div class="ctx-row-head">
-                <input type="checkbox" :checked="!!sel[h.seq]" :disabled="!!h.isCompaction" aria-label="选择该条上下文" @click.stop="toggleSel(h.seq)" />
+                <input type="checkbox" :checked="!!sel[h.seq]" :disabled="!!h.isCompaction" aria-label="选择该条上下文" @click.stop="onRowClick(h.seq)" />
                 <span class="seq mono">#{{ h.seq }}</span>
                 <span class="role-tag" :class="h.isCompaction ? 'rt-compact' : roleTagClass(h.role)">{{ h.isCompaction ? '压缩摘要' : roleLabel(h.role) }}</span>
                 <span v-if="h.isCompaction" class="tag warn">不可单独移除</span>
@@ -475,6 +534,18 @@ onUnmounted(() => clearTimeout(quoteTimer))
   padding: 8px var(--space-5); border-bottom: var(--p-hairline) solid var(--color-subtle);
 }
 .sel-count { font-size: var(--text-2xs); color: var(--color-text-faint); }
+.ctx-nav { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
+.nav-pair { display: inline-flex; align-items: center; margin-left: 2px; }
+.nav-pair .nav-btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.nav-pair .nav-btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: -1px; }
+.nav-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 24px; height: 24px; padding: 0 6px; box-sizing: border-box;
+  border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-xs);
+  background: transparent; color: var(--color-text-muted); font-size: var(--text-xs); line-height: 1; cursor: pointer;
+}
+.nav-btn:hover:not(:disabled) { background: var(--color-hover); color: var(--color-text); }
+.nav-btn:disabled { opacity: 0.45; cursor: default; }
 
 .impact-bar {
   flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2);
@@ -503,6 +574,8 @@ onUnmounted(() => clearTimeout(quoteTimer))
 }
 .ctx-row:hover { border-color: var(--color-line-strong); }
 .ctx-row.sel { border-color: var(--color-accent-bd); background: var(--color-accent-soft); }
+.ctx-row.focused { outline: 2px solid var(--color-accent-bd); outline-offset: -1px; }
+.ctx-row:focus { outline: 2px solid var(--color-accent-bd); outline-offset: -1px; }
 .ctx-row-head { display: flex; align-items: center; gap: var(--space-2); padding: 8px 12px 0; }
 .ctx-row.sel .ctx-row-head :deep(input) { accent-color: var(--color-accent); }
 .seq { color: var(--color-text-faint); font-size: var(--text-2xs); flex: none; }

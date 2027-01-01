@@ -57,3 +57,42 @@ export function previewText(text: string, expanded: boolean, limit = DEFAULT_TEX
   if (expanded || s.length <= limit) return { text: s, truncated: false, total: s.length }
   return { text: s.slice(0, limit), truncated: true, total: s.length }
 }
+
+/**
+ * 截断此范围：按可见列表中第一个与最后一个所选位置截取连续区间（含区间内未勾选条目，跳过压缩摘要），
+ * 展开为批量 remove 操作。可选中条目少于 2 个时返回空数组。
+ */
+export function buildRangeTruncateOps(
+  visibleItems: Array<{ seq: number; isCompaction?: boolean }>,
+  selected: Iterable<number>,
+): Array<{ op: 'remove'; anchorSeq: number }> {
+  const selSet = selected instanceof Set ? selected : new Set(selected)
+  const positions: number[] = []
+  visibleItems.forEach((h, i) => { if (!h.isCompaction && selSet.has(h.seq)) positions.push(i) })
+  if (positions.length < 2) return []
+  const lo = positions[0]
+  const hi = positions[positions.length - 1]
+  const ops: Array<{ op: 'remove'; anchorSeq: number }> = []
+  for (let i = lo; i <= hi; i++) {
+    const h = visibleItems[i]
+    if (!h.isCompaction) ops.push({ op: 'remove', anchorSeq: h.seq })
+  }
+  return ops
+}
+
+export type FocusNavAction = 'up' | 'down' | 'start' | 'end'
+
+/** 焦点导航：在当前可见列表内移动焦点序号（不改动勾选）；两端收敛不循环；无当前焦点时 down→首条、up→末条 */
+export function moveFocusSeq(
+  visibleItems: Array<{ seq: number }>,
+  currentSeq: number | null,
+  action: FocusNavAction,
+): number | null {
+  if (!visibleItems.length) return null
+  if (action === 'start') return visibleItems[0].seq
+  if (action === 'end') return visibleItems[visibleItems.length - 1].seq
+  const idx = currentSeq == null ? -1 : visibleItems.findIndex(h => h.seq === currentSeq)
+  if (idx === -1) return action === 'down' ? visibleItems[0].seq : visibleItems[visibleItems.length - 1].seq
+  const next = Math.min(visibleItems.length - 1, Math.max(0, idx + (action === 'down' ? 1 : -1)))
+  return visibleItems[next].seq
+}

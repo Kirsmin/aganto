@@ -649,23 +649,28 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
 
   app.post('/api/ctxedit', async (c) => {
     const raw = await c.req.json()
-    // 批量：{ sessionId, ops: [{op, anchorSeq, ...}] } → 一次事务、一次广播
+    // 批量：{ sessionId, ops: [{op, anchorSeq, ...}] } → 先全量校验，再一次事务、一次广播（非法则零落盘）
     if (raw && Array.isArray(raw.ops)) {
       const sessionId = String(raw.sessionId ?? '')
       if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
       const rt = host.runtime(sessionId)
       if (rt.header.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
-      const events = raw.ops.map((op: any) => {
-        const body = CtxEditRequest.parse({ ...op, sessionId })
-        return {
-          t: 'ctx.edit' as const, projectId: rt.header.projectId, sessionId,
-          payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, inclusive: body.inclusive, message: body.message, order: body.order },
-        }
-      })
+      if (raw.ops.length > 5000) return c.json({ error: '单次批量操作过多（上限 5000 条）' }, 400)
+      let bodies: Array<ReturnType<typeof CtxEditRequest.parse>>
+      try {
+        bodies = raw.ops.map((op: any) => CtxEditRequest.parse({ ...op, sessionId }))
+      } catch {
+        return c.json({ error: '裁切操作参数不合法' }, 400)
+      }
+      const events = bodies.map((body) => ({
+        t: 'ctx.edit' as const, projectId: rt.header.projectId, sessionId,
+        payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, inclusive: body.inclusive, message: body.message, order: body.order },
+      }))
       const committed = host.commit(events)
       return c.json({ ok: true, seqs: committed.map((e) => e.seq) })
     }
-    const body = CtxEditRequest.parse(raw)
+    let body: ReturnType<typeof CtxEditRequest.parse>
+    try { body = CtxEditRequest.parse(raw) } catch { return c.json({ error: '裁切操作参数不合法' }, 400) }
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
     const rt = host.runtime(body.sessionId)
     if (rt.header.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
@@ -677,16 +682,25 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
   })
 
   app.post('/api/ctx/quote', async (c) => {
-    const { sessionId, ops } = await c.req.json()
+    const rawBody = await c.req.json()
+    const sessionId = String(rawBody?.sessionId ?? '')
     if (!requireGrant(c, sessionId)) return c.json({ error: '未授权' }, 403)
+    const rawOps = Array.isArray(rawBody?.ops) ? rawBody.ops : []
+    if (rawOps.length > 5000) return c.json({ error: '单次报价操作过多（上限 5000 条）' }, 400)
+    let parsedOps: Array<ReturnType<typeof CtxEditRequest.parse>>
+    try {
+      parsedOps = rawOps.map((op: any) => CtxEditRequest.parse({ ...op, sessionId }))
+    } catch {
+      return c.json({ error: '报价操作参数不合法' }, 400)
+    }
     const events = host.store.sessionEvents(sessionId)
     const provider = providerForContext(sessionId)
     const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
-    // 基准与虚拟应用都走完整 renderContext（含 system prompt / lint / 预算），保证差值可比
+    // 基准与虚拟应用都走完整 renderContext（含 system prompt / lint / 预算），保证差值可比；inclusive 与真实提交保持一致
     const baseTokens = Math.round(renderEventsFor(sessionId, events).estimateTokens * calib)
-    const pseudo = (ops ?? []).map((op: any, i: number) => ({
+    const pseudo = parsedOps.map((body, i) => ({
       t: 'ctx.edit', seq: 1e9 + i, ts: 0, projectId: '', sessionId, runId: null, branchId: '', schemaVersion: 1,
-      payload: { op: op.op, anchorSeq: op.anchorSeq, position: op.position, message: op.message, order: op.order },
+      payload: { op: body.op, anchorSeq: body.anchorSeq, position: body.position, inclusive: body.inclusive, message: body.message, order: body.order },
     })) as Extract<Event, { t: 'ctx.edit' }>[]
     const est = Math.round(renderEventsFor(sessionId, [...events, ...pseudo]).estimateTokens * calib)
     return c.json({ baseTokens, estimateTokens: est, deltaTokens: est - baseTokens })
