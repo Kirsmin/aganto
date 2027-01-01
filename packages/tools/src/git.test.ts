@@ -318,7 +318,7 @@ describe('git 安全行为（execute）', () => {
     gitSync(['push', 'origin', 'HEAD', '--tags'], workDir)
 
     const { ctx } = makeCtx(workDir)
-    expect(gitTool.readonlyFor({ op: 'ls-remote' } as any)).toBe(true)
+    expect(gitTool.readonlyFor?.({ op: 'ls-remote' } as any, {} as any)).toBe(true)
     const all = await gitTool.execute({ op: 'ls-remote' }, ctx)
     expect(all.isError).toBeFalsy()
     expect(text(all)).toContain('refs/tags/v1.2.3')
