@@ -32,11 +32,11 @@ const out = '// @ts-nocheck\n' + lines.join('\n') + '\nexport default {\n' + ent
 const changedUi = writeIfChanged(path.join(root, 'packages/host/src/ui-embed.generated.ts'), out)
 console.log(`embedded ${files.length} ui files${changedUi ? '' : ' (unchanged)'}`)
 
-// ripgrep 二进制内嵌（单二进制 Grep 工具依赖；构建机平台二进制）
+// ripgrep 二进制内嵌（单二进制 Grep 工具依赖；默认构建机平台二进制，交叉编译可用 AGANTO_RG_BIN 指定目标架构 rg）
 try {
   const { createRequire } = await import('node:module')
   const req = createRequire(path.join(root, 'packages/tools/package.json'))
-  const rgPath: string = req('@vscode/ripgrep').rgPath
+  const rgPath: string = process.env.AGANTO_RG_BIN || req('@vscode/ripgrep').rgPath
   if (fs.existsSync(rgPath)) {
     // 写相对路径（不把构建机绝对路径写进生成源；同一机器重复构建幂等）
     let rel = path.relative(path.join(root, 'packages/host/src'), rgPath).replace(/\\/g, '/')

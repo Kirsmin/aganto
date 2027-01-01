@@ -8,3 +8,5 @@ README.md
 bun.lock.bak
 AGENTS.md
 ModelProxy-UI.zip
+push-and-mirror.py
+__pycache__/
