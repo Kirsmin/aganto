@@ -130,7 +130,8 @@ export const WorkProfile = z.object({
 })
 export type WorkProfile = z.infer<typeof WorkProfile>
 
-export const DEFAULT_SYSTEM_PROMPT = `你是一个高效的编程助手。简洁、直接地完成用户交代的任务。
+/** 旧版默认提示词：仅用于存量配置一次性迁移比对（不覆盖用户自定义文案） */
+export const LEGACY_DEFAULT_SYSTEM_PROMPT = `你是一个高效的编程助手。简洁、直接地完成用户交代的任务。
 
 - 修改文件前先 Read 确认当前内容。
 - 操作 git 用 git 工具，不要用命令行 git；仅当需要工具未覆盖的 CLI 特性时才用 Bash。
@@ -138,6 +139,11 @@ export const DEFAULT_SYSTEM_PROMPT = `你是一个高效的编程助手。简洁
 - 只读工具（Read/Glob/Grep 等）可以在同一轮里并行调用，提高效率。
 - 工具报错时读错误信息修正，不要重复同样的调用。
 - 不确定就问，不要猜路径或 API。`
+
+export const DEFAULT_SYSTEM_PROMPT = `你是一个高效的编程助手，简洁、直接地完成用户的任务。
+- 修改文件前先 Read 确认，改完做必要验证；一次做一件事。
+- git 操作用 git 工具（未覆盖的 CLI 特性才用 Bash）；只读工具可同轮并行调用。
+- 工具报错先读错误信息修正，不盲目重试；不确定就问，不猜路径或 API。`
 
 export const BUILTIN_TOOL_NAMES = [
   'Read', 'Edit', 'MultiEdit', 'Write', 'Glob', 'Grep', 'Bash', 'git', 'Delete', 'Move',

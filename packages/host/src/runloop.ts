@@ -13,12 +13,10 @@ export const PLAN_MODE_PROMPT =
   '当前处于计划模式：先充分调研现状，只做只读操作，不要修改文件或变更环境。调研中若存在影响方案的关键歧义，可先用 ask_user_question 向用户弹窗提问澄清（无需等 present_plan 之后）。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更（用户同意时可能附带补充说明，届时直接按补充说明与计划一并执行，无需重新呈递计划）。'
 
 export const TODO_PROMPT =
-  '当前会话启用了 TodoWrite（任务清单）工具。复杂任务（需要拆分为多个步骤、跨多个文件/模块协作、或预计需多轮工具调用才能完成）应当使用 TodoWrite 建立并维护任务清单；一两步即可完成的简单任务不必使用。\n' +
-  '- 更新列表（action="set"）：创建新计划或整体重排，覆盖整个列表（传 todos）。\n' +
-  '- 修正列表（action="revise"）：局部修改当前列表（edits 按序号改内容/状态、remove 按序号删除、append 追加新任务），无需重发整份列表。\n' +
-  '- 开始某项（action="start"）：开始处理某项时立即调用（传 index 或 indices），使其标记为进行中。\n' +
-  '- 完成某项（action="complete"）：完成某项后及时调用（传 index 或 indices），不要囤积到最后一次性补标。\n' +
-  '序号均从 1 开始；保持清单与实际进度同步，并根据 system-reminder 核对当前状态。'
+  '复杂多步任务用 TodoWrite 建立任务清单，并在开始/完成各项或调整计划时及时更新状态（一两步的简单任务不必使用；action 参数用法见工具描述）。'
+
+export const SUBAGENT_PROMPT =
+  '子代理特性：subagent 默认（run_in_background=false）会同步等待并直接返回子代理结果；后台模式（run_in_background=true）启动后立即返回，子代理完成后会自动以消息召回（唤醒）你并附上结果。若串行任务只是等待后台子代理的结果，不要调用 agent_output 反复轮询，直接结束本轮回答即可，完成后会自动唤醒你继续（也可趁此并行推进互不依赖的工作）。'
 
 export const TODO_REMINDER_INTERVAL = 8
 
@@ -117,13 +115,14 @@ export class RunLoop {
     const rt = this.host.runtime(sessionId)
     const env = this.ensureEnv(rt, profile)
     const todoSuffix = profile.tools.includes('TodoWrite') ? `\n\n${TODO_PROMPT}` : ''
+    const subSuffix = (profile.tools.includes('subagent') || profile.tools.includes('*')) ? `\n\n${SUBAGENT_PROMPT}` : ''
     const planSuffix = this.host.planModeEffective(sessionId) ? `\n\n${PLAN_MODE_PROMPT}` : ''
     const mode = this.host.sessionPermission(sessionId)
     const reviewText = this.host.config.settings.approval.reviewMode === 'model'
       ? '审核模式（敏感规则命中项先由审核模型裁决，拿不准或异常时转人工）'
       : '规则模式（敏感规则命中项转人工确认）'
     const permSuffix = `\n\n[权限]\n${permissionRuleSummary(mode)}\n敏感项审核：${reviewText}。需要更高权限时调用 request_permission（用户可在弹窗选择本轮临时或永久）。sudo 命令会触发用户密码弹窗：绝不要求用户在聊天中发送密码，也绝不把密码写进命令或工具参数。`
-    return profile.systemPrompt + env + todoSuffix + planSuffix + permSuffix
+    return profile.systemPrompt + env + todoSuffix + subSuffix + planSuffix + permSuffix
   }
 
   /** 距上次 Todo 更新/提醒满 TODO_REMINDER_INTERVAL 个工具轮且清单非空时，经注入队列在下一次模型请求前以 system-reminder 送达 */

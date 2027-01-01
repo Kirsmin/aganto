@@ -1,6 +1,6 @@
 import {
   Settings, DEFAULT_SETTINGS, ProviderProfile, WorkProfile, DEFAULT_PROFILE, BUILTIN_PROFILES,
-  PluginManifest, resolveProviderModel,
+  PluginManifest, resolveProviderModel, DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPT,
 } from '@aganto/schema'
 import type { Store } from '@aganto/store'
 import { applyProviderTier } from './llm.js'
@@ -12,6 +12,7 @@ export class Config {
 
   constructor(private store: Store) {
     this.seedBuiltinProfilesOnce()
+    this.migrateDefaultSystemPromptOnce()
   }
 
   private cached<T>(key: string, load: () => T): T {
@@ -62,6 +63,26 @@ export class Config {
       this.store.kvSet(BUILTIN_SEED_KEY, true)
     } catch {
       try { this.store.kvSet(BUILTIN_SEED_KEY, true) } catch { /* 忽略 */ }
+    }
+  }
+
+  /** 存量默认工作模式提示词一次性升级：仅在仍是旧版默认原文时替换，用户自定义文案不覆盖 */
+  private migrateDefaultSystemPromptOnce() {
+    const KEY = 'defaultSystemPromptMigrated:v2'
+    try {
+      if (this.store.kvGet(KEY, false)) return
+      const raw = this.store.kvGet<WorkProfile[] | null>('profiles', null)
+      if (Array.isArray(raw) && raw.length) {
+        const next = raw.map((p) => (p && p.id === 'default' && p.systemPrompt === LEGACY_DEFAULT_SYSTEM_PROMPT)
+          ? { ...p, systemPrompt: DEFAULT_SYSTEM_PROMPT } : p)
+        if (next.some((p, i) => p !== raw[i])) {
+          this.store.kvSet('profiles', WorkProfile.array().parse(next))
+          this.cache.delete('profiles')
+        }
+      }
+      this.store.kvSet(KEY, true)
+    } catch {
+      try { this.store.kvSet(KEY, true) } catch { /* 忽略 */ }
     }
   }
 
