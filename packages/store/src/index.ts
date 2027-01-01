@@ -304,6 +304,27 @@ export class Store {
     return (this.db.query('SELECT * FROM events WHERE session_id=? ORDER BY seq').all(sessionId) as any[]).map((r) => this.hydrate(r, opts))
   }
 
+  /** 会话内按 seq 正向游标分页（seq > afterSeq，严格升序），供长会话完整流式/分页导出使用 */
+  sessionEventsPage(sessionId: string, afterSeq: number, limit = 500, opts: { requestRaw?: boolean } = {}): { events: Event[]; hasMore: boolean } {
+    const lim = Math.max(1, Math.floor(limit))
+    const rows = this.db.query('SELECT * FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?').all(sessionId, afterSeq, lim + 1) as any[]
+    const hasMore = rows.length > lim
+    return { events: rows.slice(0, lim).map((r) => this.hydrate(r, opts)), hasMore }
+  }
+
+  /** 单会话 token 用量汇总（直接查增量维护的 usage 表，无需全量折叠事件） */
+  sessionUsage(sessionId: string): { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number } {
+    const rows = this.db.query('SELECT input_tokens, output_tokens, cache_hit_tokens, cache_miss_tokens FROM usage WHERE session_id=?').all(sessionId) as any[]
+    const total = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
+    for (const r of rows) {
+      total.inputTokens += Number(r.input_tokens) || 0
+      total.outputTokens += Number(r.output_tokens) || 0
+      total.cacheHitTokens += Number(r.cache_hit_tokens) || 0
+      total.cacheMissTokens += Number(r.cache_miss_tokens) || 0
+    }
+    return total
+  }
+
   /** 尾部窗口：最近 limit 条（长会话首屏懒加载），hasMore=还有更早事件 */
   sessionEventsTail(sessionId: string, limit: number, opts: { requestRaw?: boolean } = {}): { events: Event[]; hasMore: boolean } {
     const rows = this.db.query('SELECT * FROM events WHERE session_id=? ORDER BY seq DESC LIMIT ?').all(sessionId, limit + 1) as any[]

@@ -263,6 +263,9 @@ export const Settings = z.object({
     (arr) => Array.isArray(arr) ? arr.filter((r: any) => r?.kind !== 'network') : arr,
     z.array(SensitiveRule).default(DEFAULT_SENSITIVE_RULES),
   ),
+  // 计划模式保护路径黑名单：默认空（不注入规则），用户自己写秘密文件/目录路径或 glob。
+  // 命中后 Bash 访问挂起等待人工授权；计划模式 Bash 本身始终在只读沙箱执行、不限制网络。
+  planRegionBlacklist: z.array(z.string()).default([]),
   hooks: HooksSettings.default({}),
   mcpServers: z.array(McpServerConfig).default([]),
 })

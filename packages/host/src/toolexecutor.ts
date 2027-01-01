@@ -3,11 +3,13 @@ import * as path from 'node:path'
 import * as fs from 'node:fs'
 import { newId, GIT_READONLY_OPS, type NewEvent, type JournalEntry, type PlanItem, type TodoItem, type PermissionMode } from '@aganto/schema'
 import {
-  analyzeBashReadOnly, containsSudoCommand, buildBashSpawnPlan, stopSystemdUnit,
+  containsSudoCommand, buildBashSpawnPlan, stopSystemdUnit,
   type ToolContext, type FileOpMeta, type ToolResultValue, type BashSandboxSpec,
 } from '@aganto/tools'
 import { scanIntent, resultEntries } from './fsjournal.js'
 import { evaluatePlan, evaluateCapability, memoryCovers, memoryKeysOf, resolveRealPath, sessionRulesCover, modifiedPlanWithinBounds } from './gate.js'
+import { HoldQueue } from './holdqueue.js'
+import { matchPlanRegionBlacklist } from './plan-blacklist.js'
 import { diffText, type Host, type ActiveRun, type Job } from './host.js'
 import { readProcStat } from './jobs.js'
 import { takeWorkspaceSnapshot, snapshotJournalEntries, type SnapStamp } from './wssnapshot.js'
@@ -196,7 +198,7 @@ export class ToolExecutor {
     const ctx = this.makeToolContext(sessionId, active.abort.signal, deadlineMs, [], { callId })
     const readonly = ht.def ? (ht.def.readonly || ht.def.readonlyFor?.(argv, ctx) === true) : ht.readonly
     const destructive = ht.def ? ht.def.destructiveFor?.(argv, ctx) === true : ht.mcp ? ht.mcp.destructive : ht.plugin!.destructive
-    let resourceKeys = ht.def
+    const resourceKeys = ht.def
       ? ht.def.resourceKeys(argv, ctx)
       : ht.mcp
         ? ['unknown']
@@ -208,20 +210,9 @@ export class ToolExecutor {
       const url = String(argv?.url ?? '')
       intent = { kind: 'network', resourceKeys: url ? [url] : [], summary: intent.summary }
     }
-    let readOnlyCmd = false
-    if (ht.name === 'Bash' && typeof argv?.command === 'string') {
-      const effCwd = argv.cwd ? path.resolve(ctx.cwd, argv.cwd) : ctx.cwd
-      const ro = analyzeBashReadOnly(argv.command, effCwd)
-      if (ro.readOnly) {
-        readOnlyCmd = true
-        resourceKeys = [...new Set([...ro.paths, `cmd:${argv.command}`])]
-        intent = { ...intent, resourceKeys }
-      }
-    }
     const preview = this.previewFor(ht.name, argv, ctx)
     return {
       callId, tool: ht.name, argv, resourceKeys, readonly,
-      ...(readOnlyCmd ? { readOnlyCmd: true } : {}),
       destructive, intent, preview,
     }
   }
@@ -236,9 +227,8 @@ export class ToolExecutor {
       if (!host.interactive) return { kind: 'deny', reason: '非交互模式不支持提权弹窗' }
       return { kind: 'exec' }
     }
-    if (item.tool === 'Bash' && containsSudoCommand(String(item.argv?.command ?? ''))) {
+    if (item.tool === 'Bash' && !planOn && containsSudoCommand(String(item.argv?.command ?? ''))) {
       if (!host.interactive) return { kind: 'deny', reason: '非交互模式不支持 sudo 密码审核，命令未执行' }
-      if (planOn) return { kind: 'deny', reason: '计划模式禁止执行 sudo 命令；请使用只读命令调研并通过 present_plan 呈递计划，获批后再执行' }
     }
 
     if (item.tool === 'present_plan' && !planOn) {
@@ -251,22 +241,15 @@ export class ToolExecutor {
     }
     if (!planOn) return { kind: 'exec' }
 
-    if (item.tool === 'Bash') {
-      if (item.argv?.run_in_background) {
-        return { kind: 'deny', reason: '计划模式不允许启动后台任务（run_in_background）。请运行前台只读命令调研，或调用 present_plan 呈递计划。' }
-      }
-      if (item.readOnlyCmd) return { kind: 'exec' }
-      return {
-        kind: 'deny',
-        reason: '计划模式下仅允许只读命令（如 ls、cat、grep、find、git status）。该命令未执行、未修改磁盘；请继续只读调研并通过 present_plan 呈递计划等待用户按钮同意。',
-      }
-    }
+    // 计划模式 Bash：不做静态白名单准入，全部放行进 readonly systemd 沙箱（网络不限），由内核强制只读。
+    // 命令参数错误/未读即编辑由工具自身返回精确错误；仅用户配置的 planRegionBlacklist 命中项在主循环走挂起授权队列。
+    if (item.tool === 'Bash') return { kind: 'exec' }
     if (PLAN_SAFE_TOOLS.has(item.tool)) return { kind: 'exec' }
     if (item.tool === 'git' && GIT_READONLY_OPS.has(String(item.argv?.op ?? ''))) return { kind: 'exec' }
     if (!host.builtin.has(item.tool) && item.readonly) return { kind: 'exec' }
     return {
       kind: 'deny',
-      reason: `计划模式：在用户通过 present_plan 按钮确认计划前，禁止调用 ${item.tool} 修改文件或产生副作用。本次调用未执行、未修改磁盘；请继续只读调研，完成后调用 present_plan 呈递简要执行计划。`,
+      reason: `计划模式为只读模式：在用户通过 present_plan 按钮确认计划前，禁止调用直接改盘/产生宿主副作用的工具 ${item.tool}（本次调用未执行、未修改磁盘；处置类型：拒绝）。Bash 可在只读沙箱内自由运行只读与远端查询命令；如需修改文件或系统，请完成只读调研后调用 present_plan 呈递执行计划。`,
     }
   }
 
@@ -345,12 +328,30 @@ export class ToolExecutor {
       evaluatePlan({ items: arr, mode: mode ?? host.sessionPermission(sessionId), rules, projectPath, workspaceRoots })
     const capabilityOf = (it: PlanItem) =>
       evaluateCapability({ item: it, mode: host.sessionPermission(sessionId), projectPath, workspaceRoots, cwd: rt.header.cwd })
-    const classify = (it: PlanItem): { type: 'deny' | 'sudo' | 'normal'; reason: string } => {
+    const classify = (it: PlanItem): { type: 'deny' | 'sudo' | 'normal' | 'hold'; reason: string } => {
       const pol = this.policyFor(sessionId, it)
       if (pol.kind === 'deny') return { type: 'deny', reason: pol.reason }
-      if (it.tool === 'Bash' && containsSudoCommand(String(it.argv?.command ?? ''))) return { type: 'sudo', reason: '' }
+      // 计划模式 Bash 一律留在只读沙箱，不进入宿主机 sudo 密码直跑通道
+      const planBash = it.tool === 'Bash' && host.planModeEffective(sessionId)
+      if (!planBash && it.tool === 'Bash' && containsSudoCommand(String(it.argv?.command ?? ''))) return { type: 'sudo', reason: '' }
       const cap = capabilityOf(it)
       if (cap.kind === 'deny') return { type: 'deny', reason: cap.reason }
+      if (planBash) {
+        const blacklistRules = host.config.settings.planRegionBlacklist ?? []
+        if (blacklistRules.length) {
+          const command = String(it.argv?.command ?? '')
+          const effCwd = it.argv?.cwd ? path.resolve(rt.header.cwd, String(it.argv.cwd)) : rt.header.cwd
+          const pathKeys = it.resourceKeys.filter((k) => !k.startsWith('cmd:') && path.isAbsolute(k))
+          const hits = matchPlanRegionBlacklist({ paths: pathKeys, command, cwd: effCwd }, blacklistRules)
+          if (hits.length) {
+            const detail = hits.map((h) => `规则「${h.rule}」(${h.kind === 'glob' ? 'glob' : '路径'}) 命中目标 ${h.target}`).join('；')
+            return {
+              type: 'hold',
+              reason: `计划模式保护路径命中：${detail}；目标命令：${command.slice(0, 200)}；处置类型：挂起等待人工授权（批准后仍在只读沙箱执行）`,
+            }
+          }
+        }
+      }
       return { type: 'normal', reason: '' }
     }
 
@@ -380,6 +381,35 @@ export class ToolExecutor {
         const state = await this.runOneSudo(sessionId, runId, planId, items[i], items.slice(i), active)
         if (state === 'stop') return
         i++
+        continue
+      }
+
+      // hold：命中保护路径的条目进入通用挂起队列；拒绝只跳过该组，后续条目继续处理
+      if (cls.type === 'hold') {
+        let j = i
+        const reasonMap = new Map<string, string>()
+        while (j < items.length) {
+          const c = classify(items[j])
+          if (c.type !== 'hold') break
+          reasonMap.set(items[j].callId, c.reason)
+          j++
+        }
+        const q = new HoldQueue(host)
+        for (const it of items.slice(i, j)) {
+          q.enqueue({ item: it, reasons: [reasonMap.get(it.callId) || cls.reason], groupKey: 'plan-region-blacklist' })
+        }
+        const st = await q.run(sessionId, active, {
+          planId,
+          execute: async (approved) => {
+            await this.execItems(sessionId, runId, approved, active, [], undefined, planId)
+            return (active.soft || active.abort.signal.aborted) ? 'stop' : 'continue'
+          },
+          reject: (rejected) => {
+            this.denyItems(sessionId, runId, rejected.map((r) => ({ item: r.item, reason: r.message })))
+          },
+        })
+        if (st === 'stopped') return
+        i = j
         continue
       }
 
@@ -679,8 +709,9 @@ export class ToolExecutor {
     // 纵深防御：没有已验证密码授权记录的 sudo 命令绝不进入执行
     const unauth: Array<{ item: PlanItem; reason: string }> = []
     const workItems: PlanItem[] = []
+    const planModeActive = host.planModeEffective(sessionId)
     for (const it of items) {
-      if (it.tool === 'Bash' && containsSudoCommand(String(it.argv?.command ?? '')) && !sudoPasswords?.has(it.callId)) {
+      if (it.tool === 'Bash' && !planModeActive && containsSudoCommand(String(it.argv?.command ?? '')) && !sudoPasswords?.has(it.callId)) {
         unauth.push({ item: it, reason: 'sudo 命令未经用户密码弹窗授权，未执行' })
       } else workItems.push(it)
     }
@@ -753,7 +784,9 @@ export class ToolExecutor {
         const timer = outerDeadlineMs > 0
           ? setTimeout(() => { timedOut = true; ac.abort(); resolveTimeout?.() }, outerDeadlineMs)
           : null
-        const sudoSecret = sudoPasswords?.get(item.callId)
+        // 计划模式纵深防御：绝不向命令注入宿主机 sudo 密码，始终走只读沙箱
+        const inPlanNow = item.tool === 'Bash' && host.planModeEffective(sessionId)
+        const sudoSecret = inPlanNow ? undefined : sudoPasswords?.get(item.callId)
         sudoPasswords?.delete(item.callId) // 立即从 map 移除，仅留在本次 ctx 闭包中，用完即清
         const bashSandbox = this.bashSandboxFor(sessionId, item, !!sudoSecret)
         const ctx = this.makeToolContext(sessionId, ac.signal, ctxDeadlineMs, metas, {

@@ -61,6 +61,15 @@ export function buildGitArgs(argv: Args, paths: string[] = argv.paths ?? []): Gi
       if (e) return fail(e)
       return ok(withDash(['show', ref]))
     }
+    case 'ls-remote': {
+      const remote = argv.remote ?? 'origin'
+      const eRemote = safe('remote', remote, GIT_REMOTE_RE)
+      if (eRemote) return fail(eRemote)
+      const eRef = safe('ref', argv.ref)
+      if (eRef) return fail(eRef)
+      // `--` 必须在 <repository> 之前，隔开仓库名与可选 refs 过滤 pattern（如 refs/tags/*）
+      return ok(['ls-remote', '--', remote, ...(argv.ref ? [argv.ref] : [])])
+    }
     case 'add':
       // 永远带 -- ；无 paths 时 all:true → -A
       return paths.length ? ok(['add', '--', ...paths]) : ok(['add', '-A'])
@@ -132,7 +141,7 @@ async function dirtyTreeError(ctx: ToolContext, timeoutMs: number): Promise<stri
 export const gitTool: ToolDef = {
   name: 'git',
   description:
-    'Run safe git operations (status/diff/log/show/add/commit/branch/switch/stash/blame/restore/push) against the session cwd repository via the git CLI. Every argument is validated: ref/name/remote must not start with "-", push refs may not contain ":" or "+" and push remotes must be a plain configured remote name (no URLs), so option injection (--force, --mirror, --all, +ref:...) is refused; paths are always passed after "--". commit honours paths (commits only those paths, like `git commit -- <paths>`); commit amend:true rewrites history and is treated as destructive (needs approval in auto mode). switch refuses a dirty working tree (untracked included) unless you pass create:true. push is never forced and goes to origin by default. Operations with no op (reset --hard, clean -fd, rebase, filter-branch, worktree, bisect) are unreachable.',
+    'Run safe git operations (status/diff/log/show/ls-remote/add/commit/branch/switch/stash/blame/restore/push) against the session cwd repository via the git CLI. ls-remote queries remote refs read-only (optional remote short name, default origin; optional ref pattern such as refs/tags/*). Every argument is validated: ref/name/remote must not start with "-", push refs may not contain ":" or "+" and push remotes must be a plain configured remote name (no URLs), so option injection (--force, --mirror, --all, +ref:...) is refused; paths are always passed after "--". commit honours paths (commits only those paths, like `git commit -- <paths>`); commit amend:true rewrites history and is treated as destructive (needs approval in auto mode). switch refuses a dirty working tree (untracked included) unless you pass create:true. push is never forced and goes to origin by default. Operations with no op (reset --hard, clean -fd, rebase, filter-branch, worktree, bisect) are unreachable.',
   params: ToolParams.git,
   version: TOOL_VERSION,
   // readonly 是静态属性；只读 op 由 readonlyFor 按参数表达

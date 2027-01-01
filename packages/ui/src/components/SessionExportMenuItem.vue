@@ -69,6 +69,9 @@ onUnmounted(() => clearTimeout(closeTimer))
       <button type="button" class="menu-item sub-opt" role="menuitem" :disabled="busy" @click="run('markdown')">
         <Icon class="mi-icon" name="file-text" size="sm" />Markdown
       </button>
+      <button type="button" class="menu-item sub-opt" role="menuitem" :disabled="busy" data-testid="export-jsonl" @click="run('jsonl')">
+        <Icon class="mi-icon" name="file-text" size="sm" />JSONL（逐行完整事件，适合长会话）
+      </button>
     </div>
   </div>
 </template>

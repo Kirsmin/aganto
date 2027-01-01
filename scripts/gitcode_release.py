@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_notes import build_body  # noqa: E402
+from http_opener import make_proxy_opener  # noqa: E402
 
 ASSETS = ("aganto-linux-amd64", "aganto-linux-arm64")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -40,11 +41,11 @@ def normalize_api_base(raw: str) -> str:
 
 
 class GitCodeReleaser:
-    def __init__(self, token: str, owner: str, repo: str, explicit_api: str = "") -> None:
+    def __init__(self, token: str, owner: str, repo: str, explicit_api: str = "", proxy: str = "", no_proxy: bool = False) -> None:
         self.token = token
         self.owner = owner
         self.repo = repo
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.opener = make_proxy_opener(proxy=proxy, no_proxy=no_proxy)
         candidates: list[str] = []
         if explicit_api:
             candidates.append(normalize_api_base(explicit_api))
@@ -253,6 +254,8 @@ def main() -> int:
     p.add_argument("--owner", default="KirsminX")
     p.add_argument("--repo", default="agantoBuilds")
     p.add_argument("--target-commitish", default="main")
+    p.add_argument("--proxy", default=os.environ.get("RELEASE_PROXY", ""), help="可选代理地址；缺省跟随 HTTP_PROXY/HTTPS_PROXY（未设则直连）")
+    p.add_argument("--no-proxy", action="store_true", help="显式禁用一切代理强制直连")
     args = p.parse_args()
 
     tag = args.tag.strip()
@@ -281,7 +284,7 @@ def main() -> int:
         expected[name] = (len(data), hashlib.sha256(data).hexdigest())
         print(f"本地产物就绪：{fp}（{len(data)} 字节）")
 
-    gc = GitCodeReleaser(token, args.owner, args.repo, explicit_api=os.environ.get("GITCODE_API_URL", ""))
+    gc = GitCodeReleaser(token, args.owner, args.repo, explicit_api=os.environ.get("GITCODE_API_URL", ""), proxy=args.proxy, no_proxy=args.no_proxy)
     gc.select_working_base()
     title = f"Aganto! {tag}"
     t = urllib.parse.quote(tag, safe="")

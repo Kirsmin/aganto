@@ -70,7 +70,7 @@ export const ToolParams = {
     run_in_background: z.boolean().optional(),
   }),
   git: z.object({
-    op: z.enum(['status', 'diff', 'log', 'show', 'add', 'commit', 'branch', 'switch', 'stash', 'blame', 'restore', 'push']),
+    op: z.enum(['status', 'diff', 'log', 'show', 'ls-remote', 'add', 'commit', 'branch', 'switch', 'stash', 'blame', 'restore', 'push']),
     paths: z.array(z.string()).optional(),
     message: z.string().optional(),
     ref: z.string().optional(),
@@ -148,7 +148,7 @@ export type ToolArgs<T extends ToolName> = z.infer<(typeof ToolParams)[T]>
 export function validateGitOp(a: z.infer<typeof ToolParams.git>): { ok: true } | { ok: false; repair: string } {
   const need = (cond: boolean, msg: string) => (cond ? null : { ok: false as const, repair: msg })
   switch (a.op) {
-    case 'status': case 'diff': case 'blame':
+    case 'status': case 'diff': case 'blame': case 'ls-remote':
       return { ok: true }
     case 'log': case 'show':
       return { ok: true }
@@ -170,7 +170,7 @@ export function validateGitOp(a: z.infer<typeof ToolParams.git>): { ok: true } |
 }
 
 // git op 分类（替代已移除的 GIT_UNDO）
-export const GIT_READONLY_OPS = new Set(['status', 'diff', 'log', 'show', 'blame'])
+export const GIT_READONLY_OPS = new Set(['status', 'diff', 'log', 'show', 'blame', 'ls-remote'])
 export const GIT_DESTRUCTIVE_OPS = new Set(['restore']) // 丢弃工作区改动，不可逆
 export const GIT_NETWORK_OPS = new Set(['push'])
 

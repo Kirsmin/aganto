@@ -7,6 +7,7 @@ import { buildApp } from './server.js'
 import { Auth } from './auth.js'
 import { mockProvider, waitFor } from './mock-provider.js'
 import { GIT_READONLY_OPS } from '@aganto/schema'
+import { resetSystemdRunCache } from '@aganto/tools'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -16,6 +17,7 @@ afterEach(() => {
 async function setup(opts: {
   tools?: string[]; permission?: 'readonly' | 'workspace' | 'full' | 'managed'; profileId?: string; providerId?: string; injectAgentsMd?: boolean; interactive?: boolean
   handler?: (body: any) => any
+  reviewer?: (providerId: string, prompt: string) => Promise<string>
 } = {}) {
   const dir = mkTmpDir('aganto-plan-test-')
   const ws = path.join(dir, 'ws'); fs.mkdirSync(ws, { recursive: true })
@@ -27,7 +29,7 @@ async function setup(opts: {
   })
   cleanups.push(() => mock.stop())
   const dataDir = path.join(dir, 'data')
-  const host = new Host({ dataDir, retryDelays: [5, 5, 5, 5, 5], interactive: opts.interactive })
+  const host = new Host({ dataDir, retryDelays: [5, 5, 5, 5, 5], interactive: opts.interactive, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}) })
   cleanups.push(() => { try { host.close() } catch {} })
   host.config.saveProviders([{
     id: 'mock', baseURL: mock.url, apiKey: 'k', model: 'm', thinking: 'off',
@@ -525,5 +527,240 @@ describe('计划批复：同意并附带补充说明', () => {
     expect(decided && decided.t === 'plan.decided' ? decided.payload.feedback : null).toBe(NOTE)
     expect(evs.filter((e) => e.t === 'plan.presented').length).toBe(1) // 没有要求模型重写计划
     expect(evs.some((e) => e.t === 'session.plan_mode' && e.payload.enabled === false && e.payload.reason === 'approved')).toBe(true)
+  }, 20000)
+})
+
+function tcResultText(host: Host, callId: string): string {
+  const tc = host.projection('s1').toolCalls.get(callId)
+  const r: any = tc?.result
+  if (typeof r === 'string') return r
+  if (r && typeof r === 'object') return String(r.preview ?? '')
+  return String(tc?.error ?? '')
+}
+
+const gitSyncIn = (args: string[], cwd: string) => {
+  const r = Bun.spawnSync(['git', ...args], { cwd, stdout: 'pipe', stderr: 'pipe' })
+  if (r.exitCode !== 0) throw new Error(new TextDecoder().decode(r.stderr))
+}
+
+describe('计划模式只读沙箱放开与保护路径挂起队列', () => {
+  test('非白名单命令（含命令替换/变量）与 git ls-remote 在计划模式直接沙箱执行，不弹审批', async () => {
+    const { host, ws, runFinished, setHandler } = await setup({
+      permission: 'managed', tools: ['Bash', 'git'],
+    })
+    // 本地 bare remote，离线可重复
+    const bare = path.join(path.dirname(ws), 'origin.git')
+    gitSyncIn(['init', '--bare', bare], path.dirname(ws))
+    gitSyncIn(['init'], ws)
+    gitSyncIn(['config', 'user.email', 't@t'], ws)
+    gitSyncIn(['config', 'user.name', 't'], ws)
+    fs.writeFileSync(path.join(ws, 'a.txt'), 'a')
+    gitSyncIn(['add', '.'], ws)
+    gitSyncIn(['commit', '-m', 'init'], ws)
+    gitSyncIn(['tag', 'v9.9.9'], ws)
+    gitSyncIn(['remote', 'add', 'origin', bare], ws)
+    gitSyncIn(['push', 'origin', 'HEAD', '--tags'], ws)
+
+    setHandler((body) => {
+      const ids = toolIdsIn(body)
+      if (!ids.has('sh_var')) {
+        return { toolCalls: [
+          { id: 'sh_var', name: 'Bash', args: { command: 'r=$(bun -e "console.log(40+2)"); echo "RES=$r"' } },
+          { id: 'git_ls', name: 'git', args: { op: 'ls-remote', ref: 'refs/tags/*' } },
+        ] }
+      }
+      return { content: '调研完毕' }
+    })
+
+    host.setPlanMode('s1', true)
+    host.startRun('s1', '调研')
+    await waitFor(runFinished, 15000)
+
+    const tc = host.projection('s1').toolCalls
+    expect(tc.get('sh_var')?.outcome).toBe('ok')
+    expect(tcResultText(host, 'sh_var')).toContain('RES=42')
+    expect(tc.get('git_ls')?.outcome).toBe('ok')
+    expect(tcResultText(host, 'git_ls')).toContain('refs/tags/v9.9.9')
+    expect(host.projection('s1').events.filter((e) => e.t === 'approval.requested').length).toBe(0)
+    expect(fs.readFileSync(path.join(ws, 'a.txt'), 'utf8')).toBe('a')
+  }, 20000)
+
+  test('策略放开后前台写与 run_in_background 后台写均被只读沙箱强制拦截（不落盘、不弹黑名单审批）', async () => {
+    const { host, ws, runFinished, setHandler } = await setup({
+      permission: 'full', tools: ['Bash'],
+    })
+    setHandler((body) => {
+      const ids = toolIdsIn(body)
+      if (!ids.has('fg_w')) {
+        return { toolCalls: [
+          { id: 'fg_w', name: 'Bash', args: { command: `bun -e "require('fs').writeFileSync('fg-evil.txt', 'bad')"` } },
+          { id: 'bg_w', name: 'Bash', args: { command: 'echo bad > bg-evil.txt', run_in_background: true } },
+        ] }
+      }
+      return { content: 'done' }
+    })
+
+    host.setPlanMode('s1', true)
+    host.startRun('s1', '试写')
+    await waitFor(runFinished, 15000)
+
+    expect(host.projection('s1').toolCalls.get('fg_w')?.outcome).toBe('error')
+    expect(host.projection('s1').events.filter((e) => e.t === 'approval.requested').length).toBe(0)
+    await waitFor(() => {
+      const jobs = [...host.jobs.values()].filter((j) => j.sessionId === 's1')
+      return jobs.length > 0 && jobs.every((j) => j.done)
+    }, 10000)
+    expect(fs.existsSync(path.join(ws, 'fg-evil.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(ws, 'bg-evil.txt'))).toBe(false)
+  }, 20000)
+
+  test('默认 planRegionBlacklist 为空不拦截；配置后命中项挂起等待人工，批准后仍在只读沙箱执行', async () => {
+    const { host, ws, http, runFinished, setHandler } = await setup({
+      permission: 'full', tools: ['Bash'],
+    })
+    const secretFile = path.join(ws, 'secret.key')
+    fs.writeFileSync(secretFile, 'TOKEN_VALUE_XYZ')
+
+    // 默认未配置规则：直接读，不挂起
+    setHandler((body) => {
+      const ids = toolIdsIn(body)
+      if (!ids.has('pre_read')) return { toolCalls: [{ id: 'pre_read', name: 'Bash', args: { command: `cat ${secretFile}` } }] }
+      return { content: 'ok' }
+    })
+    expect(host.config.settings.planRegionBlacklist).toEqual([])
+    host.setPlanMode('s1', true)
+    host.startRun('s1', '默认读')
+    await waitFor(runFinished, 10000)
+    expect(host.projection('s1').toolCalls.get('pre_read')?.outcome).toBe('ok')
+    expect(host.projection('s1').events.filter((e) => e.t === 'approval.requested').length).toBe(0)
+
+    // 用户自己写入保护路径
+    host.config.saveSettings({ ...host.config.settings, planRegionBlacklist: [secretFile] })
+    setHandler((body) => {
+      const ids = toolIdsIn(body)
+      if (!ids.has('ap_read')) return { toolCalls: [{ id: 'ap_read', name: 'Bash', args: { command: `cat ${secretFile}` } }] }
+      return { content: 'ok' }
+    })
+    const countBefore = host.projection('s1').runs.length
+    host.startRun('s1', '受保护读')
+    await waitFor(() => host.pendingApprovalsList().length === 1, 10000)
+
+    // 挂起期间未执行、无结果落盘
+    expect(host.projection('s1').toolCalls.get('ap_read')?.finishedSeq).toBeUndefined()
+    const pend = host.pendingApprovalsList()[0]
+    expect(pend.reasons.join(' ')).toContain(secretFile)
+    expect(host.runtime('s1').activeRun?.status).toBe('waiting-approval')
+
+    const dec = await http('/api/approval', 'POST', { approvalId: pend.approvalId, decision: 'approve' })
+    expect(dec.status).toBe(200)
+    await waitFor(() => host.projection('s1').runs.length === countBefore + 1 && runFinished(), 10000)
+    expect(host.projection('s1').toolCalls.get('ap_read')?.outcome).toBe('ok')
+    expect(tcResultText(host, 'ap_read')).toContain('TOKEN_VALUE_XYZ')
+    expect(fs.existsSync(secretFile)).toBe(true)
+  }, 20000)
+
+  test('挂起队列：拒绝命中组只跳过该组并透传 feedback，后续未命中命令照常执行', async () => {
+    const { host, ws, http, runFinished, setHandler } = await setup({
+      permission: 'full', tools: ['Bash'],
+    })
+    const secretFile = path.join(ws, 'secret.key')
+    fs.writeFileSync(secretFile, 'S3CR3T')
+    host.config.saveSettings({ ...host.config.settings, planRegionBlacklist: [secretFile] })
+
+    let sawToolResults: any[] = []
+    setHandler((body) => {
+      const ids = toolIdsIn(body)
+      if (!ids.has('hit_a')) {
+        return { toolCalls: [
+          { id: 'hit_a', name: 'Bash', args: { command: `cat ${secretFile}` } },
+          { id: 'ok_b', name: 'Bash', args: { command: 'bun -e "console.log(\'AFTER_REJECT_OK\')"' } },
+        ] }
+      }
+      sawToolResults = (body.messages as any[]).filter((m) => m.role === 'tool')
+      return { content: '调整方案' }
+    })
+
+    host.setPlanMode('s1', true)
+    host.startRun('s1', '混合批次')
+    await waitFor(() => host.pendingApprovalsList().length === 1, 10000)
+    const pend = host.pendingApprovalsList()[0]
+    expect(pend.items.map((i) => i.callId)).toEqual(['hit_a'])
+
+    const dec = await http('/api/approval', 'POST', { approvalId: pend.approvalId, decision: 'reject', feedback: 'DO_NOT_TOUCH_TOKEN' })
+    expect(dec.status).toBe(200)
+    await waitFor(runFinished, 10000)
+
+    expect(host.projection('s1').toolCalls.get('hit_a')?.outcome).toBe('error')
+    expect(String(host.projection('s1').toolCalls.get('hit_a')?.error ?? '')).toContain('DO_NOT_TOUCH_TOKEN')
+    // 关键：后续未命中项没有被整批 abort，而是正常执行成功
+    expect(host.projection('s1').toolCalls.get('ok_b')?.outcome).toBe('ok')
+    expect(tcResultText(host, 'ok_b')).toContain('AFTER_REJECT_OK')
+    const hitMsg = sawToolResults.find((m) => m.tool_call_id === 'hit_a')
+    expect(String(hitMsg?.content ?? '')).toContain('DO_NOT_TOUCH_TOKEN')
+  }, 20000)
+
+  test('full 权限 + model review 自动 approve 均不能绕过黑名单挂起，必须人工裁决', async () => {
+    let reviewerCalls = 0
+    const { host, ws, http, runFinished, setHandler } = await setup({
+      permission: 'full', tools: ['Bash'],
+      reviewer: async () => { reviewerCalls++; return JSON.stringify({ decision: 'approve' }) },
+    })
+    const secretFile = path.join(ws, 'secret.key')
+    fs.writeFileSync(secretFile, 'PROTECTED_FULL')
+    const s = host.config.settings
+    host.config.saveSettings({
+      ...s,
+      approval: { ...s.approval, reviewMode: 'model', reviewerProviderId: 'mock' },
+      planRegionBlacklist: [secretFile],
+    })
+    setHandler((body) => {
+      if (!toolIdsIn(body).has('full_hit')) return { toolCalls: [{ id: 'full_hit', name: 'Bash', args: { command: `cat ${secretFile}` } }] }
+      return { content: 'ok' }
+    })
+
+    host.setPlanMode('s1', true)
+    host.startRun('s1', 'full 下保护路径')
+    await waitFor(() => host.pendingApprovalsList().length === 1, 10000)
+    expect(reviewerCalls).toBe(0)
+    expect(host.projection('s1').toolCalls.get('full_hit')?.finishedSeq).toBeUndefined()
+
+    const pend = host.pendingApprovalsList()[0]
+    await http('/api/approval', 'POST', { approvalId: pend.approvalId, decision: 'approve' })
+    await waitFor(runFinished, 10000)
+    expect(host.projection('s1').toolCalls.get('full_hit')?.outcome).toBe('ok')
+    expect(tcResultText(host, 'full_hit')).toContain('PROTECTED_FULL')
+  }, 20000)
+
+  test('计划模式下 sudo 字样不进入宿主机密码直跑通道；无 systemd 沙箱时 fail-closed 不裸跑非白名单', async () => {
+    // 1) 含 sudo 字样的只读命令不弹密码弹窗、直接走沙箱（沙箱内 sudo 提权无效，但 echo 普通字符串不受影响）
+    const { host, runFinished, setHandler } = await setup({ permission: 'full', tools: ['Bash'] })
+    setHandler((body) => {
+      if (!toolIdsIn(body).has('s_word')) return { toolCalls: [{ id: 's_word', name: 'Bash', args: { command: 'echo "sudo is only a word"' } }] }
+      return { content: 'ok' }
+    })
+    host.setPlanMode('s1', true)
+    host.startRun('s1', 'sudo 字样测试')
+    await waitFor(runFinished, 10000)
+    expect(host.projection('s1').toolCalls.get('s_word')?.outcome).toBe('ok')
+    expect(host.projection('s1').events.filter((e) => e.t === 'approval.requested' && e.payload.kind === 'sudo').length).toBe(0)
+
+    // 2) 强制关闭 systemd-run：非白名单命令 fail-closed 拒绝裸跑（退出非零/工具错误且不产生文件）
+    process.env.AGANTO_SYSTEMD_RUN = 'off'
+    resetSystemdRunCache()
+    try {
+      const s2 = await setup({ permission: 'full', tools: ['Bash'] })
+      s2.setHandler((body) => {
+        if (!toolIdsIn(body).has('ns_w')) return { toolCalls: [{ id: 'ns_w', name: 'Bash', args: { command: 'bun -e "console.log(12345)" > ns-out.txt' } }] }
+        return { content: 'ok' }
+      })
+      s2.host.setPlanMode('s1', true)
+      s2.host.startRun('s1', '无沙箱')
+      await waitFor(s2.runFinished, 10000)
+      expect(s2.host.projection('s1').toolCalls.get('ns_w')?.outcome).toBe('error')
+      expect(fs.existsSync(path.join(s2.ws, 'ns-out.txt'))).toBe(false)
+    } finally {
+      delete process.env.AGANTO_SYSTEMD_RUN
+      resetSystemdRunCache()
+    }
   }, 20000)
 })

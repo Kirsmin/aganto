@@ -52,6 +52,14 @@ export const api = {
     req('GET', `/api/session/${encodeURIComponent(id)}?cursor=${cursor}${tail ? `&tail=${tail}` : ''}`),
   sessionEventsBefore: (id: string, before: number, limit: number) =>
     req('GET', `/api/session/${encodeURIComponent(id)}?before=${before}&limit=${limit}`),
+  sessionExportPage: (id: string, opts: { fromSeq?: number; limit?: number; includeRaw?: boolean; expandBlobs?: boolean } = {}) => {
+    const q = new URLSearchParams()
+    q.set('fromSeq', String(opts.fromSeq ?? 0))
+    if (opts.limit) q.set('limit', String(opts.limit))
+    if (opts.includeRaw) q.set('includeRaw', '1')
+    if (opts.expandBlobs !== undefined) q.set('expandBlobs', opts.expandBlobs ? '1' : '0')
+    return req('GET', `/api/session/${encodeURIComponent(id)}/export?${q.toString()}`)
+  },
   grant: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/grant`),
   retire: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/retire`),
   restore: (id: string) => req('POST', `/api/session/${encodeURIComponent(id)}/restore`),

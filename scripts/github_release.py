@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_notes import build_body  # noqa: E402
+from http_opener import make_proxy_opener  # noqa: E402
 
 ASSETS = ("aganto-linux-amd64", "aganto-linux-arm64")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -28,11 +29,11 @@ class ApiError(Exception):
 
 
 class GitHubReleaser:
-    def __init__(self, api_base: str, token: str, owner_repo: str) -> None:
+    def __init__(self, api_base: str, token: str, owner_repo: str, proxy: str = "", no_proxy: bool = False) -> None:
         self.api_base = api_base.rstrip("/")
         self.token = token
         self.owner_repo = owner_repo
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.opener = make_proxy_opener(proxy=proxy, no_proxy=no_proxy)
 
     def _request(self, method: str, url: str, body: bytes | None = None, content_type: str = "application/json", timeout: int = 300):
         headers = {
@@ -105,6 +106,8 @@ def main() -> int:
     p.add_argument("--repo-dir", default=".", help="用于生成提交表格的 Git 仓库目录")
     p.add_argument("--owner-repo", default=os.environ.get("GITHUB_REPOSITORY", "Kirsmin/aganto"))
     p.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    p.add_argument("--proxy", default=os.environ.get("RELEASE_PROXY", ""), help="可选代理地址；缺省跟随 HTTP_PROXY/HTTPS_PROXY（未设则直连）")
+    p.add_argument("--no-proxy", action="store_true", help="显式禁用一切代理强制直连")
     args = p.parse_args()
 
     tag = args.tag.strip()
@@ -127,7 +130,7 @@ def main() -> int:
         expected[name] = (len(data), hashlib.sha256(data).hexdigest())
         print(f"本地产物就绪：{fp}（{len(data)} 字节）")
 
-    gh = GitHubReleaser(args.api_url, token, args.owner_repo)
+    gh = GitHubReleaser(args.api_url, token, args.owner_repo, proxy=args.proxy, no_proxy=args.no_proxy)
     base = f"/repos/{args.owner_repo}/releases"
     title = f"Aganto! {tag}"
 

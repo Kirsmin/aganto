@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test'
 import {
-  formatSessionJson, formatSessionMarkdown, exportFileName, deliverSessionExport, utf8Bytes, exportScopeChildIds,
+  formatSessionJson, formatSessionMarkdown, formatSessionJsonl, exportFileName, deliverSessionExport, utf8Bytes, exportScopeChildIds,
+  fetchAllSessionEvents,
 } from './sessionExport'
 
 const sample = () => ({
@@ -135,5 +136,72 @@ describe('导出作用域（子会话只导出自己，主会话含后代）', (
     expect(exportScopeChildIds({ id: 'other' }, sessions)).toEqual([])
     const cyc = [{ id: 'a', parentSession: 'b' }, { id: 'b', parentSession: 'a' }]
     expect(exportScopeChildIds({ id: 'a' }, cyc)).toEqual(['b'])
+  })
+})
+
+describe('长会话完整导出：游标分页拉取与 JSONL', () => {
+  test('fetchAllSessionEvents 跨多页拉齐全部事件并按 seq 升序返回', async () => {
+    const pages = [
+      { events: [{ seq: 2, t: 'user.msg' }, { seq: 4, t: 'user.msg' }], nextSeq: 4, hasMore: true, session: { id: 's1' }, usage: { inputTokens: 10 } },
+      { events: [{ seq: 6, t: 'user.msg' }, { seq: 8, t: 'user.msg' }], nextSeq: 8, hasMore: true },
+      { events: [{ seq: 9, t: 'run.finished' }], nextSeq: 9, hasMore: false },
+    ]
+    let idx = 0
+    const fromSeqs: number[] = []
+    const res = await fetchAllSessionEvents('s1', async (_sid, fromSeq) => {
+      fromSeqs.push(fromSeq)
+      return pages[idx++]
+    })
+    expect(fromSeqs).toEqual([0, 4, 8])
+    expect(res.events.map((e) => e.seq)).toEqual([2, 4, 6, 8, 9])
+    expect(res.session?.id).toBe('s1')
+    expect(res.usage?.inputTokens).toBe(10)
+  })
+
+  test('游标未前进或 hasMore 却返回空页时抛错中止，绝不返回部分截断数据', async () => {
+    await expect(fetchAllSessionEvents('s1', async () => ({
+      events: [{ seq: 5 }], nextSeq: 5, hasMore: true,
+    }))).rejects.toThrow()
+
+    let call = 0
+    await expect(fetchAllSessionEvents('s1', async () => {
+      call++
+      if (call === 1) return { events: [{ seq: 5 }], nextSeq: 5, hasMore: true }
+      return { events: [], nextSeq: 5, hasMore: true }
+    })).rejects.toThrow()
+
+    await expect(fetchAllSessionEvents('s1', async () => null as any)).rejects.toThrow()
+  })
+
+  test('formatSessionJsonl 每行独立 JSON 可解析、主/子事件按 seq 升序且保留 sessionId，空事件返回空串', () => {
+    const text = formatSessionJsonl({
+      session: { id: 'main' },
+      events: [{ seq: 3, sessionId: 'main', t: 'user.msg', payload: { text: 'a' } }, { seq: 1, sessionId: 'main', t: 'user.msg', payload: { text: 'b\n含换行' } }],
+      children: [{ session: { id: 'child' }, events: [{ seq: 2, sessionId: 'child', t: 'tool.finished', payload: {} }] }],
+    })
+    const lines = text.slice(0, -1).split('\n')
+    expect(lines.length).toBe(3)
+    const objs = lines.map((l) => JSON.parse(l))
+    expect(objs.map((o) => o.seq)).toEqual([1, 2, 3])
+    expect(objs[1].sessionId).toBe('child')
+    expect(objs[0].payload.text).toBe('b\n含换行')
+    expect(formatSessionJsonl({ session: { id: 'x' }, events: [] })).toBe('')
+  })
+
+  test('JSONL 文件名扩展名为 .jsonl 且始终走文件下载不复制剪贴板', async () => {
+    expect(exportFileName({ name: 's' }, 'jsonl', new Date('2026-01-02T03:04:05Z')).endsWith('.jsonl')).toBe(true)
+    let downloadedName = ''
+    let downloadedContent = ''
+    let copied = false
+    const r = await deliverSessionExport(sample(), 'jsonl', {
+      copyFn: async () => { copied = true; return true },
+      downloadFn: (fn, content) => { downloadedName = fn; downloadedContent = content },
+    })
+    expect(r.action).toBe('downloaded')
+    expect(copied).toBe(false)
+    expect(downloadedName.endsWith('.jsonl')).toBe(true)
+    const lines = downloadedContent.trimEnd().split('\n')
+    expect(lines.length).toBe(4)
+    for (const l of lines) JSON.parse(l)
   })
 })
