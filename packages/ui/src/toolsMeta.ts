@@ -1,7 +1,7 @@
 // 工具展示元数据与纯函数：动词、图标、摘要、结果 chip、本地行级 diff、Read 行解析
 import { isBlob, isImageResult, oneLine } from './utils'
 
-export interface ToolPair { callId: string; tool: string; started: any | null; finished: any | null }
+export interface ToolPair { callId: string; tool: string; started: any | null; finished: any | null; argv?: any }
 
 export type ToolStatus = 'running' | 'ok' | 'error' | 'cancelled'
 

@@ -182,9 +182,20 @@ function finalizeTurn(t: AssistantTurn): AssistantTurn {
 }
 
 // ---------- 从事件流构建回合 ----------
-export interface PendingToolCall { callId: string; tool: string }
+export interface PendingToolCall { callId: string; tool: string; argv?: any }
 
-/** 从 llm.response 的 raw 里取出模型声明的工具调用（OpenAI tool_calls / Anthropic tool_use） */
+function parseRawToolArgv(rawArgs: any): any | undefined {
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) return rawArgs
+  if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    try {
+      const v = JSON.parse(rawArgs)
+      if (v && typeof v === 'object' && !Array.isArray(v)) return v
+    } catch { /* 参数 JSON 异常时不带 argv */ }
+  }
+  return undefined
+}
+
+/** 从 llm.response 的 raw 里取出模型声明的工具调用（OpenAI tool_calls / Anthropic tool_use），顺带解析 argv 供未 started 前展示文件名与 diff */
 export function respToolCalls(raw: any): PendingToolCall[] {
   if (!raw || typeof raw !== 'object') return []
   const out: PendingToolCall[] = []
@@ -193,19 +204,22 @@ export function respToolCalls(raw: any): PendingToolCall[] {
     for (const tc of tcs) {
       const id = String(tc?.id ?? tc?.call_id ?? '')
       const name = tc?.function?.name ?? tc?.name ?? ''
-      if (id) out.push({ callId: id, tool: String(name || '') })
+      const argv = parseRawToolArgv(tc?.function?.arguments ?? tc?.arguments)
+      if (id) out.push({ callId: id, tool: String(name || ''), ...(argv ? { argv } : {}) })
     }
   } else if (raw.function_call && typeof raw.function_call === 'object') {
     const fc = raw.function_call
     const id = String(fc.id ?? 'fc')
-    out.push({ callId: id, tool: String(fc.name || '') })
+    const argv = parseRawToolArgv(fc.arguments)
+    out.push({ callId: id, tool: String(fc.name || ''), ...(argv ? { argv } : {}) })
   }
   const content = raw.content ?? raw.message?.content
   if (Array.isArray(content)) {
     for (const b of content) {
       if (b?.type === 'tool_use' || b?.type === 'toolCall') {
         const id = String(b.id ?? '')
-        if (id && !out.some(o => o.callId === id)) out.push({ callId: id, tool: String(b.name || '') })
+        const argv = parseRawToolArgv(b.input)
+        if (id && !out.some(o => o.callId === id)) out.push({ callId: id, tool: String(b.name || ''), ...(argv ? { argv } : {}) })
       }
     }
   }
@@ -367,7 +381,7 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
         // 模型已声明但尚未执行的 tool_calls：先建 pending/running 块，等 tool.started 合并同一 callId
         for (const tc of respToolCalls(raw)) {
           if (toolByCall.get(tc.callId) && !lastUnfinished(tc.callId, false)) continue
-          const tp: ToolPair = { callId: tc.callId, tool: tc.tool || '工具', started: null, finished: null }
+          const tp: ToolPair = { callId: tc.callId, tool: tc.tool || '工具', started: null, finished: null, ...(tc.argv ? { argv: tc.argv } : {}) }
           addPair(t, tp)
         }
         break
@@ -533,7 +547,7 @@ export function summarizeRun(items: ActivityItem[], opts: { live?: boolean; dura
 
   if (current) {
     let text = '正在思考…'
-    if (current.kind === 'tool') text = toolDoingText(current.tool.tool, current.tool.started?.payload?.argv)
+    if (current.kind === 'tool') text = toolDoingText(current.tool.tool, current.tool.started?.payload?.argv ?? current.tool.argv)
     pushSep(); out.push({ text, tone: 'live' })
   }
   for (const k of order) {

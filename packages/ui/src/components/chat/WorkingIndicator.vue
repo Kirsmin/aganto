@@ -16,7 +16,12 @@ watch(() => !!store.llmRetry, (on) => {
 }, { immediate: true })
 onUnmounted(stopTimer)
 
-const visible = computed(() => store.run?.status === 'running' && (!store.delta.text || !!store.llmRetry))
+const visible = computed(() => {
+  if (store.run?.status !== 'running') return false
+  // 流式工具行已在 LiveTools 实时展示时，不再重复显示底部「正在调用工具…」
+  if (!store.llmRetry && store.delta.toolCalls.length) return false
+  return !store.delta.text || !!store.llmRetry
+})
 const retryLeftSec = computed(() => {
   const r = store.llmRetry
   if (!r) return 0
@@ -25,7 +30,7 @@ const retryLeftSec = computed(() => {
 // 粗粒度阶段文案：computed 结果不变时不会触发组件重渲染，避免每个 token 重绘指示器
 const phaseLabel = computed(() => {
   if (store.delta.text) return '正在生成…'
-  if (Object.keys(store.delta.toolArgs).length) return '正在调用工具…'
+  if (store.delta.toolCalls.length) return '正在调用工具…'
   return store.delta.reasoning ? '正在思考…' : '正在工作…'
 })
 </script>

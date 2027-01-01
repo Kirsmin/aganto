@@ -163,7 +163,7 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
         clearDelta()
         store.run = { runId: msg.runId, status: 'running' }
       }
-      applyDelta({ kind: msg.kind, callId: msg.callId, text: msg.text || '' })
+      applyDelta({ kind: msg.kind, callId: msg.callId, text: msg.text || '', toolIndex: msg.toolIndex, toolName: msg.toolName })
       break
     case 'run': {
       if (msg.sessionId) {

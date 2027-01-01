@@ -3,6 +3,7 @@ import { ref, watch, nextTick, onUnmounted } from 'vue'
 import { store, livePaintTick } from '../../store'
 import ThinkingBlock from './ThinkingBlock.vue'
 import Markdown from '../Markdown.vue'
+import LiveTools from './LiveTools.vue'
 
 withDefaults(defineProps<{ variant?: 'turn' | 'standalone' }>(), { variant: 'turn' })
 
@@ -36,10 +37,12 @@ onUnmounted(() => { if (timer) clearTimeout(timer) })
   <template v-if="variant === 'turn'">
     <ThinkingBlock v-if="shownReasoning" :text="shownReasoning" :streaming="true" class="live-delta" />
     <div v-if="shownText" class="msg live-delta"><Markdown :text="shownText" /></div>
+    <LiveTools />
   </template>
   <template v-else>
     <ThinkingBlock v-if="shownReasoning" :text="shownReasoning" :streaming="true" />
     <div v-if="shownText" class="msg-standalone"><Markdown :text="shownText" /></div>
+    <LiveTools />
   </template>
 </template>
 

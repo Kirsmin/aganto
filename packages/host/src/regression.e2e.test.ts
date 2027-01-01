@@ -290,3 +290,98 @@ describe('P0 停止 / 超时 / 队列', () => {
     expect(String(tc.error)).toContain('待审')
   })
 })
+
+describe('流式工具参数增量广播（工具预测与速度预览数据源）', () => {
+  test('工具名在参数完成前即经 WS delta 广播（带 toolIndex/toolName），llm.response 后按 callId 正常配对执行', async () => {
+    const dir = mkTmpDir('aganto-stream-bcast-')
+    const ws = path.join(dir, 'ws'); fs.mkdirSync(ws, { recursive: true })
+    fs.writeFileSync(path.join(ws, 'a.txt'), 'hello stream\n')
+    const fullArgs = JSON.stringify({ file_path: path.join(ws, 'a.txt') })
+    let callNum = 0
+    const srv = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch(req) {
+        return req.json().then(async (body: any) => {
+          if (body.stream === false) return Response.json({ choices: [{ message: { content: '标题' } }], usage: {} })
+          const hasToolResult = (body.messages || []).some((m: any) => m.role === 'tool')
+          const enc = new TextEncoder()
+          const stream = new ReadableStream({
+            async start(ctrl) {
+              const send = (o: any) => ctrl.enqueue(enc.encode(`data: ${JSON.stringify(o)}\n\n`))
+              const delta = (d: any, f?: string) => send({ choices: [{ index: 0, delta: d, finish_reason: f ?? null }] })
+              if (!hasToolResult) {
+                callNum++
+                // 先只发工具名、arguments 为空；随后 20 个小分片无 id，慢速推送以便真实流式观测
+                delta({ tool_calls: [{ index: 0, id: 'c_stream_' + callNum, type: 'function', function: { name: 'Read', arguments: '' } }] })
+                await new Promise((r) => setTimeout(r, 30))
+                const step = Math.ceil(fullArgs.length / 20)
+                for (let i = 0; i < fullArgs.length; i += step) {
+                  delta({ tool_calls: [{ index: 0, function: { arguments: fullArgs.slice(i, i + step) } }] })
+                  await new Promise((r) => setTimeout(r, 12))
+                }
+                delta({}, 'tool_calls')
+              } else {
+                delta({ content: '读完啦' })
+                delta({}, 'stop')
+              }
+              send({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } })
+              ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
+              ctrl.close()
+            },
+          })
+          return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+        })
+      },
+    })
+    cleanups.push(() => srv.stop(true))
+
+    const host = new Host({ dataDir: path.join(dir, 'data'), retryDelays: [5, 5] })
+    cleanups.push(() => { try { host.close() } catch {} })
+    host.config.saveProviders([{ id: 'mock', baseURL: `http://127.0.0.1:${srv.port}/v1`, apiKey: 'k', model: 'm', thinking: 'off', reasoningPassback: 'always', supportsTools: true, cacheUsageFields: 'none', ignoredParams: [], vision: false, apiStyle: 'chat' } as any])
+    host.config.saveProfiles([{ id: 'default', name: 'd', systemPrompt: 's', tools: ['Read'], providerId: 'mock', injectAgentsMd: false, params: {} } as any])
+    host.store.putProject({ id: 'p1', path: ws, name: 'ws', permission: 'full', createdAt: Date.now() })
+    host.store.putSession({ id: 's1', projectId: 'p1', cwd: ws, parentSession: null, origin: 'user', delegationDepth: 0, isSeeded: false, profileId: 'default', name: '', branchId: 'main', createdAt: Date.now() })
+
+    const log: string[] = []
+    const toolDeltas: any[] = []
+    const listener = (m: any) => {
+      if (m.type === 'delta' && m.kind === 'tool-args') {
+        log.push('delta')
+        toolDeltas.push(m)
+      } else if (m.type === 'events') {
+        for (const e of m.events || []) {
+          if (e.t === 'llm.response') log.push('llm.response')
+          if (e.t === 'tool.finished') log.push('tool.finished')
+        }
+      }
+    }
+    host.listeners.add(listener)
+    cleanups.push(() => host.listeners.delete(listener))
+
+    host.startRun('s1', '读取文件')
+    await waitFor(() => finished(host), 15000)
+
+    // WS 协议上工具名在 llm.response 前已广播，且 llm.response 之后无残留 tool-args delta 把它覆盖回来
+    const firstLlmRespIdx = log.indexOf('llm.response')
+    const lastNamedDeltaIdx = log.lastIndexOf('delta')
+    expect(toolDeltas.length).toBeGreaterThan(3)
+    expect(firstLlmRespIdx).toBeGreaterThan(0)
+    expect(log.slice(0, firstLlmRespIdx).filter((x) => x === 'delta').length).toBe(toolDeltas.length)
+    expect(lastNamedDeltaIdx).toBeLessThan(firstLlmRespIdx) // 所有流式 delta 都先于 llm.response 落盘广播
+    expect(log.indexOf('llm.response')).toBeLessThan(log.indexOf('tool.finished'))
+
+    // 早期 name-only delta 即携带工具名与 toolIndex，后续无 id 参数片归并同槽
+    expect(toolDeltas[0].text).toBe('')
+    expect(toolDeltas[0].toolName).toBe('Read')
+    expect(toolDeltas[0].toolIndex).toBe(0)
+    expect(toolDeltas.every((d) => d.toolIndex === 0 && d.toolName === 'Read')).toBe(true)
+    expect(toolDeltas.map((d) => d.text).join('')).toBe(fullArgs)
+
+    // 提交的工具调用与结果正常配对执行成功
+    const proj = host.projection('s1')
+    expect(proj.toolCalls.size).toBe(1)
+    const [cid, tc] = [...proj.toolCalls.entries()][0]
+    expect(cid).toBe('c_stream_1')
+    expect(tc.outcome).toBe('ok')
+  }, 20000)
+})

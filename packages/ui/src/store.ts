@@ -7,6 +7,7 @@ import { derivePlanState, derivePendingQuestion, type PendingPlanItem, type Pend
 import { resolveAgentStatus } from './agentStatus'
 import { deriveTodos } from './todoSummary'
 import type { ToolPair } from './toolsMeta'
+import { applyToolSlotDelta, type LiveToolSlot } from './toolStream'
 import type { ModelSelection } from './modelOptions'
 import type {
   Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
@@ -21,7 +22,7 @@ export type { ToolPair, TimelineItem }
 
 export interface UsageSum { inputTokens: number; outputTokens: number; cacheHitTokens: number; cacheMissTokens: number }
 
-interface DeltaState { text: string; reasoning: string; toolArgs: Record<string, string>; active: boolean }
+interface DeltaState { text: string; reasoning: string; toolCalls: LiveToolSlot[]; active: boolean }
 
 // 分块渲染：首屏只渲染尾部若干回合，向上滚动逐块揭示（再往上才向服务端翻页）
 export const INITIAL_RENDER_ROWS = 120
@@ -88,7 +89,7 @@ export const store = reactive({
   settingsTab: '',
 
   // streaming deltas
-  delta: { text: '', reasoning: '', toolArgs: {}, active: false } as DeltaState,
+  delta: { text: '', reasoning: '', toolCalls: [], active: false } as DeltaState,
   llmRetry: null as null | { attempt: number; maxAttempts: number; delayMs: number; error: string; at: number },
 
   // ws
@@ -154,17 +155,16 @@ export function pushEvents(list: any[]) {
 export function clearDelta() {
   store.delta.text = ''
   store.delta.reasoning = ''
-  store.delta.toolArgs = {}
+  store.delta.toolCalls = []
   store.delta.active = false
 }
 
-export function applyDelta(d: { kind: string; callId?: string; text: string }) {
+export function applyDelta(d: { kind: string; callId?: string; text: string; toolIndex?: number; toolName?: string }) {
   store.delta.active = true
   if (d.kind === 'text') store.delta.text += d.text
   else if (d.kind === 'reasoning') store.delta.reasoning += d.text
   else if (d.kind === 'tool-args') {
-    const k = d.callId || '_'
-    store.delta.toolArgs = { ...store.delta.toolArgs, [k]: (store.delta.toolArgs[k] || '') + d.text }
+    applyToolSlotDelta(store.delta.toolCalls, { text: d.text, callId: d.callId, toolIndex: d.toolIndex, toolName: d.toolName }, Date.now())
   }
 }
 

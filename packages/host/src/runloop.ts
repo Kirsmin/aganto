@@ -250,7 +250,12 @@ export class RunLoop {
           }
           host.commit([{ t: 'llm.request', ...base, payload: { ctxHash: rendered.ctxHash, model: provider.model, raw: rawForLog } }])
           const result = await streamChat(provider, sendBody, active.abort.signal, {
-            onDelta: (kind, textDelta, callId) => host.broadcast({ type: 'delta', sessionId, runId, kind, text: textDelta, callId }),
+            onDelta: (kind, textDelta, callId, meta) => host.broadcast({
+              type: 'delta', sessionId, runId, kind, text: textDelta,
+              ...(callId ? { callId } : {}),
+              ...(meta?.toolIndex !== undefined ? { toolIndex: meta.toolIndex } : {}),
+              ...(meta?.toolName !== undefined ? { toolName: meta.toolName } : {}),
+            }),
             onRetry: (info) => host.broadcast({ type: 'llm-retry', sessionId, runId, ...info }),
           }, host.retryDelays)
           host.config.calibrate(provider.id, rendered.estimateTokens, result.usage.inputTokens, provider.model)

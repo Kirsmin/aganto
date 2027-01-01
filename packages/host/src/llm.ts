@@ -56,8 +56,9 @@ export interface StreamResult {
   durationMs: number
 }
 export interface RetryInfo { attempt: number; maxAttempts: number; delayMs: number; error: string }
+export interface StreamDeltaMeta { toolIndex?: number; toolName?: string }
 export interface StreamHooks {
-  onDelta?: (kind: 'text' | 'reasoning' | 'tool-args', text: string, callId?: string) => void
+  onDelta?: (kind: 'text' | 'reasoning' | 'tool-args', text: string, callId?: string, meta?: StreamDeltaMeta) => void
   onRetry?: (info: RetryInfo) => void
 }
 
@@ -436,6 +437,7 @@ async function streamOnceChat(
     type Slot = { id: string; type: 'function'; function: { name: string; arguments: string } }
     const slots: Slot[] = []
     const byIndex = new Map<number, number>()
+    const emittedNames = new Map<number, string>()
     let lastSlot = -1
     const mergeFrag = (frag: any, fallbackIndex?: number) => {
       if (!frag || typeof frag !== 'object') return
@@ -476,13 +478,22 @@ async function streamOnceChat(
       if (fn?.name) {
         const fnName = String(fn.name)
         if (!tc.function.name) tc.function.name = fnName
-        else if (tc.function.name !== fnName) tc.function.name += fnName
+        else if (tc.function.name !== fnName) {
+          // 兼容累积式全名（"E"→"Ed"→"Edit"）与前缀补发；纯后缀分片（"Ed"+"it"）走追加
+          if (fnName.startsWith(tc.function.name)) tc.function.name = fnName
+          else tc.function.name += fnName
+        }
+      }
+      if (tc.function.name && tc.function.name !== emittedNames.get(slotIdx)) {
+        emittedNames.set(slotIdx, tc.function.name)
+        // 工具名一到立即下发（即便 arguments 尚未开始），供前端即时预测/展示工具类型
+        hooks.onDelta?.('tool-args', '', tc.id || undefined, { toolIndex: slotIdx, toolName: tc.function.name })
       }
       if (fn?.arguments !== undefined && fn?.arguments !== null) {
         const argStr = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments)
         if (argStr) {
           tc.function.arguments += argStr
-          hooks.onDelta?.('tool-args', argStr, tc.id || undefined)
+          hooks.onDelta?.('tool-args', argStr, tc.id || undefined, { toolIndex: slotIdx, ...(tc.function.name ? { toolName: tc.function.name } : {}) })
         }
       }
     }
@@ -573,23 +584,51 @@ async function streamOnceResponses(
   const res = await postSSE(profile, '/responses', body, controller.signal)
   const msg: AssembledMessage = { role: 'assistant', content: '' }
   const items: any[] = []
-  const doneItemIds = new Set<string>()
-  const fnArgs = new Map<string, { call_id: string; name: string; arguments: string }>()
+  type FnRec = { toolIndex: number; itemId: string; call_id: string; name: string; arguments: string; emittedName: string; inItems: boolean }
+  const fnList: FnRec[] = []
+  const fnLookup = new Map<string, FnRec>()
+  const bindFnAliases = (rec: FnRec, j?: any, it?: any) => {
+    const outIdx = j?.output_index ?? it?.output_index
+    const iid = it?.id ?? j?.item_id ?? (rec.itemId || '')
+    const cid = it?.call_id ?? rec.call_id
+    if (outIdx !== undefined && outIdx !== null) fnLookup.set('out:' + String(outIdx), rec)
+    if (iid) { rec.itemId = String(iid); fnLookup.set('id:' + String(iid), rec) }
+    if (cid) { rec.call_id = String(cid); fnLookup.set('call:' + String(cid), rec) }
+  }
+  const findFnRec = (j: any, it?: any): FnRec => {
+    const outIdx = j?.output_index ?? it?.output_index
+    const iid = it?.id ?? j?.item_id
+    const cid = it?.call_id
+    let rec: FnRec | undefined
+    if (iid !== undefined && iid !== null) rec = fnLookup.get('id:' + String(iid))
+    if (!rec && cid) rec = fnLookup.get('call:' + String(cid))
+    if (!rec && outIdx !== undefined && outIdx !== null) rec = fnLookup.get('out:' + String(outIdx))
+    if (!rec) {
+      // toolIndex 使用密集函数调用序号（不能用 output_index，因 reasoning 等非工具 item 也占 output_index）
+      rec = { toolIndex: fnList.length, itemId: '', call_id: '', name: '', arguments: '', emittedName: '', inItems: false }
+      fnList.push(rec)
+    }
+    bindFnAliases(rec, j, it)
+    return rec
+  }
   let usage: Usage = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
   let incomplete = false
-  const ingestItem = (it: any) => {
+  const ingestItem = (it: any, j?: any) => {
     if (!it || typeof it !== 'object') return
     if (it.type === 'function_call') {
-      const key = String(it.id ?? it.call_id ?? `fn_${items.length}`)
-      const f = fnArgs.get(key)
-      const callId = String(it.call_id ?? f?.call_id ?? it.id ?? '')
-      const name = String(it.name ?? f?.name ?? '')
-      const rawArgs = it.arguments ?? f?.arguments ?? ''
-      const args = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs)
-      fnArgs.set(key, { call_id: callId, name, arguments: args })
-      if (!doneItemIds.has(key)) {
-        doneItemIds.add(key)
-        items.push({ ...it, type: 'function_call', id: it.id ?? key, call_id: callId, name, arguments: args })
+      const rec = findFnRec(j, it)
+      rec.call_id = String(it.call_id ?? (rec.call_id || it.id) ?? '')
+      rec.name = String(it.name ?? rec.name ?? '')
+      const rawArgs = it.arguments ?? rec.arguments ?? ''
+      rec.arguments = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs)
+      bindFnAliases(rec, j, it)
+      if (rec.name && rec.name !== rec.emittedName) {
+        rec.emittedName = rec.name
+        hooks.onDelta?.('tool-args', '', rec.call_id || undefined, { toolIndex: rec.toolIndex, toolName: rec.name })
+      }
+      if (!rec.inItems) {
+        rec.inItems = true
+        items.push({ ...it, type: 'function_call', id: it.id ?? rec.itemId ?? rec.call_id, call_id: rec.call_id, name: rec.name, arguments: rec.arguments })
       }
     } else if (it.type === 'reasoning') {
       items.push(it)
@@ -613,25 +652,40 @@ async function streamOnceResponses(
         hooks.onDelta?.('reasoning', j.delta ?? '')
         break
       case 'response.function_call_arguments.delta': {
-        const key = String(j.item_id ?? j.output_index ?? '')
-        const f = fnArgs.get(key) ?? { call_id: '', name: '', arguments: '' }
-        f.arguments += j.delta ?? ''
-        fnArgs.set(key, f)
-        hooks.onDelta?.('tool-args', j.delta ?? '', f.call_id || undefined)
+        const rec = findFnRec(j)
+        const d = j.delta ?? ''
+        rec.arguments += d
+        if (d) hooks.onDelta?.('tool-args', d, rec.call_id || undefined, { toolIndex: rec.toolIndex, ...(rec.name ? { toolName: rec.name } : {}) })
+        break
+      }
+      case 'response.function_call_arguments.done': {
+        const rec = findFnRec(j)
+        const full = typeof j.arguments === 'string' ? j.arguments : ''
+        if (full && full.startsWith(rec.arguments) && full.length > rec.arguments.length) {
+          const missing = full.slice(rec.arguments.length)
+          rec.arguments = full
+          hooks.onDelta?.('tool-args', missing, rec.call_id || undefined, { toolIndex: rec.toolIndex, ...(rec.name ? { toolName: rec.name } : {}) })
+        } else if (full) rec.arguments = full
         break
       }
       case 'response.output_item.added': {
-        // 记录早期 call_id/name，供仅有 delta 没有 output_item.done 的流补齐 call_id
+        // 记录早期 call_id/name 并立即广播工具名（供工具预测在参数 JSON 输出前即可展示类型）
         const it = j.item
-        if (it?.type === 'function_call' && it.id) {
-          const key = String(it.id)
-          const f = fnArgs.get(key) ?? { call_id: '', name: '', arguments: '' }
-          fnArgs.set(key, { call_id: f.call_id || String(it.call_id ?? ''), name: f.name || String(it.name ?? ''), arguments: f.arguments || '' })
+        if (it?.type === 'function_call') {
+          const rec = findFnRec(j, it)
+          if (!rec.call_id && it.call_id) rec.call_id = String(it.call_id)
+          if (!rec.name && it.name) rec.name = String(it.name)
+          if (!rec.arguments && typeof it.arguments === 'string' && it.arguments) rec.arguments = it.arguments
+          bindFnAliases(rec, j, it)
+          if (rec.name && rec.name !== rec.emittedName) {
+            rec.emittedName = rec.name
+            hooks.onDelta?.('tool-args', '', rec.call_id || undefined, { toolIndex: rec.toolIndex, toolName: rec.name })
+          }
         }
         break
       }
       case 'response.output_item.done':
-        ingestItem(j.item)
+        ingestItem(j.item, j)
         break
       case 'response.completed':
       case 'response.incomplete':
@@ -656,10 +710,10 @@ async function streamOnceResponses(
     await readSSE(res, controller.signal, handle, () => controller.abort())
   }
   // 补齐只有 delta、缺少 output_item.done 的 function_call，保证 items 与 tool_calls 严格 1:1 同序
-  for (const [key, f] of fnArgs) {
-    if (doneItemIds.has(key) || !f.call_id || !f.name) continue
-    doneItemIds.add(key)
-    items.push({ type: 'function_call', id: key, call_id: f.call_id, name: f.name, arguments: f.arguments })
+  for (const f of fnList) {
+    if (f.inItems || !f.call_id || !f.name) continue
+    f.inItems = true
+    items.push({ type: 'function_call', id: f.itemId || f.call_id, call_id: f.call_id, name: f.name, arguments: f.arguments })
   }
   const validItems = items.filter((it) => it?.type !== 'function_call' || (it.call_id && it.name))
   if (validItems.length) msg.responses_items = validItems

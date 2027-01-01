@@ -31,6 +31,8 @@ export const WsServer = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('delta'), sessionId: z.string(), runId: z.string(),
     kind: z.enum(['text', 'reasoning', 'tool-args']), callId: z.string().optional(), text: z.string(),
+    toolIndex: z.number().int().nonnegative().optional(), // 本次 LLM 响应内工具槽位序号（0 起，密集稳定）
+    toolName: z.string().optional(), // 当前已累积的函数名（工具名到达/变化时即时下发，参数片亦携带便于断线自愈）
   }),
   z.object({
     type: z.literal('run'), sessionId: z.string(), runId: z.string().nullable(),

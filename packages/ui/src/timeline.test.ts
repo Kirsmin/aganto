@@ -58,6 +58,29 @@ describe('回合时间线（buildTurns）', () => {
     expect(items[0]).toMatchObject({ kind: 'cue', text: '继续' })
   })
 
+  test('llm.response 尚未 tool.started 的 pending 工具块携带解析后的 argv（文件名与 diff 摘要不断档），started 后优先用 started.argv', () => {
+    const argsJson = JSON.stringify({ file_path: 'src/a.ts', edits: [{ old_string: 'x', new_string: 'y' }] })
+    const items = buildTurns([
+      ev(1, 'user.msg', { text: '改一下', source: 'user' }),
+      ev(2, 'llm.response', { raw: { content: '', tool_calls: [{ id: 'm1', type: 'function', function: { name: 'MultiEdit', arguments: argsJson } }] }, stopReason: 'tool_calls' }),
+    ], true)
+    const a = items[1] as AssistantTurn
+    const tb = a.blocks.find((b) => b.kind === 'tool') as any
+    expect(tb.tool.started).toBeNull()
+    expect(tb.tool.argv?.file_path).toBe('src/a.ts')
+    expect(tb.tool.argv?.edits?.length).toBe(1)
+
+    // 随后 tool.started 合并到同一 ToolPair，started.argv 生效
+    const items2 = buildTurns([
+      ev(1, 'user.msg', { text: '改一下', source: 'user' }),
+      ev(2, 'llm.response', { raw: { content: '', tool_calls: [{ id: 'm1', type: 'function', function: { name: 'MultiEdit', arguments: '{"file_path":"old.ts"}' } }] }, stopReason: 'tool_calls' }),
+      ev(3, 'tool.started', { callId: 'm1', tool: 'MultiEdit', argv: { file_path: 'new.ts', edits: [] } }),
+    ], true)
+    const a2 = items2[1] as AssistantTurn
+    expect(a2.tools.length).toBe(1)
+    expect(a2.tools[0].started?.payload?.argv?.file_path).toBe('new.ts')
+  })
+
   test('连续相同 op 的 ctx.edit 通知合并为一条分隔行；不同 op 或被其它事件隔开时不合并', () => {
     const items = buildTurns([
       ev(1, 'user.msg', { text: 'hi', source: 'user' }),

@@ -28,7 +28,7 @@ const copied = ref(false)
 
 const t = computed(() => props.tool)
 const name = computed(() => t.value.started?.payload?.tool || t.value.tool || '')
-const argv = computed(() => t.value.started?.payload?.argv || {})
+const argv = computed(() => t.value.started?.payload?.argv ?? t.value.argv ?? {})
 const status = computed(() => toolStatus(t.value))
 const isRunning = computed(() => status.value === 'running')
 const isBash = computed(() => name.value === 'Bash')

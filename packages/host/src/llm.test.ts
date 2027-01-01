@@ -440,6 +440,74 @@ describe('tool_call id 标准化与流式分片健壮性', () => {
     } finally { srv.stop(true) }
   })
 
+  test('工具名先于参数下发（带 toolIndex/toolName），累积/重复全名不拼接错乱，无名续片归入同槽', async () => {
+    const srv = sseServer([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'cA', type: 'function', function: { name: 'Mul', arguments: '' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'tiEdit' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'MultiEdit' } }] }, finish_reason: null }] }, // 重复全名
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"file_path":"src/a.ts",' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"edits":[]}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'cB', type: 'function', function: { name: 'Bash', arguments: '{"command":"ls"}' } }] }, finish_reason: 'tool_calls' }] },
+    ])
+    const seen: Array<{ text: string; callId?: string; toolIndex?: number; toolName?: string }> = []
+    try {
+      const r = await streamChat({ ...base, baseURL: `http://127.0.0.1:${srv.port}/v1` }, { model: 'm', messages: [], stream: true }, new AbortController().signal, {
+        onDelta: (kind, text, callId, meta) => { if (kind === 'tool-args') seen.push({ text, callId, toolIndex: meta?.toolIndex, toolName: meta?.toolName }) },
+      }, [1])
+      expect(r.message.tool_calls?.map((t) => t.function.name)).toEqual(['MultiEdit', 'Bash'])
+      expect(r.message.tool_calls?.[0].function.arguments).toBe('{"file_path":"src/a.ts","edits":[]}')
+
+      const firstArgIdx = seen.findIndex((d) => d.toolIndex === 0 && d.text.length > 0)
+      const firstNameIdx = seen.findIndex((d) => d.toolIndex === 0 && d.toolName === 'Mul')
+      expect(firstNameIdx).toBeGreaterThanOrEqual(0)
+      expect(firstNameIdx).toBeLessThan(firstArgIdx) // 工具名在第一个参数片之前就广播了
+      // slot 0 名字广播序列：Mul → MultiEdit（重复的 MultiEdit 不重复发）
+      const namesEmitted = seen.filter((d) => d.toolIndex === 0 && d.text === '').map((d) => d.toolName)
+      expect(namesEmitted).toEqual(['Mul', 'MultiEdit'])
+      // 无 id 的参数续片也带稳定 toolIndex=0 与当前名称
+      const argEvents = seen.filter((d) => d.toolIndex === 0 && d.text.length > 0)
+      expect(argEvents.every((d) => d.toolName === 'MultiEdit')).toBe(true)
+      expect(argEvents.map((d) => d.text).join('')).toBe('{"file_path":"src/a.ts","edits":[]}')
+      // 第二个并行工具 toolIndex=1
+      expect(seen.filter((d) => d.toolIndex === 1).every((d) => d.toolName === 'Bash')).toBe(true)
+    } finally { srv.stop(true) }
+  })
+
+  test('Responses：工具名在 output_item.added 即广播；toolIndex 不受 reasoning output_index 偏移；done 补齐差额且不重复组装', async () => {
+    const srv = sseServer([
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1', encrypted_content: 'e', summary: [] } },
+      { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_r1', name: 'MultiEdit', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', output_index: 1, item_id: 'fc_1', delta: '{"file_path":"src/r.ts"' },
+      { type: 'response.function_call_arguments.delta', output_index: 1, delta: ',"edits":' }, // 仅 output_index 无 item_id 也归同槽
+      { type: 'response.function_call_arguments.done', output_index: 1, item_id: 'fc_1', arguments: '{"file_path":"src/r.ts","edits":[]}' },
+      { type: 'response.output_item.done', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_r1', name: 'MultiEdit', arguments: '{"file_path":"src/r.ts","edits":[]}' } },
+      { type: 'response.output_item.added', output_index: 3, item: { type: 'function_call', id: 'fc_2', call_id: 'call_r2', name: 'Edit', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', output_index: 3, item_id: 'fc_2', delta: '{"file_path":"b.ts","old_string":"a","new_string":"b"}' },
+      { type: 'response.output_item.done', output_index: 3, item: { type: 'function_call', id: 'fc_2', call_id: 'call_r2', name: 'Edit', arguments: '{"file_path":"b.ts","old_string":"a","new_string":"b"}' } },
+      { type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 20 } } },
+    ])
+    const seen: Array<{ text: string; toolIndex?: number; toolName?: string }> = []
+    try {
+      const r = await streamChat({ ...base, apiStyle: 'responses' as const, baseURL: `http://127.0.0.1:${srv.port}/v1` }, { model: 'm', input: [], stream: true }, new AbortController().signal, {
+        onDelta: (kind, text, _callId, meta) => { if (kind === 'tool-args') seen.push({ text, toolIndex: meta?.toolIndex, toolName: meta?.toolName }) },
+      }, [1])
+      expect(r.message.tool_calls?.map((t) => [t.id, t.function.name, t.function.arguments])).toEqual([
+        ['call_r1', 'MultiEdit', '{"file_path":"src/r.ts","edits":[]}'],
+        ['call_r2', 'Edit', '{"file_path":"b.ts","old_string":"a","new_string":"b"}'],
+      ])
+      expect(r.message.responses_items?.filter((i: any) => i.type === 'function_call').length).toBe(2)
+
+      const idxName0 = seen.findIndex((d) => d.toolIndex === 0 && d.toolName === 'MultiEdit' && d.text === '')
+      const idxArg0 = seen.findIndex((d) => d.toolIndex === 0 && d.text.length > 0)
+      expect(idxName0).toBeGreaterThanOrEqual(0)
+      expect(idxName0).toBeLessThan(idxArg0)
+      // toolIndex 是密集函数序号：output_index=3 的第二个函数对应 toolIndex=1
+      expect(seen.filter((d) => d.toolIndex === 1 && d.text).map((d) => d.text).join('')).toBe('{"file_path":"b.ts","old_string":"a","new_string":"b"}')
+      expect(seen.some((d) => (d.toolIndex as number) > 1)).toBe(false)
+      expect(seen.filter((d) => d.toolIndex === 0 && d.text).map((d) => d.text).join('')).toBe('{"file_path":"src/r.ts","edits":[]}')
+    } finally { srv.stop(true) }
+  })
+
   test('buildRequestBody / buildResponsesBody wire 出口兜底：脏输入也满足安全唯一 ID 与 1:1 配对', () => {
     const messy: any[] = [
       { role: 'assistant', content: '', tool_calls: [{ id: 'Grep:162', function: { name: 'Grep', arguments: { pattern: 'x' } } }, { id: 'Grep:162', function: { name: 'Grep', arguments: '' } }] },
