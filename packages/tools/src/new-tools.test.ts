@@ -76,15 +76,12 @@ describe('job_output / job_kill', () => {
   })
 })
 
-describe('web_fetch 安全护栏', () => {
-  test('拒绝非 http/私网/localhost', async () => {
+describe('web_fetch 协议限制', () => {
+  test('拒绝非 http(s) 协议与无效 URL', async () => {
     const dir = await makeTmpDir()
     const { ctx } = makeCtx(dir)
     expect((await webFetchTool.execute({ url: 'file:///etc/passwd' }, ctx)).isError).toBe(true)
-    expect((await webFetchTool.execute({ url: 'http://localhost:8080/x' }, ctx)).isError).toBe(true)
-    expect((await webFetchTool.execute({ url: 'http://127.0.0.1/x' }, ctx)).isError).toBe(true)
-    expect((await webFetchTool.execute({ url: 'http://192.168.1.1/x' }, ctx)).isError).toBe(true)
-    expect((await webFetchTool.execute({ url: 'http://10.0.0.1/x' }, ctx)).isError).toBe(true)
+    expect((await webFetchTool.execute({ url: 'ftp://127.0.0.1/x' }, ctx)).isError).toBe(true)
     expect((await webFetchTool.execute({ url: 'not a url' }, ctx)).isError).toBe(true)
   })
 })

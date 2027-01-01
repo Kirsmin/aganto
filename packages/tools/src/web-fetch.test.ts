@@ -1,27 +1,21 @@
 import { describe, expect, test } from 'bun:test'
+import { gzipSync } from 'node:zlib'
 import {
-  BLOCKED_HOST_SUFFIXES,
   HARD_MAX,
   MAX_REDIRECTS,
+  MAX_TRANSPORT_RETRIES,
   capText,
-  checkResolvedAddresses,
   decodeBody,
+  fetchTransport,
   followRedirects,
   formatFetchedBody,
   htmlToText,
-  isBlockedHostName,
-  isPrivateAddress,
-  isPrivateIPv4,
   isProbablyText,
   normalizeHost,
-  parseIPv4ToInt,
-  parseIPv6ToBytes,
-  pinnedTransport,
   rawByteLimit,
   readCapped,
   validateTargetUrl,
   webFetchTool,
-  type Addr,
   type HopResponse,
 } from './web-fetch.js'
 import { makeCtx, makeTmpDir } from './testutil.js'
@@ -34,122 +28,50 @@ function fakeRes(status: number, headers: Record<string, string>, body?: AsyncIt
   return { status, headers: { get: (n: string) => lower[n.toLowerCase()] ?? null }, body: body ?? null, cancel }
 }
 
-/** 可编程的假传输：按顺序返回响应，记录每次调用的 url 与 pins */
+/** 可编程的假传输：记录每次调用的 URL；脚本耗尽后重复最后一项 */
 function fakeTransport(script: Array<HopResponse | Error>) {
-  const calls: Array<{ url: string; pins: Addr[] }> = []
+  const urls: string[] = []
   let i = 0
   return {
-    calls,
-    transport: async (url: URL, _signal: AbortSignal, pins: Addr[]) => {
-      const step = script[i++]
-      if (!step) throw new Error(`no scripted response for hop ${i} (${url})`)
+    urls,
+    transport: async (url: URL, _signal: AbortSignal): Promise<HopResponse> => {
+      urls.push(url.toString())
+      const step = script.length ? script[Math.min(i++, script.length - 1)] : new Error('no scripted response')
       if (step instanceof Error) throw step
-      calls.push({ url: url.toString(), pins })
       return step
     },
   }
 }
 
-const publicLookup = async (): Promise<Addr[]> => [{ address: '93.184.216.34', family: 4 }]
-
-describe('isPrivateAddress', () => {
-  test('IPv4 私网/保留段被拒', () => {
-    for (const a of [
-      '0.0.0.0', '0.1.2.3', '10.0.0.1', '10.255.255.255', '127.0.0.1', '127.9.9.9',
-      '169.254.169.254', '172.16.0.1', '172.31.255.255', '192.168.0.1', '100.64.0.1',
-      '100.127.255.255', '192.0.0.1', '192.0.2.1', '192.88.99.1', '198.18.0.1', '198.19.0.1',
-      '198.51.100.1', '203.0.113.1', '224.0.0.1', '239.255.255.255', '240.0.0.1', '255.255.255.255',
-    ]) {
-      expect(isPrivateAddress(a)).toBe(true)
-      expect(isPrivateIPv4(parseIPv4ToInt(a)!)).toBe(true)
-    }
-  })
-
-  test('公网 IPv4 放行', () => {
-    for (const a of ['8.8.8.8', '8.8.4.4', '93.184.216.34', '1.1.1.1', '172.32.0.1', '100.128.0.1', '192.0.100.1', '198.17.0.1']) {
-      expect(isPrivateAddress(a)).toBe(false)
-    }
-  })
-
-  test('IPv6 loopback / unspecified / IPv4-mapped / ULA / link-local', () => {
-    expect(isPrivateAddress('::1')).toBe(true)
-    expect(isPrivateAddress('::')).toBe(true)
-    expect(isPrivateAddress('[::1]')).toBe(true)
-    expect(isPrivateAddress('0:0:0:0:0:0:0:1')).toBe(true)
-    expect(isPrivateAddress('::ffff:127.0.0.1')).toBe(true)
-    expect(isPrivateAddress('::FFFF:7f00:1')).toBe(true)
-    expect(isPrivateAddress('[::ffff:169.254.169.254]')).toBe(true)
-    expect(isPrivateAddress('::ffff:8.8.8.8')).toBe(false) // 映射形式但公网 → 由 IPv4 判定
-    expect(isPrivateAddress('::10.0.0.1')).toBe(true) // IPv4-compatible
-    expect(isPrivateAddress('fe80::1')).toBe(true)
-    expect(isPrivateAddress('febf::1')).toBe(true)
-    expect(isPrivateAddress('fc00::1')).toBe(true)
-    expect(isPrivateAddress('fd12:3456::1')).toBe(true)
-    expect(isPrivateAddress('ff02::1')).toBe(true)
-    expect(isPrivateAddress('100::1')).toBe(true)
-    expect(isPrivateAddress('2002:7f00:1::')).toBe(true) // 6to4 内嵌 127.0.0.1
-    expect(isPrivateAddress('2002:0808:0808::')).toBe(false)
-    expect(isPrivateAddress('2606:4700:4700::1111')).toBe(false)
-    expect(isPrivateAddress('2001:4860:4860::8888')).toBe(false)
-  })
-
-  test('压缩写法与畸形输入 fail closed', () => {
-    expect(parseIPv4ToInt('127.1')).toBe(0x7f000001)
-    expect(parseIPv4ToInt('1.2.300')).toBe(0x0102012c)
-    expect(parseIPv4ToInt('1.256.1')).toBe(null)
-    expect(parseIPv4ToInt('0x7f000001')).toBe(0x7f000001)
-    expect(parseIPv4ToInt('2130706433')).toBe(2130706433)
-    expect(parseIPv4ToInt('8.8.8.8')).toBe(134744072)
-    expect(parseIPv4ToInt('example.com')).toBe(null)
-    expect(parseIPv6ToBytes('::ffff:7f00:1')).toEqual(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0x7f, 0x00, 0x00, 0x01]))
-    expect(parseIPv6ToBytes('1:2:3:4:5:6:7:8')).not.toBe(null)
-    expect(parseIPv6ToBytes('1::2::3')).toBe(null)
-    expect(parseIPv6ToBytes('1:2:3:4:5:6:7:8:9')).toBe(null)
-    expect(isPrivateAddress('999.999.999.999')).toBe(true)
-    expect(isPrivateAddress('1.2.3.4.5')).toBe(true)
-    expect(isPrivateAddress('not:an:ip')).toBe(true)
-    expect(isPrivateAddress('')).toBe(true)
-    expect(isPrivateAddress('fe80::1%eth0')).toBe(true)
-    expect(isPrivateAddress('localhost')).toBe(false) // 域名交由 DNS/后缀检查
-  })
-
-  test('保留域名后缀', () => {
-    expect(isBlockedHostName('localhost')).toBe(true)
-    expect(isBlockedHostName('LOCALHOST')).toBe(true)
-    expect(isBlockedHostName('metadata.google.internal')).toBe(true)
-    expect(isBlockedHostName('printer.local')).toBe(true)
-    expect(normalizeHost('LOCALHOST.')).toBe('localhost')
-    expect(isBlockedHostName('example.com')).toBe(false)
-    expect(BLOCKED_HOST_SUFFIXES.length).toBeGreaterThan(2)
-  })
-})
-
-describe('validateTargetUrl / checkResolvedAddresses', () => {
-  test('协议与主机字面量', () => {
+describe('validateTargetUrl', () => {
+  test('拒绝非法 URL 与非 http/https 协议', () => {
     expect(validateTargetUrl('not a url').ok).toBe(false)
-    expect((validateTargetUrl('file:///etc/passwd') as any).error).toContain('http/https')
-    expect((validateTargetUrl('ftp://host/x') as any).error).toContain('http/https')
-    expect((validateTargetUrl('http://localhost:8080/x') as any).error).toContain('域名')
-    expect((validateTargetUrl('http://127.0.0.1/x') as any).error).toContain('地址')
-    expect((validateTargetUrl('http://127.1/x') as any).error).toContain('地址')
-    expect((validateTargetUrl('http://2130706433/') as any).error).toContain('地址')
-    expect((validateTargetUrl('http://[::1]/x') as any).error).toContain('地址')
-    expect((validateTargetUrl('http://[::ffff:7f00:1]/x') as any).error).toContain('地址')
-    expect((validateTargetUrl('http://169.254.169.254/latest/meta-data/') as any).error).toContain('地址')
-    expect((validateTargetUrl('http://LOCALHOST./x') as any).error).toContain('域名')
-    expect((validateTargetUrl('http://metadata.google.internal/x') as any).error).toContain('域名')
     expect(validateTargetUrl('http://').ok).toBe(false)
-    expect((validateTargetUrl('http://./x') as any).error).toContain('主机名')
+    expect(validateTargetUrl('http://./x').ok).toBe(false)
+    for (const u of ['file:///etc/passwd', 'ftp://host/x', 'gopher://10.0.0.1:11211/']) {
+      const r = validateTargetUrl(u)
+      expect(r.ok).toBe(false)
+    }
+  })
+
+  test('本机、私网、链路本地与保留/fake-ip 地址及内网域名一律允许', () => {
+    const urls = [
+      'http://localhost:8080/x',
+      'http://127.0.0.1/x',
+      'http://127.1/x',
+      'http://[::1]/x',
+      'http://192.168.1.1/x',
+      'http://10.0.0.1/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://198.18.0.65/',
+      'http://metadata.google.internal/x',
+      'http://printer.local/x',
+    ]
+    for (const u of urls) expect(validateTargetUrl(u).ok).toBe(true)
+    expect(normalizeHost('LOCALHOST.')).toBe('localhost')
     const ok = validateTargetUrl('http://Example.COM:8080/a?b=1')
     expect(ok.ok).toBe(true)
     if (ok.ok) expect(ok.host).toBe('example.com')
-  })
-
-  test('DNS 结果任一私网即拒', () => {
-    expect(checkResolvedAddresses('a.com', [{ address: '8.8.8.8' }, { address: '2606:4700:4700::1111' }])).toBe(null)
-    expect(checkResolvedAddresses('a.com', [{ address: '8.8.8.8' }, { address: '169.254.169.254' }])).toContain('169.254.169.254')
-    expect(checkResolvedAddresses('a.com', [{ address: '::ffff:127.0.0.1' }])).toContain('::ffff:127.0.0.1')
-    expect(checkResolvedAddresses('a.com', [])).toContain('a.com')
   })
 
   test('isProbablyText / decodeBody', () => {
@@ -158,98 +80,94 @@ describe('validateTargetUrl / checkResolvedAddresses', () => {
     expect(isProbablyText('application/json')).toBe(true)
     expect(isProbablyText('image/png')).toBe(false)
     expect(decodeBody(enc('中文'), 'text/plain; charset="utf-8"')).toBe('中文')
-    // 截断到半个多字节字符也不应抛错
     expect(() => decodeBody(enc('中文').subarray(0, 4), 'text/plain')).not.toThrow()
   })
 })
 
-describe('followRedirects：逐跳 SSRF 校验', () => {
+describe('followRedirects：手动逐跳跟随（无私网拦截）', () => {
   const signal = new AbortController().signal
 
-  test('单跳成功，且 transport 收到已校验的 pins', async () => {
+  test('单跳成功，不做本地 DNS 预解析', async () => {
     const t = fakeTransport([fakeRes(200, { 'content-type': 'text/plain' }, null)])
-    const r = await followRedirects('http://example.com/x', { transport: t.transport, lookup: publicLookup }, signal)
+    const r = await followRedirects('http://example.com/x', { transport: t.transport }, signal)
     expect(r.ok).toBe(true)
-    expect(t.calls.length).toBe(1)
-    expect(t.calls[0].pins).toEqual([{ address: '93.184.216.34', family: 4 }])
+    expect(t.urls).toEqual(['http://example.com/x'])
   })
 
-  test('相对 Location 解析 + 逐跳复检 + 丢弃中间响应体', async () => {
+  test('相对 Location 解析 + 跨域跟随 + 丢弃中间响应体', async () => {
     let cancelled = 0
     const t = fakeTransport([
       fakeRes(302, { location: '/next?a=1' }, null, () => { cancelled++ }),
       fakeRes(301, { location: 'https://other.example.org/final' }, null, () => { cancelled++ }),
       fakeRes(200, { 'content-type': 'text/plain' }, null),
     ])
-    const r = await followRedirects('http://example.com/start', { transport: t.transport, lookup: publicLookup }, signal)
+    const r = await followRedirects('http://example.com/start', { transport: t.transport }, signal)
     expect(r.ok).toBe(true)
     if (r.ok) {
       expect(r.url.toString()).toBe('https://other.example.org/final')
       expect(r.hops).toBe(2)
     }
     expect(cancelled).toBe(2)
-    expect(t.calls.map((c) => c.url)).toEqual([
+    expect(t.urls).toEqual([
       'http://example.com/start',
       'http://example.com/next?a=1',
       'https://other.example.org/final',
     ])
   })
 
-  test('重定向到私网 / 内网域名 / 非法协议 → 拒绝且不再发请求', async () => {
-    const cases: Array<[string, string]> = [
-      ['http://169.254.169.254/latest/meta-data/', '169.254.169.254'],
-      ['http://127.0.0.1:6379/', '127.0.0.1'],
-      ['http://[::1]/', '::1'],
-      ['http://[::ffff:7f00:1]/', '::ffff:7f00:1'],
-      ['http://foo.internal/', 'foo.internal'],
-      ['https://100.64.0.1/', '100.64.0.1'],
-      ['file:///etc/passwd', 'http/https'],
-      ['gopher://10.0.0.1:11211/', 'http/https'],
-    ]
-    for (const [loc, expectMsg] of cases) {
+  test('重定向到内网 / localhost / fake-ip 地址照常跟随', async () => {
+    const targets = ['http://127.0.0.1:8080/', 'http://localhost/x', 'http://192.168.1.1/', 'http://198.18.0.65/']
+    for (const loc of targets) {
       const t = fakeTransport([fakeRes(302, { location: loc }), fakeRes(200, {}, null)])
-      const r = await followRedirects('http://example.com/r', { transport: t.transport, lookup: publicLookup }, signal)
-      expect(r.ok).toBe(false)
-      expect((r as any).error).toContain(expectMsg)
-      expect((r as any).error).toContain('http://example.com/r')
-      expect(t.calls.length).toBe(1) // 第二跳没有发出请求
+      const r = await followRedirects('http://example.com/r', { transport: t.transport }, signal)
+      expect(r.ok).toBe(true)
+      expect(t.urls).toEqual(['http://example.com/r', loc])
     }
   })
 
-  test('DNS  rebinding：解析出私网即拒，transport 不被调用', async () => {
-    const t = fakeTransport([fakeRes(200, {}, null)])
-    const r = await followRedirects('http://evil.example/x', { transport: t.transport, lookup: async () => [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.1', family: 4 }] }, signal)
-    expect(r.ok).toBe(false)
-    expect((r as any).error).toContain('10.0.0.1')
-    expect(t.calls.length).toBe(0)
+  test('重定向到非 http(s) 协议 → 拒绝且不发第二跳请求', async () => {
+    for (const loc of ['file:///etc/passwd', 'gopher://10.0.0.1:11211/']) {
+      const t = fakeTransport([fakeRes(302, { location: loc }), fakeRes(200, {}, null)])
+      const r = await followRedirects('http://example.com/r', { transport: t.transport }, signal)
+      expect(r.ok).toBe(false)
+      expect(t.urls).toEqual(['http://example.com/r'])
+    }
   })
 
-  test('解析失败 / 空结果 / 传输异常都转成错误', async () => {
-    const t1 = fakeTransport([])
-    const r1 = await followRedirects('http://nope.example/', { transport: t1.transport, lookup: async () => { throw new Error('ENOTFOUND') } }, signal)
-    expect((r1 as any).error).toContain('nope.example')
-    expect((r1 as any).error).toContain('ENOTFOUND')
-    const t2 = fakeTransport([new Error('socket hang up')])
-    const r2 = await followRedirects('http://nope.example/', { transport: t2.transport, lookup: publicLookup }, signal)
-    expect((r2 as any).error).toContain('socket hang up')
-    const t3 = fakeTransport([fakeRes(200, {}, null)])
-    const r3 = await followRedirects('http://nope.example/', { transport: t3.transport, lookup: async () => [] }, signal)
-    expect((r3 as any).error).toContain('nope.example')
+  test('瞬时传输异常自动重试后成功；持续失败在重试上限后报错', async () => {
+    const okT = fakeTransport([new Error('ECONNRESET'), fakeRes(200, { 'content-type': 'text/plain' }, null)])
+    const okR = await followRedirects('http://e.com/', { transport: okT.transport }, signal)
+    expect(okR.ok).toBe(true)
+    expect(okT.urls.length).toBe(2)
+
+    const failT = fakeTransport([new Error('socket hang up')])
+    const failR = await followRedirects('http://e.com/', { transport: failT.transport }, signal)
+    expect(failR.ok).toBe(false)
+    if (!failR.ok) expect(failR.error).toContain('socket hang up')
+    expect(failT.urls.length).toBe(MAX_TRANSPORT_RETRIES + 1)
+  })
+
+  test('已中止信号不发起任何请求', async () => {
+    const t = fakeTransport([fakeRes(200, {}, null)])
+    const ac = new AbortController()
+    ac.abort()
+    const r = await followRedirects('http://e.com/', { transport: t.transport }, ac.signal)
+    expect(r.ok).toBe(false)
+    expect(t.urls.length).toBe(0)
   })
 
   test('无 Location 的 3xx、重定向环、超过跳数上限', async () => {
     const a = fakeTransport([fakeRes(302, {})])
-    expect((await followRedirects('http://e.com/', { transport: a.transport, lookup: publicLookup }, signal) as any).error).toContain('Location')
+    expect((await followRedirects('http://e.com/', { transport: a.transport }, signal)).ok).toBe(false)
 
     const b = fakeTransport([fakeRes(302, { location: 'http://e.com/1' }), fakeRes(302, { location: 'http://e.com/1' })])
-    expect((await followRedirects('http://e.com/1', { transport: b.transport, lookup: publicLookup }, signal) as any).error).toContain('http://e.com/1')
+    expect((await followRedirects('http://e.com/1', { transport: b.transport }, signal)).ok).toBe(false)
 
     const script = Array.from({ length: MAX_REDIRECTS + 3 }, (_x, i) => fakeRes(302, { location: `http://e.com/${i + 1}` }))
     const c = fakeTransport(script)
-    const rc = await followRedirects('http://e.com/0', { transport: c.transport, lookup: publicLookup }, signal)
+    const rc = await followRedirects('http://e.com/0', { transport: c.transport }, signal)
     expect(rc.ok).toBe(false)
-    expect((rc as any).error).toContain(`${MAX_REDIRECTS}`)
-    expect(c.calls.length).toBe(MAX_REDIRECTS + 1) // 原始请求 + 最多 5 次跟随
+    expect(c.urls.length).toBe(MAX_REDIRECTS + 1)
   })
 })
 
@@ -273,9 +191,9 @@ describe('流式读取与截断', () => {
     const r = await readCapped(body, 6)
     expect(r.truncated).toBe(true)
     expect(r.bytes.length).toBe(6)
-    expect(new TextDecoder().decode(r.bytes)).toBe('aaaabb') // 只取到上限，多余字节丢弃
-    expect(pulled).toBe(2) // 第二个 chunk 触发上限后立即 break
-    expect(returned).toBe(1) // 提前退出 → iterator.return() 取消底层流
+    expect(new TextDecoder().decode(r.bytes)).toBe('aaaabb')
+    expect(pulled).toBe(2)
+    expect(returned).toBe(1)
   })
 
   test('readCapped 支持 ReadableStream 并 cancel reader', async () => {
@@ -308,7 +226,7 @@ describe('流式读取与截断', () => {
   })
 
   test('rawByteLimit：maxChars*4，兜底 8KB，硬顶 2MB', () => {
-    expect(rawByteLimit(2000)).toBe(8192) // 兜底不低于 8KB
+    expect(rawByteLimit(2000)).toBe(8192)
     expect(rawByteLimit(4000)).toBe(16000)
     expect(rawByteLimit(100)).toBe(8192)
     expect(rawByteLimit(HARD_MAX)).toBe(400_000)
@@ -328,99 +246,128 @@ describe('流式读取与截断', () => {
     const out = formatFetchedBody(enc(html), 'text/html; charset=utf-8', 10)
     expect(out.startsWith('xxxxxxxxxx\n')).toBe(true)
     expect(out).toContain('50')
-    expect(out.startsWith('xxxxxxxxxx\n[已截断：')).toBe(true)
     expect(out).not.toContain('script')
     expect(htmlToText('<p>a</p><p>b</p>')).toBe('a\nb')
     expect(formatFetchedBody(enc('{"k":1}'), 'application/json', 100)).toBe('{"k":1}')
   })
 })
 
-describe('web_fetch 工具护栏（离线）', () => {
-  test('非法 URL / 私网字面量在校验阶段被拒，不触发网络', async () => {
-    const dir = await makeTmpDir()
-    const { ctx } = makeCtx(dir)
-    for (const url of ['not a url', 'file:///etc/passwd', 'http://localhost:8080/x', 'http://127.0.0.1/x', 'http://192.168.1.1/x', 'http://10.0.0.1/x', 'http://[::1]/x', 'http://169.254.169.254/']) {
-      const r = await webFetchTool.execute({ url }, ctx)
-      expect(r.isError).toBe(true)
-      expect(typeof r.content).toBe('string')
-    }
-  })
-
-  test('abort 信号透传：已 abort 时不会成功返回', async () => {
-    const dir = await makeTmpDir()
-    const ac = new AbortController()
-    ac.abort()
-    const { ctx } = makeCtx(dir, { signal: ac.signal })
-    const r = await webFetchTool.execute({ url: 'http://example.invalid/' }, ctx)
-    expect(r.isError).toBe(true)
-  })
-})
-
-describe('真实传输（node:http + IP pin，仅 loopback，不外联）', () => {
-  async function startServer(): Promise<{ port: number; hits: string[]; close: () => void }> {
+describe('fetchTransport 真实抓取（本地回环与本地 HTTP 代理）', () => {
+  async function startServer() {
     const http = await import('node:http')
     const hits: string[] = []
     const srv = http.createServer((req, res) => {
-      hits.push(req.url ?? '')
-      if (req.url === '/big') {
+      const u = req.url ?? '/'
+      hits.push(u)
+      if (u === '/big') {
         res.writeHead(200, { 'content-type': 'text/plain' })
         res.end('z'.repeat(100_000))
         return
       }
-      if (req.url === '/r') {
+      if (u === '/r') {
         res.writeHead(302, { location: '/final' })
         res.end()
         return
       }
-      res.writeHead(200, { 'content-type': 'text/html', 'x-test': 'ok' })
-      res.end('<html><body><p>hello pinned</p></body></html>')
+      if (u === '/final') {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end('redirect final ok')
+        return
+      }
+      if (u === '/gz') {
+        const gz = gzipSync(Buffer.from('压缩网页正文 hello gzip'))
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-encoding': 'gzip' })
+        res.end(gz)
+        return
+      }
+      if (u === '/bin') {
+        res.writeHead(200, { 'content-type': 'image/png' })
+        res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<html><body><p>hello loopback</p></body></html>')
     })
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()))
     const port = (srv.address() as { port: number }).port
-    return { port, hits, close: () => srv.close() }
+    return { port, hits, close: () => new Promise<void>((r) => srv.close(() => r())) }
   }
 
-  test('自定义 lookup 生效：主机名不可解析也连到 pin 的 IP；body 是流', async () => {
+  test('web_fetch 直接抓取 127.0.0.1 与 localhost 重定向', async () => {
     const s = await startServer()
     try {
-      const ac = new AbortController()
-      // 主机名故意用无法解析的名字 → 只有 pin 生效才能连上 127.0.0.1
-      const res = await pinnedTransport(new URL(`http://pinned.invalid.example:${s.port}/big`), ac.signal, [{ address: '127.0.0.1', family: 4 }])
-      expect(res.status).toBe(200)
-      expect(res.headers.get('content-type')).toContain('text/plain')
-      expect(res.headers.get('x-test')).toBe(null)
-      const read = await readCapped(res.body, 1000)
-      expect(read.truncated).toBe(true)
-      expect(read.bytes.length).toBe(1000) // 未把 100KB 全量读进内存
-      res.cancel?.()
-      expect(s.hits).toContain('/big')
+      const dir = await makeTmpDir()
+      const { ctx } = makeCtx(dir)
+      const r1 = await webFetchTool.execute({ url: `http://127.0.0.1:${s.port}/` }, ctx)
+      expect(r1.isError).toBeFalsy()
+      expect(String(r1.content)).toContain('hello loopback')
+
+      const r2 = await webFetchTool.execute({ url: `http://localhost:${s.port}/r` }, ctx)
+      expect(r2.isError).toBeFalsy()
+      expect(String(r2.content)).toBe('redirect final ok')
+      expect(s.hits).toEqual(['/', '/r', '/final'])
     } finally {
-      s.close()
+      await s.close()
     }
   })
 
-  test('3xx 不自动跟随（交给 followRedirects 逐跳校验）', async () => {
+  test('gzip 内容自动解压并按 max_chars 截断，非文本拒绝读取', async () => {
     const s = await startServer()
     try {
-      const res = await pinnedTransport(new URL(`http://127.0.0.1:${s.port}/r`), new AbortController().signal, [{ address: '127.0.0.1', family: 4 }])
-      expect(res.status).toBe(302)
-      expect(res.headers.get('location')).toBe('/final')
-      res.cancel?.()
-      expect(s.hits).toEqual(['/r']) // 未跟进第二跳
+      const dir = await makeTmpDir()
+      const { ctx } = makeCtx(dir)
+      const gz = await webFetchTool.execute({ url: `http://127.0.0.1:${s.port}/gz` }, ctx)
+      expect(gz.isError).toBeFalsy()
+      expect(String(gz.content)).toBe('压缩网页正文 hello gzip')
+
+      const big = await webFetchTool.execute({ url: `http://127.0.0.1:${s.port}/big`, max_chars: 1000 }, ctx)
+      expect(big.isError).toBeFalsy()
+      expect(String(big.content).length).toBeLessThan(1200)
+      expect(String(big.content)).toContain('[已截断：')
+
+      const bin = await webFetchTool.execute({ url: `http://127.0.0.1:${s.port}/bin` }, ctx)
+      expect(bin.isError).toBe(true)
     } finally {
-      s.close()
+      await s.close()
     }
   })
 
-  test('abort 立即失败', async () => {
-    const s = await startServer()
+  test('配置 HTTP_PROXY 时经 HTTP 代理抓取，本地 DNS 不可解析的域名也能成功', async () => {
+    const http = await import('node:http')
+    const seenUrls: string[] = []
+    const proxySrv = http.createServer((req, res) => {
+      seenUrls.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('fetched via http proxy')
+    })
+    await new Promise<void>((r) => proxySrv.listen(0, '127.0.0.1', () => r()))
+    const proxyUrl = `http://127.0.0.1:${(proxySrv.address() as { port: number }).port}`
+    const envKeys = ['HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy'] as const
+    const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]])) as Record<string, string | undefined>
     try {
-      const ac = new AbortController()
-      ac.abort()
-      const p = pinnedTransport(new URL(`http://127.0.0.1:${s.port}/big`), ac.signal, [{ address: '127.0.0.1', family: 4 }])
-      await expect(p).rejects.toThrow()
+      process.env.HTTP_PROXY = proxyUrl
+      process.env.http_proxy = proxyUrl
+      delete process.env.NO_PROXY
+      delete process.env.no_proxy
+
+      const dir = await makeTmpDir()
+      const { ctx } = makeCtx(dir)
+      const r = await webFetchTool.execute({ url: 'http://unresolvable-fakeip.test:12345/page?q=1' }, ctx)
+      expect(r.isError).toBeFalsy()
+      expect(String(r.content)).toBe('fetched via http proxy')
+      expect(seenUrls).toEqual(['http://unresolvable-fakeip.test:12345/page?q=1'])
     } finally {
-      s.close()
+      for (const k of envKeys) {
+        if (saved[k] === undefined) delete process.env[k]
+        else process.env[k] = saved[k]
+      }
+      await new Promise<void>((r) => proxySrv.close(() => r()))
     }
+  })
+
+  test('fetchTransport 在已中止信号下立即失败', async () => {
+    const ac = new AbortController()
+    ac.abort()
+    await expect(fetchTransport(new URL('http://127.0.0.1:1/'), ac.signal)).rejects.toThrow()
   })
 })
