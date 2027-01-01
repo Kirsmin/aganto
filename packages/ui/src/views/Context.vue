@@ -367,8 +367,9 @@ onUnmounted(() => {
           <div class="ctx-tools">
             <button class="lnk muted" type="button" @click="selAll">{{ allVisibleSelected ? '取消全选' : (roleFilter === 'all' ? '全选' : '全选当前筛选') }}</button>
             <span class="ctx-nav" role="group" aria-label="焦点导航">
-              <button class="nav-btn" type="button" title="焦点上一条 (U)" data-testid="ctx-nav-up" :disabled="!filteredItems.length" @click="navFocus('up')">↑</button>
-              <button class="nav-btn" type="button" title="焦点下一条 (D)" data-testid="ctx-nav-down" :disabled="!filteredItems.length" @click="navFocus('down')">↓</button>
+              <span class="nav-pair nav-pair-first">
+                <button class="nav-btn" type="button" title="焦点上一条 (U)" data-testid="ctx-nav-up" :disabled="!filteredItems.length" @click="navFocus('up')">↑</button><button class="nav-btn" type="button" title="焦点下一条 (D)" data-testid="ctx-nav-down" :disabled="!filteredItems.length" @click="navFocus('down')">↓</button>
+              </span>
               <span class="nav-pair">
                 <button class="nav-btn" type="button" title="跳到首条 (T)" data-testid="ctx-nav-start" :disabled="!filteredItems.length" @click="navFocus('start')">始</button><button class="nav-btn" type="button" title="跳到末条 (B)" data-testid="ctx-nav-end" :disabled="!filteredItems.length" @click="navFocus('end')">末</button>
               </span>
@@ -572,7 +573,8 @@ onUnmounted(() => {
 }
 .sel-count { font-size: var(--text-2xs); color: var(--color-text-faint); }
 .ctx-nav { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
-.nav-pair { display: inline-flex; align-items: center; margin-left: 2px; }
+.nav-pair { display: inline-flex; align-items: center; }
+.nav-pair-first { margin-right: 4px; }
 .nav-pair .nav-btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .nav-pair .nav-btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: -1px; }
 .nav-btn {
