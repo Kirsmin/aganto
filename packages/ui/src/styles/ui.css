@@ -117,6 +117,7 @@
 .menu-item.danger .mi-icon, .menu-item.danger:hover .mi-icon { color: var(--color-danger); }
 .mi-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mi-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-item .mi-name { flex: 1; min-width: 0; max-width: none; }
 .mi-desc, .mi-sub { color: var(--color-text-muted); font-size: var(--text-xs); font-weight: var(--weight-regular); line-height: var(--leading-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu-sep { height: var(--p-hairline); background: var(--color-line); margin: 4px 4px; opacity: 0.7; }
 .menu-form { display: flex; gap: var(--space-2); padding: 6px 9px; align-items: center; }
@@ -209,11 +210,14 @@ details.adv > summary:hover { color: var(--color-text); }
 .ui-dialog__title { font-size: var(--text-lg); font-weight: var(--weight-medium); line-height: var(--leading-tight); }
 .ui-dialog__desc { margin-top: var(--space-1-5); font-size: var(--text-sm); color: var(--color-text-muted); line-height: var(--leading-normal); }
 .ui-dialog__body { flex: 1; min-height: 0; padding: 4px var(--space-6) 16px; overflow: auto; }
-.ui-dialog__foot { display: flex; justify-content: flex-end; gap: var(--space-2); padding: 12px var(--space-6) 20px; }
+.ui-dialog__foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); padding: 12px var(--space-6) 20px; }
 
 @media (max-width: 640px) {
   .ui-dialog__overlay { align-items: flex-end; padding: 0; }
   .ui-dialog:not(.ui-dialog--fixed-sheet) { width: 100%; border: none; border-radius: var(--radius-xl) var(--radius-xl) 0 0; max-height: 92dvh; }
+  .ui-dialog__head { padding: 16px var(--space-4) 10px; }
+  .ui-dialog__body { padding: 4px var(--space-4) 12px; }
+  .ui-dialog__foot { padding: 10px var(--space-4) 16px; }
 }
 
 /* ---- Diff 统一渲染（Kimi HighlightedCode 行 + 左缘 2px 色条） ---- */

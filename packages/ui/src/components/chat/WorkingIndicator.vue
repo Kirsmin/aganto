@@ -1,18 +1,32 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { store } from '../../store'
 import Spinner from '../ui/Spinner.vue'
 
 const nowMs = ref(Date.now())
 let timer: ReturnType<typeof setInterval> | null = null
-onMounted(() => { timer = setInterval(() => { nowMs.value = Date.now() }, 500) })
-onUnmounted(() => { if (timer) clearInterval(timer) })
+
+function stopTimer() { if (timer) { clearInterval(timer); timer = null } }
+watch(() => !!store.llmRetry, (on) => {
+  stopTimer()
+  if (on) {
+    nowMs.value = Date.now()
+    timer = setInterval(() => { nowMs.value = Date.now() }, 500)
+  }
+}, { immediate: true })
+onUnmounted(stopTimer)
 
 const visible = computed(() => store.run?.status === 'running' && (!store.delta.text || !!store.llmRetry))
 const retryLeftSec = computed(() => {
   const r = store.llmRetry
   if (!r) return 0
   return Math.max(0, Math.ceil((r.delayMs - (nowMs.value - r.at)) / 1000))
+})
+// 粗粒度阶段文案：computed 结果不变时不会触发组件重渲染，避免每个 token 重绘指示器
+const phaseLabel = computed(() => {
+  if (store.delta.text) return '正在生成…'
+  if (Object.keys(store.delta.toolArgs).length) return '正在调用工具…'
+  return store.delta.reasoning ? '正在思考…' : '正在工作…'
 })
 </script>
 
@@ -23,9 +37,7 @@ const retryLeftSec = computed(() => {
       请求失败，{{ retryLeftSec }}s 后重试（{{ store.llmRetry.attempt }}/{{ store.llmRetry.maxAttempts }}）
       <span class="wi-sub" :title="store.llmRetry.error">· {{ store.llmRetry.error.slice(0, 80) }}</span>
     </span>
-    <span v-else-if="store.delta.text" class="wi-label">正在生成…</span>
-    <span v-else-if="Object.keys(store.delta.toolArgs).length" class="wi-label">正在调用工具…</span>
-    <span v-else class="wi-label">{{ store.delta.reasoning ? '正在思考…' : '正在工作…' }}</span>
+    <span v-else class="wi-label">{{ phaseLabel }}</span>
   </div>
 </template>
 

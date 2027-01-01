@@ -1,7 +1,8 @@
 import { describe, expect, test, beforeEach } from 'bun:test'
+import { isReactive } from 'vue'
 import {
   store, resetEvents, pushEvents, windowRows, visibleTimeline, hiddenRowCount,
-  revealMoreRows, INITIAL_RENDER_ROWS, RENDER_CHUNK,
+  revealMoreRows, INITIAL_RENDER_ROWS, RENDER_CHUNK, sessionUsage,
 } from './store'
 import { buildTurns, type AssistantTurn } from './turns'
 
@@ -75,5 +76,22 @@ describe('更早事件页前插', () => {
     expect(a.tools[0].callId).toBe('c1')
     expect(a.tools[0].finished?.payload?.outcome).toBe('ok')
     expect(a.tools[0].started?.payload?.tool).toBe('Read')
+  })
+
+  test('事件对象保持原始引用（非深响应式代理），用量在水位增量与重复推送下去重且数值精确', () => {
+    const raw1 = { ...ev(10, 'llm.response', { raw: { content: 'x' }, usage: { inputTokens: 100, outputTokens: 10, cacheHitTokens: 40 } }), ts: 1 }
+    pushEvents([raw1])
+    expect(store.events[0]).toBe(raw1)
+    expect(isReactive(store.events[0])).toBe(false)
+    expect(isReactive(store.events[0].payload)).toBe(false)
+    store.usageBase = { inputTokens: 500, outputTokens: 50, cacheHitTokens: 100, cacheMissTokens: 400 }
+    store.usageSeq = 5
+    pushEvents([
+      ev(3, 'llm.response', { raw: {}, usage: { inputTokens: 999, outputTokens: 999 } }),
+      ev(11, 'llm.response', { raw: {}, usage: { inputTokens: 200, outputTokens: 20, cacheHitTokens: 50 } }),
+      ev(10, 'llm.response', { raw: {}, usage: { inputTokens: 888, outputTokens: 888 } }),
+    ])
+    pushEvents([ev(11, 'llm.response', { raw: {}, usage: { inputTokens: 777, outputTokens: 777 } })])
+    expect(sessionUsage.value).toEqual({ inputTokens: 800, outputTokens: 80, cacheHitTokens: 190, cacheMissTokens: 610 })
   })
 })

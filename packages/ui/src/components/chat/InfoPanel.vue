@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed } from 'vue'
 import { store, sessionUsage, todos, toast, type UsageSum } from '../../store'
-import { todoSummaryOf } from '../../todoSummary'
+import { sortTodosForDisplay } from '../../todoSummary'
+import { sumUsage } from '../../usageSum'
 import { api } from '../../api'
 import { retireSession, restoreSession, deleteSession, setSessionCwdLocal, refreshContextEstimate, openSession } from '../../actions'
 import { exportSessionById } from '../../sessionExport'
@@ -86,16 +87,15 @@ const subagents = computed(() => {
   return list
 })
 const subagentsWithUsage = computed(() => subagents.value.filter(a => a.usage))
+const totalUsage = computed(() => sumUsage([sessionUsage.value, ...subagentsWithUsage.value.map(a => a.usage)]))
 // 有 Todo 或子代理时用量改为单行紧凑格式
 const compactUsage = computed(() => todos.value.length > 0 || subagents.value.length > 0)
-function usageLine(u: UsageSum): string {
+function usageLine(u: { inputTokens: number; outputTokens: number; cacheHitTokens: number }): string {
   const pct = u.inputTokens ? (u.cacheHitTokens / u.inputTokens * 100).toFixed(1) + '%' : '0%'
   return `↑ ${fmtCompact(u.inputTokens)} ↓ ${fmtCompact(u.outputTokens)} ${pct}`
 }
 
-const todoSum = computed(() => todoSummaryOf(todos.value))
-const todosExpanded = ref(false)
-watch(() => store.sessionId, () => { todosExpanded.value = false })
+const sortedTodos = computed(() => sortTodosForDisplay(todos.value))
 
 async function copySessionId() {
   if (!store.sessionId) return
@@ -158,34 +158,29 @@ async function confirmDelete() {
       <section class="sec">
         <h3 class="sec-title">上下文占用</h3>
         <div class="ctx-usage-box">
-          <div class="ctx-pct-line">
-            <span v-if="ctxWindow" class="ctx-pct">{{ ctxPctText }}</span>
-            <span v-else class="ctx-pct" style="font-size:20px">≈{{ fmtTok(store.ctxTokens) }} Token</span>
-            <span class="ctx-sub"><template v-if="ctxWindow">≈{{ fmtTok(store.ctxTokens) }} / {{ fmtTok(ctxWindow) }} Token</template><template v-else>未设置窗口上限</template></span>
-          </div>
-          <div class="ctx-ring-line">
-            <ContextRing :pct="ctxPct" :size="32" :stroke="2.8" class="ctx-panel-ring" />
-            <span class="ctx-ring-label"><template v-if="ctxWindow">剩余约 {{ fmtTok(Math.max(0, ctxWindow - store.ctxTokens)) }} Token</template><template v-else>未设置窗口上限</template></span>
-          </div>
+          <ContextRing :pct="ctxPct" :size="20" :stroke="2.6" class="ctx-panel-ring" />
+          <span v-if="ctxWindow" class="ctx-pct">{{ ctxPctText }}</span>
+          <span class="ctx-sub"><template v-if="ctxWindow">≈{{ fmtTok(store.ctxTokens) }} / {{ fmtTok(ctxWindow) }} Token</template><template v-else>≈{{ fmtTok(store.ctxTokens) }} Token · 未设上限</template></span>
         </div>
       </section>
 
       <section class="sec">
         <h3 class="sec-title">用量</h3>
-        <div class="settings-group">
+        <div class="settings-group usage-group">
           <template v-if="compactUsage">
-            <div class="sg-row compact"><span class="rlabel">本会话</span><span class="v mono usage-compact">{{ usageLine(sessionUsage) }}</span></div>
-            <div v-for="a in subagentsWithUsage" :key="a.id" class="sg-row compact">
+            <div v-if="subagents.length" class="sg-row compact usage-row total-usage-row"><span class="rlabel">总用量</span><span class="v mono usage-compact">{{ usageLine(totalUsage) }}</span></div>
+            <div class="sg-row compact usage-row"><span class="rlabel">本会话</span><span class="v mono usage-compact">{{ usageLine(sessionUsage) }}</span></div>
+            <div v-for="a in subagentsWithUsage" :key="a.id" class="sg-row compact usage-row">
               <span class="rlabel usage-agent-name" :title="a.name">{{ a.name }}</span>
               <span class="v mono usage-compact">{{ usageLine(a.usage!) }}</span>
             </div>
           </template>
           <template v-else>
-            <div class="sg-row compact"><span class="rlabel">输入 Token</span><span class="v mono">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
-            <div class="sg-row compact"><span class="rlabel">输出 Token</span><span class="v mono">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
-            <div class="sg-row compact">
+            <div class="sg-row compact usage-row"><span class="rlabel">输入 Token</span><span class="v mono usage-compact">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
+            <div class="sg-row compact usage-row"><span class="rlabel">输出 Token</span><span class="v mono usage-compact">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
+            <div class="sg-row compact usage-row">
               <span class="rlabel">缓存命中</span>
-              <span class="v mono">{{ fmtTok(sessionUsage.cacheHitTokens) }}<span class="v-sub">（{{ cachePctText }}）</span></span>
+              <span class="v mono usage-compact">{{ fmtTok(sessionUsage.cacheHitTokens) }}<span class="v-sub">（{{ cachePctText }}）</span></span>
             </div>
           </template>
         </div>
@@ -194,12 +189,8 @@ async function confirmDelete() {
       <section v-if="todos.length" class="sec todo-sec">
         <h3 class="sec-title">任务清单</h3>
         <div class="todo-card">
-          <button type="button" class="todo-progress-btn" :aria-expanded="todosExpanded" :title="todosExpanded ? '点击收起任务清单' : todoSum.text + '（点击展开任务清单）'" @click="todosExpanded = !todosExpanded">
-            <span class="tp-text">{{ todoSum.text }}</span>
-            <Icon name="chevron-down" size="sm" class="tp-car" :class="{ open: todosExpanded }" />
-          </button>
-          <div v-if="todosExpanded" class="todo-list">
-            <div v-for="(td, i) in todos" :key="i" class="todo-row" :class="`s-${td.status}`">
+          <div class="todo-list">
+            <div v-for="(td, i) in sortedTodos" :key="i" class="todo-row" :class="`s-${td.status}`">
               <span class="tr-ic">
                 <Spinner v-if="td.status === 'in_progress'" size="xs" />
                 <Icon v-else-if="td.status === 'completed'" name="circle-check-filled" size="sm" />
@@ -230,7 +221,7 @@ async function confirmDelete() {
         <div class="settings-group">
           <div class="sg-row compact"><span class="rlabel">工作模式</span><span class="v">{{ profileName }}</span></div>
           <div class="sg-row compact model-row"><span class="rlabel">当前模型<span class="v mono model-val" :title="curModelSel?.model || ''">{{ curModelDisplayText }}</span></span></div>
-          <div class="sg-row compact"><span class="rlabel">确认方式</span><span class="v">{{ permissionLabel(store.permission) }}</span></div>
+          <div class="sg-row compact"><span class="rlabel">权限</span><span class="v">{{ permissionLabel(store.permission) }}</span></div>
           <div class="sg-row compact cwd-row">
             <span class="rlabel">工作目录<span class="v-sub block-sub" :title="store.session?.cwd">{{ store.session?.cwd || '—' }}</span></span>
             <button class="btn xs outline" type="button" :disabled="sessionBusy || isRetired || cwdBusy" :title="sessionBusy ? '运行中不可修改工作目录' : '浏览并更换会话工作目录'" @click="cwdPickOpen = true">更改</button>
@@ -292,7 +283,6 @@ async function confirmDelete() {
     <Dialog
       v-if="cwdPickOpen"
       title="选择会话工作目录"
-      :desc="`当前项目：${store.projects.find(p => p.id === store.projectId)?.name || ''}`"
       size="lg"
       :close-on-esc="!cwdPickerCreating"
       :close-on-overlay="!cwdPickerCreating"
@@ -337,23 +327,16 @@ async function confirmDelete() {
 .sec { padding: var(--space-3) 0; }
 .sec-title { font-size: var(--text-xs); font-weight: var(--weight-section-label); color: var(--color-text-muted); margin-bottom: var(--space-2); }
 
-.ctx-usage-box { border-radius: var(--radius-lg); background: var(--color-surface); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
-.ctx-pct-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.ctx-pct { font-size: 24px; font-weight: var(--weight-medium); color: var(--color-text); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
-.ctx-sub { font-size: var(--text-xs); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
-.ctx-ring-line { display: flex; align-items: center; gap: 10px; }
-.ctx-ring-label { font-size: var(--text-xs); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.ctx-usage-box {
+  display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+  border-radius: var(--radius-lg); background: var(--color-surface); padding: 10px 14px;
+}
+.ctx-panel-ring { flex: none; }
+.ctx-pct { font-size: var(--text-base); font-weight: var(--weight-medium); color: var(--color-text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ctx-sub { margin-left: 10px; font-size: var(--text-xs); color: var(--color-text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .todo-card { border-radius: var(--radius-lg); background: var(--color-surface); overflow: hidden; border: var(--p-hairline) solid var(--color-subtle); }
-.todo-progress-btn {
-  width: 100%; display: flex; align-items: center; gap: 8px; padding: 10px 12px;
-  border: none; background: transparent; cursor: pointer; text-align: left; color: var(--color-text);
-}
-.todo-progress-btn:hover { background: var(--color-hover); }
-.tp-text { flex: 1; min-width: 0; font-size: var(--text-xs); font-weight: var(--weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tp-car { color: var(--color-text-faint); transition: transform var(--duration-base); }
-.tp-car.open { transform: rotate(180deg); }
-.todo-list { padding: 2px 12px 10px; border-top: var(--p-hairline) solid var(--color-subtle); display: flex; flex-direction: column; gap: 6px; }
+.todo-list { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
 .todo-row { display: flex; align-items: flex-start; gap: 8px; font-size: var(--text-xs); line-height: 1.45; color: var(--color-text); }
 .tr-ic { flex: none; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; margin-top: 1px; color: var(--color-fill-4); }
 .todo-row.s-in_progress .tr-ic { color: var(--color-accent); }
@@ -369,8 +352,13 @@ async function confirmDelete() {
 .model-row { display: block; }
 .model-row .rlabel { display: block; white-space: normal; }
 .model-row .model-val { display: block; margin-top: 2px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
-.usage-compact { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.usage-agent-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-row.usage-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 12px; }
+.usage-compact { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; justify-self: end; }
+.sg-row.usage-row .rlabel.usage-agent-name {
+  min-width: 0; max-width: none; white-space: normal;
+  overflow: visible; text-overflow: clip; overflow-wrap: break-word; word-break: normal;
+}
+.total-usage-row .rlabel { color: var(--color-text); font-weight: var(--weight-medium); }
 .agent-row { width: 100%; text-align: left; background: transparent; gap: 8px; }
 .agent-status { flex: none; width: 14px; display: inline-flex; align-items: center; justify-content: center; }
 .agent-name { flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

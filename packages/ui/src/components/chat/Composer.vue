@@ -11,7 +11,8 @@ import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINK
 import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
 import { mentionTokenAt, insertMentionAt } from '../../mention'
 import { loadInputHistory, appendInputHistory, createHistoryBrowser } from '../../inputHistory'
-import { providerModels, type UserAttachment, type ThinkingLevel } from '@aganto/schema'
+import { providerModels, type UserAttachment, type ThinkingLevel, type PermissionMode } from '@aganto/schema'
+import { planToggleDisabled } from '../../planState'
 import { listModelOptions, resolveEffectiveModelSelection, resolveEffectiveThinkingLevel } from '../../modelOptions'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
@@ -90,12 +91,15 @@ function pickModel(providerId: string, model: string) {
   closeMenus()
 }
 function pickThinking(level: ThinkingLevel) { setThinkingLevel(level) }
-const permIcon = computed(() => store.permission === 'manual' ? 'shield' : store.permission === 'full' ? 'zap' : 'shield-check')
+const PERM_ICONS: Record<PermissionMode, string> = { readonly: 'shield', workspace: 'folder', full: 'zap', managed: 'shield-check' }
+const permIcon = computed(() => PERM_ICONS[store.permission] || 'shield-check')
 const permissionLabelShort = computed(() => permissionLabel(store.permission))
 
 const planOn = computed(() => store.sessionId ? planModeActive.value : store.draftPlanMode)
+const planLocked = computed(() => !!store.sessionId && !!store.planModeLocked)
+const planDisabled = computed(() => planToggleDisabled({ retired: isRetired.value, locked: planLocked.value }))
 async function togglePlan() {
-  if (isRetired.value) return
+  if (planDisabled.value) return
   await togglePlanMode()
 }
 
@@ -557,7 +561,7 @@ function onPaste(e: ClipboardEvent) {
   void uploadFiles(files)
 }
 
-async function pickPermission(m: 'manual' | 'auto' | 'full') { closeMenus(); await setPermission(m) }
+async function pickPermission(m: PermissionMode) { closeMenus(); await setPermission(m) }
 async function doInterrupt(level: 'soft' | 'hard') {
   closeMenus()
   store.stopArmed = false
@@ -770,23 +774,23 @@ onUnmounted(() => {
           </div>
 
           <div class="pop-pos perm-wrap">
-            <button class="perm-pill" :class="['perm-' + store.permission, { open: openMenu === 'perm' }]" type="button" :title="'确认方式：' + permissionLabel(store.permission)" @click="toggleMenu('perm')">
+            <button class="perm-pill" :class="['perm-' + store.permission, { open: openMenu === 'perm' }]" type="button" :title="'权限：' + permissionLabel(store.permission)" @click="toggleMenu('perm')">
               <Icon :name="permIcon" size="md" class="perm-ic" />
               <span class="perm-label">{{ permissionLabelShort }}</span>
             </button>
-            <div v-if="openMenu === 'perm'" class="menu up left" style="width:220px" @click.stop>
-              <button v-for="m in PERMISSION_OPTIONS" :key="m.id" type="button" class="menu-item" :class="{ sel: m.id === store.permission }" @click="pickPermission(m.id)">
-                <Icon class="mi-check" name="check" size="sm" />
-                <span class="mi-icon"><Icon :name="m.id === 'manual' ? 'shield' : m.id === 'full' ? 'zap' : 'shield-check'" size="sm" /></span>
+            <div v-if="openMenu === 'perm'" class="menu up left perm-menu" @click.stop>
+              <button v-for="m in PERMISSION_OPTIONS" :key="m.id" type="button" class="menu-item" :class="{ sel: m.id === store.permission }" :data-perm="m.id" @click="pickPermission(m.id)">
+                <span class="mi-icon"><Icon :name="PERM_ICONS[m.id]" size="sm" /></span>
                 <span class="mi-name">{{ m.label }}</span>
+                <Icon class="mi-check" name="check" size="sm" />
               </button>
             </div>
           </div>
 
           <button
             class="plan-pill" :class="{ on: planOn }" type="button" data-testid="plan-mode-toggle"
-            :aria-pressed="planOn" :disabled="isRetired"
-            title="计划模式（Shift+Tab）"
+            :aria-pressed="planOn" :disabled="planDisabled"
+            :title="planLocked ? '计划模式执行期间不可切换' : '计划模式（Shift+Tab）'"
             @click="togglePlan"
           >
             <Icon name="layers" size="sm" class="pl-ic" />
@@ -805,7 +809,7 @@ onUnmounted(() => {
               <span v-if="thinkingBadge" class="mp-thinking">· {{ thinkingBadge }}</span>
               <Icon class="cv" name="chevron-down" size="sm" />
             </button>
-            <div v-if="openMenu === 'model'" class="menu up right model-menu" style="width:280px" @click.stop>
+            <div v-if="openMenu === 'model'" class="menu up right model-menu" @click.stop>
               <div class="mm-provider-row">
                 <select v-model="menuProviderId" class="mm-provider-select" aria-label="提供商" data-testid="model-provider-select">
                   <option v-for="p in store.providers" :key="p.id" :value="p.id">{{ p.id }}</option>
@@ -951,7 +955,7 @@ onUnmounted(() => {
 }
 .att-remove:hover { color: var(--color-danger); }
 
-.toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); padding: 4px var(--space-2) var(--space-2); position: relative; }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); padding: 4px var(--space-2) var(--space-2); position: relative; min-width: 0; }
 .toolbar-left { display: flex; align-items: center; gap: 4px; flex: none; min-width: 0; }
 .toolbar-right { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-1); flex: 1 1 auto; min-width: 0; }
 
@@ -969,9 +973,11 @@ onUnmounted(() => {
 .perm-pill.open, .model-pill.open, .profile-pill.open { background: var(--color-accent-soft); }
 .perm-wrap { flex: none; min-width: max-content; }
 .perm-pill { flex: none; flex-shrink: 0; max-width: none; overflow: visible; }
-.perm-pill.perm-manual { color: var(--color-text-muted); }
-.perm-pill.perm-auto { color: var(--color-warning); }
+.perm-pill.perm-readonly { color: var(--color-text-muted); }
+.perm-pill.perm-workspace { color: var(--color-text); }
+.perm-pill.perm-managed { color: var(--color-warning); }
 .perm-pill.perm-full { color: var(--color-danger); }
+.perm-menu { width: min(240px, calc(100vw - 32px)); max-width: calc(100vw - 32px); z-index: var(--z-dropdown); }
 .perm-ic { flex: none; }
 .perm-label { flex: none; white-space: nowrap; line-height: 1.2; }
 
@@ -986,13 +992,15 @@ onUnmounted(() => {
 .plan-pill .pl-ic { color: var(--color-text-faint); flex: none; }
 .plan-pill.on { background: var(--color-accent-soft); color: var(--color-accent); }
 .plan-pill.on .pl-ic { color: var(--color-accent); }
-.plan-pill:disabled { opacity: 0.5; cursor: not-allowed; }
+.plan-pill:disabled { opacity: 0.6; cursor: not-allowed; }
+.plan-pill.on:disabled { background: var(--color-fill-1); color: var(--color-text-muted); }
+.plan-pill.on:disabled .pl-ic { color: var(--color-text-faint); }
 
-.model-pop { position: relative; display: inline-flex; min-width: 0; }
-.model-pill { max-width: min(260px, 48vw); }
-.mp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-pop { position: relative; display: inline-flex; flex: 0 1 auto; min-width: 0; }
+.model-pill { min-width: 0; max-width: min(260px, 48vw); flex-shrink: 1; }
+.mp-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mp-thinking { flex: none; color: var(--color-accent); font-weight: var(--weight-medium); }
-.model-menu { z-index: var(--z-dropdown); }
+.model-menu { width: min(280px, calc(100vw - 32px)); max-width: calc(100vw - 32px); z-index: var(--z-dropdown); }
 .model-menu-scroll { max-height: 236px; overflow-y: auto; }
 .model-option { min-height: 30px; padding-top: 5px; padding-bottom: 5px; }
 .mm-model-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1013,7 +1021,7 @@ onUnmounted(() => {
 }
 .ctx-btn:hover { background: var(--color-hover); }
 
-.stop-wrap { position: relative; display: flex; align-items: center; margin-right: 2px; }
+.stop-wrap { position: relative; display: flex; align-items: center; flex: none; margin-right: 2px; }
 .stop {
   width: 32px; height: 32px;
   border-radius: var(--radius-full); background: var(--color-subtle); color: var(--color-stop-glyph);
@@ -1076,7 +1084,7 @@ onUnmounted(() => {
 .mention-item + .mention-item { margin-top: 1px; }
 .mention-item:hover, .mention-item.active { background: var(--color-selected); }
 .mi-ic { color: var(--color-text-faint); flex: none; }
-.mi-name { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text); font-weight: var(--weight-medium); }
+.mention-item .mi-name { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text); font-weight: var(--weight-medium); }
 .mi-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-faint); font-size: var(--text-2xs); }
 
 .composer-menu-hints {
@@ -1098,9 +1106,18 @@ onUnmounted(() => {
 
 @media (max-width: 760px) {
   .composer-card, .composer-card::after { border-radius: var(--radius-xl); }
-  .perm-pill { padding: 0 var(--space-2); }
+  .toolbar-left { gap: 2px; }
+  .toolbar-right { gap: 3px; }
+  .perm-pill { padding: 0 6px; }
   .perm-pill > span { display: none; }
-  .model-pill { max-width: 170px; }
-  .profile-pill { max-width: 140px; }
+  .plan-pill { padding: 0 7px; gap: 3px; }
+  .model-pop { position: static; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+  .model-pill { width: 100%; max-width: 100%; min-width: 0; padding: 0 7px; }
+  .mp-thinking { display: none; }
+  .model-menu { left: var(--space-2); right: var(--space-2); width: auto; max-width: none; }
+  .ctx-btn { width: 28px; }
+  .stop-wrap { margin-right: 0; }
+  .stop-caret { width: 12px; }
+  .profile-pill { max-width: 120px; }
 }
 </style>

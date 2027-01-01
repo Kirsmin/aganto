@@ -438,8 +438,6 @@ defineExpose({ currentPath, selectedPaths, loading, navigate, submitPick, canSub
 .fp-chip:hover { background: var(--color-hover); color: var(--color-text); }
 .fp-chip.on { background: var(--color-selected); color: var(--color-text); }
 .fp-chip-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fp-hint { margin-left: auto; font-size: var(--text-xs); color: var(--color-text-faint); max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
 .fp-createbar {
   padding: var(--space-2); border-radius: var(--radius-md); background: var(--color-surface-sunken);
   border: var(--p-hairline) solid var(--color-line);
@@ -487,11 +485,9 @@ defineExpose({ currentPath, selectedPaths, loading, navigate, submitPick, canSub
 .fp-partial { padding: 4px var(--space-2); font-size: var(--text-2xs); color: var(--color-text-faint); text-align: center; }
 
 .fp-footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); padding-top: var(--space-1); }
-.fp-browse-hint { flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--color-text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sp { flex: 1; }
 
 @media (max-width: 640px) {
   .fp-new-btn span { display: none; }
-  .fp-browse-hint { display: none; }
 }
 </style>

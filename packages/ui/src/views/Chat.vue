@@ -3,7 +3,7 @@ import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from
 import {
   store, visibleTimeline, hiddenRowCount, revealMoreRows, turns,
   todos, pendingApproval, planModeActive, pendingPlan, toast, clearDelta,
-  draftCache, draftAttachmentsCache,
+  draftCache, draftAttachmentsCache, livePaintTick,
 } from '../store'
 import { forkSeqBeforeUser, userMessageForTurn } from '../turnActions'
 import { api } from '../api'
@@ -11,16 +11,15 @@ import { openSession, retireSession, restoreSession, deleteSession, refreshProje
 import { fmtBytes, blobImageSrc, sessionTitle, oneLine } from '../utils'
 import { resolveAgentStatus } from '../agentStatus'
 import { exportSessionById } from '../sessionExport'
-import { todoSummaryOf } from '../todoSummary'
+import { todoSummaryOf, sortTodosForDisplay } from '../todoSummary'
 import { jobIsActive, jobStatusText, jobSummaryLabel } from '../jobsPanel'
 import { findTranscriptMatches, formatDocumentTitle, quoteSelectionText } from '../transcriptSearch'
 import { copyTextSafe } from '../clipboard'
 import type { AssistantTurn as AssistantTurnType, UserTurn } from '../turns'
 import Icon from '../components/Icon.vue'
-import Markdown from '../components/Markdown.vue'
 import BlockList from '../components/chat/BlockList.vue'
 import AssistantTurn from '../components/chat/AssistantTurn.vue'
-import ThinkingBlock from '../components/chat/ThinkingBlock.vue'
+import LiveDelta from '../components/chat/LiveDelta.vue'
 import WorkingIndicator from '../components/chat/WorkingIndicator.vue'
 import Spinner from '../components/ui/Spinner.vue'
 import ApprovalCard from '../components/chat/ApprovalCard.vue'
@@ -352,6 +351,7 @@ watch(dockPanel, (p) => {
 watch(() => store.sessionId, () => { jobDetailId.value = ''; jobDetail.value = null; void loadJobs() })
 const todoDone = computed(() => todos.value.filter((t: any) => t.status === 'completed').length)
 const todoSum = computed(() => todoSummaryOf(todos.value))
+const sortedTodos = computed(() => sortTodosForDisplay(todos.value))
 const childAgents = computed(() => {
   const list: Array<{ id: string; name: string; label: string; status: string; retired: boolean; model: string; lastActivity: string }> = []
   const seen = new Set<string>()
@@ -423,6 +423,7 @@ watch(() => store.sessionId, () => { msgAgentId.value = ''; msgAgentText.value =
 
 // ---------- 滚动：底部跟随、向上翻页、回到底部胶囊 ----------
 const scrollEl = ref<HTMLElement | null>(null)
+const dpBodyEl = ref<HTMLElement | null>(null)
 const userScrolled = ref(false)
 let topBusy = false
 
@@ -451,7 +452,28 @@ function onScroll() {
   if (el.scrollTop < 80) void revealOlder()
 }
 
+let stickTimer: any = null
+function cancelStick() {
+  if (stickTimer === null) return
+  if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(stickTimer)
+  clearTimeout(stickTimer)
+  stickTimer = null
+}
+function applyStickToBottom() {
+  stickTimer = null
+  if (userScrolled.value) return
+  const el = scrollEl.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+function scheduleStickToBottom() {
+  if (userScrolled.value || stickTimer !== null) return
+  stickTimer = typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame(() => applyStickToBottom())
+    : setTimeout(() => applyStickToBottom(), 16)
+}
+
 function scrollToBottom() {
+  cancelStick()
   userScrolled.value = false
   nextTick(() => {
     const el = scrollEl.value
@@ -459,13 +481,17 @@ function scrollToBottom() {
   })
 }
 
-watch([() => store.events.length, () => store.delta.text, () => store.delta.reasoning], async () => {
-  if (userScrolled.value) return
-  await nextTick()
-  const el = scrollEl.value
-  if (el) el.scrollTop = el.scrollHeight
+watch([() => store.events.length, livePaintTick], () => {
+  if (!userScrolled.value) scheduleStickToBottom()
 })
 watch(() => sessionQueue.value.length, () => { if (!userScrolled.value) scrollToBottom() })
+// dock 面板内联展开/收起：不遮盖对话，跟随底部时把对话内容整体上移并保持最新内容贴住面板
+watch([dockPanel, () => (dockPanel.value ? todos.value.length : 0)], async ([p]) => {
+  await nextTick()
+  const el = scrollEl.value
+  if (el && !userScrolled.value) el.scrollTop = el.scrollHeight
+  if (p === 'todos' && dpBodyEl.value) dpBodyEl.value.scrollTop = 0
+})
 
 async function resumeQueueNow() {
   if (!store.sessionId) return
@@ -585,6 +611,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKey)
   document.removeEventListener('click', onDocClickClose)
   window.removeEventListener('aganto:focus-composer', onFocusComposerEvent)
+  cancelStick()
   clearTimeout(armTimer)
   clearTimeout(flashTimer)
   stopJobsPoll()
@@ -732,8 +759,7 @@ onUnmounted(() => {
             </div>
 
             <div v-if="running && !hasLiveTurn" class="a-msg-standalone">
-              <ThinkingBlock v-if="store.delta.reasoning" :text="store.delta.reasoning" :streaming="true" />
-              <div v-if="store.delta.text" class="msg-standalone"><Markdown :text="store.delta.text" /></div>
+              <LiveDelta variant="standalone" />
             </div>
 
             <!-- 全窗口唯一一个「正在工作」指示器（回合内不再重复渲染） -->
@@ -814,9 +840,9 @@ onUnmounted(() => {
                 <span class="sp"></span>
                 <button class="icon-btn xs" type="button" title="关闭" @click="dockPanel = ''"><Icon name="close" size="sm" /></button>
               </div>
-              <div class="dp-body">
+              <div ref="dpBodyEl" class="dp-body">
                 <template v-if="dockPanel === 'todos'">
-                  <div v-for="(td, i) in todos" :key="i" class="td-row" :class="`s-${td.status}`">
+                  <div v-for="(td, i) in sortedTodos" :key="i" class="td-row" :class="`s-${td.status}`">
                     <span class="td-glyph">
                       <Spinner v-if="td.status === 'in_progress'" size="xs" />
                       <Icon v-else-if="td.status === 'completed'" name="circle-check-filled" size="md" />
@@ -867,7 +893,11 @@ onUnmounted(() => {
 
             <div class="workbar">
               <button v-if="todos.length" type="button" class="chip-trigger todo-chip" :class="{ open: dockPanel === 'todos' }" :title="todoSum.text + '（点击展开任务清单）'" @click="toggleDockPanel('todos')">
-                <Icon name="check-list" size="sm" /><span class="ct-progress">{{ todoSum.text }}</span>
+                <Icon name="check-list" size="sm" class="tc-ic" />
+                <span class="ct-progress">
+                  <span class="tc-head">当前进度 {{ todoSum.done }}/{{ todoSum.total }}</span>
+                  <span v-for="(t, i) in todoSum.displayTitles" :key="i" class="tc-line">{{ t }}</span>
+                </span>
               </button>
               <button v-if="childAgents.length" type="button" class="chip-trigger" :class="{ open: dockPanel === 'agents' }" @click="toggleDockPanel('agents')">
                 <Icon name="sparkles" size="sm" /><span>子代理</span>
@@ -1096,17 +1126,22 @@ onUnmounted(() => {
 .chip-trigger:hover { background: var(--color-selected-hover); }
 .chip-trigger.open { background: var(--color-accent-soft); color: var(--color-accent); }
 .ct-count { color: var(--color-text-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.todo-chip { max-width: min(520px, 100%); }
-.ct-progress { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.todo-chip {
+  flex: 1 1 100%; width: 100%; max-width: none; height: auto; max-height: none; min-height: 28px;
+  align-items: flex-start; justify-content: flex-start; padding: 6px 10px; overflow: visible;
+}
+.todo-chip .tc-ic { flex: none; margin-top: 2px; }
+.ct-progress { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; overflow: visible; max-height: none; }
+.tc-head { color: var(--color-text-muted); font-size: var(--text-2xs); line-height: 1.4; font-variant-numeric: tabular-nums; }
+.tc-line { display: block; width: 100%; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.45; }
 .ct-run { color: var(--color-accent); font-size: var(--text-2xs); }
 
 .dock-panel {
-  position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: var(--z-dropdown);
-  background: var(--color-menu-bg);
-  -webkit-backdrop-filter: var(--p-menu-backdrop); backdrop-filter: var(--p-menu-backdrop);
+  position: relative; width: 100%; margin-bottom: 6px;
+  background: var(--color-surface);
   border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-menu); max-height: min(300px, 44vh); display: flex; flex-direction: column; overflow: hidden;
-  animation: menu-pop var(--duration-base) var(--ease-out); user-select: none;
+  max-height: min(32dvh, 300px); display: flex; flex-direction: column; overflow: hidden;
+  user-select: none;
 }
 .dp-head { flex: none; display: flex; align-items: center; gap: var(--space-2); padding: 12px var(--space-4) 8px; }
 .dp-ic { color: var(--color-text-muted); }
@@ -1114,8 +1149,9 @@ onUnmounted(() => {
 .dp-meta { color: var(--color-text-faint); font-size: var(--text-xs); }
 .dp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px var(--space-4) 14px; display: flex; flex-direction: column; gap: 6px; }
 
-.td-row { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); line-height: 20px; color: var(--color-text); }
-.td-glyph { width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--color-fill-4); }
+.td-row { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--text-sm); line-height: 20px; color: var(--color-text); }
+.td-glyph { width: 18px; height: 18px; margin-top: 1px; display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--color-fill-4); }
+.td-title { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .td-row.s-in_progress .td-glyph { color: var(--color-accent); }
 .td-row.s-in_progress .td-title { font-weight: var(--weight-medium); }
 .td-row.s-completed .td-title { color: var(--color-text-quaternary); }
@@ -1143,10 +1179,12 @@ onUnmounted(() => {
 .jb-out { margin: 0; padding: 8px 10px; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: var(--color-fill-1); border-radius: var(--radius-md); font-size: var(--text-2xs); color: var(--color-text-muted); }
 
 @media (max-width: 900px) {
-  .chat-header { padding: 0 var(--space-3); gap: 6px; }
+  .chat-header { padding: 0 var(--space-3); gap: 6px; background: var(--color-bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
   .ch-ws, .ch-sep { display: none; }
   .dock { padding: 0 var(--space-2) var(--space-2); }
   .content-wrap { padding: var(--space-3) var(--space-3) var(--space-4); }
+  .dock-panel { max-height: min(30dvh, 240px); }
+  .ch-ses { font-size: var(--text-sm); }
 }
 
 @media (hover: none) {

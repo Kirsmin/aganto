@@ -1,12 +1,10 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
-import { store } from '../../store'
 import { fmtTok } from '../../utils'
 import { formatWorkDuration, type AssistantTurn, type RenderBlock } from '../../turns'
 import Icon from '../Icon.vue'
 import BlockList from './BlockList.vue'
-import ThinkingBlock from './ThinkingBlock.vue'
-import Markdown from '../Markdown.vue'
+import LiveDelta from './LiveDelta.vue'
 import { copyTextSafe } from '../../clipboard'
 
 const props = withDefaults(defineProps<{ turn: AssistantTurn; reveal?: boolean }>(), { reveal: false })
@@ -72,11 +70,8 @@ const showUsage = computed(() => props.turn.usage.inputTokens > 0 || props.turn.
       <BlockList :blocks="turn.visible" :live="turn.live" />
     </div>
 
-    <!-- 正在流式输出的增量 -->
-    <template v-if="turn.live">
-      <ThinkingBlock v-if="store.delta.reasoning" :text="store.delta.reasoning" :streaming="true" class="live-delta" />
-      <div v-if="store.delta.text" class="msg live-delta"><Markdown :text="store.delta.text" /></div>
-    </template>
+    <!-- 正在流式输出的增量（独立子组件节流，避免整棵回合树随 token 重渲染） -->
+    <LiveDelta v-if="turn.live" variant="turn" />
 
     <!-- 失败卡（kimi turn-failed：soft 底 + bd 描边 + raised chip + 重试按钮） -->
     <div v-if="turn.error && !turn.live" class="turn-failed" role="alert">
@@ -121,7 +116,6 @@ const showUsage = computed(() => props.turn.usage.inputTokens > 0 || props.turn.
 }
 .a-visible { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .a-visible.has-fold { margin-top: var(--space-2); }
-.live-delta { margin-top: 10px; }
 
 .turn-fold { display: flex; flex-direction: column; width: 100%; min-width: 0; }
 .tf-head {
