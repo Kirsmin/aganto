@@ -131,10 +131,10 @@ function ok(name, cond) {
   ok('edit diff auto-loaded with +A −D chip', (await editLine.locator('.tl-add').first().textContent()).startsWith('+'))
   await shot(page, '06-tool-diff-open')
 
-  // 审批卡：manual 档位 Enter 允许快捷键
+  // 审批卡：只读档位写操作需确认，Enter 允许快捷键
   await page.locator('.perm-pill').click()
   await page.waitForTimeout(150)
-  await page.locator('.menu-item', { hasText: '逐步确认' }).click()
+  await page.locator('.menu-item', { hasText: '只读' }).click()
   await page.waitForTimeout(300)
   await page.fill('.ph', '编辑文件')
   await page.press('.ph', 'Enter')
@@ -151,9 +151,9 @@ function ok(name, cond) {
   }
   ok('approval resolved', await page.locator('.appr').count() === 0)
 
-  // 恢复 auto 权限
+  // 恢复托管权限
   await page.locator('.perm-pill').click()
-  await page.locator('.menu-item', { hasText: '敏感操作确认' }).click()
+  await page.locator('.menu-item', { hasText: '托管权限' }).click()
   await page.waitForTimeout(250)
 
   // 运行中流式 + 队列气泡（编辑 / 立即插入 / 移除）+ Esc 两次中断

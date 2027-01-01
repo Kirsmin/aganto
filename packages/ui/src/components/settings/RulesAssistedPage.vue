@@ -66,7 +66,6 @@ function kindLabel(kind: string): string {
           <Icon name="copy" size="xs" />{{ copied ? '已复制' : '复制提示词' }}
         </button>
       </div>
-      <p class="ac-tip">复制提示词发给 AI，让它基于现有规则增删改，再把返回的 JSON 粘贴到下方。</p>
       <div v-show="promptOpen" class="ac-prompt-wrap">
         <textarea :value="promptText" readonly rows="8" class="ac-textarea mono" data-testid="rules-prompt-preview" @focus="(e: any) => e.target.select()"></textarea>
       </div>
@@ -114,8 +113,6 @@ function kindLabel(kind: string): string {
 .ac-sec { display: flex; flex-direction: column; gap: 8px; }
 .ac-sec-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .ac-title { font-size: var(--text-xs); font-weight: var(--weight-medium); color: var(--color-text); }
-.ac-tip { margin: 0; font-size: var(--text-2xs); color: var(--color-text-faint); }
-
 .ac-collapse { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: none; background: transparent; color: var(--color-text); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; }
 .ac-collapse:hover { color: var(--color-accent); }
 .ac-textarea { width: 100%; box-sizing: border-box; resize: vertical; font-size: var(--text-xs); line-height: 1.5; }

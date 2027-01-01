@@ -96,7 +96,7 @@ export function applyRunEvents(evs: any[]) {
     if (sid) store.sessionRuns[sid] = next
     if (isCur) {
       store.run = next
-      if (ev.t === 'run.finished') { clearDelta(); store.llmRetry = null }
+      if (ev.t === 'run.finished') { clearDelta(); store.llmRetry = null; store.planModeLocked = false }
     }
     changed = true
   }
@@ -108,7 +108,6 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
       break
     case 'events': {
       const evs = msg.events || []
-      for (const e of evs) if (e?.t === 'approval.decided' && e.payload?.approvalId) delete store.approvalGrace[e.payload.approvalId]
       applyRunEvents(evs)
       pushEvents(evs)
       applyAgentUsageEvents(evs)
@@ -145,10 +144,18 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
       clearDelta()
       store.llmRetry = { attempt: msg.attempt, maxAttempts: msg.maxAttempts, delayMs: msg.delayMs, error: msg.error, at: Date.now() }
       break
-    case 'approval-grace':
-      if (!msg.sessionId || msg.sessionId !== store.sessionId || !msg.approvalId) break
-      if (Number(msg.graceUntil) > 0) store.approvalGrace[msg.approvalId] = Number(msg.graceUntil)
-      else delete store.approvalGrace[msg.approvalId]
+    case 'pending-approvals':
+      store.globalApprovals = Array.isArray(msg.items) ? msg.items : []
+      break
+    case 'approval-review':
+      store.reviewMode = msg.mode === 'model' ? 'model' : 'rule'
+      if (store.settings?.approval) store.settings.approval.reviewMode = store.reviewMode
+      break
+    case 'session-permission':
+      if (msg.sessionId && msg.sessionId === store.sessionId) {
+        if (msg.mode) store.permission = msg.mode
+        store.permissionTemporary = !!msg.temporary
+      }
       break
     case 'delta':
       if (!msg.sessionId || msg.sessionId !== store.sessionId) break
@@ -167,6 +174,10 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
         break
       }
       store.run = { runId: msg.runId ?? null, status: msg.status }
+      if (typeof msg.planModeLocked === 'boolean') store.planModeLocked = msg.planModeLocked
+      else if (msg.status === 'idle') store.planModeLocked = false
+      if (msg.permission) store.permission = msg.permission
+      if (typeof msg.permissionTemporary === 'boolean') store.permissionTemporary = msg.permissionTemporary
       if (msg.status === 'idle') {
         clearDelta()
         store.llmRetry = null

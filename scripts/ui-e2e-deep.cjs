@@ -28,7 +28,7 @@ async function shot(page, name) { await page.screenshot({ path: `${SHOTS}/${name
   // 权限菜单
   await page.locator('.perm-pill').click()
   await page.waitForTimeout(200)
-  ok('perm menu 3 options', await page.locator('.menu .menu-item').count() === 3)
+  ok('perm menu 4 options', await page.locator('.perm-menu .menu-item').count() === 4)
   await shot(page, '20-perm-menu')
   await page.keyboard.press('Escape')
   await page.waitForTimeout(150)

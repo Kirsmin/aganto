@@ -1,6 +1,5 @@
 // 审批派生（纯函数，便于 bun test）
-// 语义与 packages/core/src/fold.ts 的 pendingApprovals 保持一致：
-// requested 减去 decided 得到待审队列；items 只取 plan items 中 callIds 指定的子集。
+import type { PermissionMode, PendingApprovalWire } from '@aganto/schema'
 
 export interface ApprovalView {
   approvalId: string
@@ -8,6 +7,17 @@ export interface ApprovalView {
   reasons: string[]
   items: any[]
   seq: number
+  kind: 'tool' | 'sudo' | 'escalate'
+  targetMode?: PermissionMode
+  sessionId?: string
+}
+
+/** 全局弹窗队列：sudo 与提权始终弹；其他会话的普通审批也弹；当前会话的普通审批留在底部 ApprovalCard */
+export function selectGlobalModalApprovals(list: PendingApprovalWire[] | null | undefined, currentSessionId: string): PendingApprovalWire[] {
+  return (Array.isArray(list) ? list : [])
+    .filter((it) => it.kind === 'sudo' || it.kind === 'escalate' || (it.sessionId && it.sessionId !== currentSessionId))
+    .slice()
+    .sort((a, b) => (a.seq - b.seq) || a.approvalId.localeCompare(b.approvalId))
 }
 
 /** 审核失败（后端新增 approval.reviewer_failed，payload {approvalId,error}；schema 在别的包里，这里按 any 处理） */
@@ -48,6 +58,9 @@ export function derivePendingApprovals(events: any[], serverFallback?: any | nul
         reasons: Array.isArray(p.reasons) ? p.reasons : [],
         items: itemsForPlan(plans, p.planId, p.callIds),
         seq: typeof ev.seq === 'number' ? ev.seq : 0,
+        kind: p.kind === 'sudo' || p.kind === 'escalate' ? p.kind : 'tool',
+        ...(p.targetMode ? { targetMode: p.targetMode } : {}),
+        sessionId: ev.sessionId,
       }
       queue.push(view)
       byId.set(view.approvalId, view)
@@ -84,6 +97,9 @@ export function derivePendingApprovals(events: any[], serverFallback?: any | nul
       reasons: Array.isArray(fb.reasons) ? fb.reasons : [],
       items: Array.isArray(fb.items) ? fb.items : [],
       seq: typeof fb.seq === 'number' ? fb.seq : 0,
+      kind: fb.kind === 'sudo' || fb.kind === 'escalate' ? fb.kind : 'tool',
+      ...(fb.targetMode ? { targetMode: fb.targetMode } : {}),
+      ...(fb.sessionId ? { sessionId: fb.sessionId } : {}),
     }]
   }
   // 事件里出现过审批（且都已决策）时不要拿服务端兜底再显示一次

@@ -23,7 +23,6 @@ async function onSelect(paths: string[]) {
 <template>
   <Dialog
     title="添加项目目录"
-    desc="浏览主机上的文件夹并选择，也可直接输入绝对路径或输入目录名搜索。"
     size="lg"
     :close-on-esc="!pickerCreating"
     :close-on-overlay="!pickerCreating"

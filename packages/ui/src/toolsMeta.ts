@@ -19,7 +19,7 @@ export const TOOL_LABELS: Record<string, string> = {
   expand: '展开', subagent: '子代理', send_message: '发消息', list_agents: '代理列表',
   agent_output: '代理进度', agent_control: '代理控制',
   job_output: '任务输出', job_kill: '终止任务', web_fetch: '抓取', skill: '技能',
-  present_plan: '呈递计划', ask_user_question: '提问',
+  present_plan: '呈递计划', ask_user_question: '提问', request_permission: '申请权限',
 }
 
 export function toolLabel(tool: string): string {
@@ -49,6 +49,7 @@ export function toolIcon(tool: string): string {
     case 'skill': return 'file-text'
     case 'present_plan': return 'layers'
     case 'ask_user_question': return 'message'
+    case 'request_permission': return 'shield-check'
     default: return 'tool'
   }
 }
@@ -145,6 +146,7 @@ export function argSummary(tool: string, argv: any): string {
     case 'job_kill': return String(a.job_id ?? '')
     case 'skill': return String(a.name ?? '')
     case 'present_plan': return oneLine(a.plan ?? '', 100)
+    case 'request_permission': return ({ readonly: '只读', workspace: '工作区', full: '完全权限', managed: '托管权限' } as Record<string, string>)[String(a.mode)] || String(a.mode ?? '')
     case 'ask_user_question': {
       const qs = Array.isArray(a.questions) ? a.questions : []
       return qs.length ? oneLine(qs[0]?.question || `${qs.length} 个问题`, 80) : ''

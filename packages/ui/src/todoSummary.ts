@@ -6,6 +6,18 @@ export interface TodoSummary {
   title: string
   head: string
   text: string
+  activeTitles: string[]
+  /** 底部进度条展示的任务标题：所有进行中任务；无进行中时回退到下一待办/完成提示 */
+  displayTitles: string[]
+}
+
+/** 展示排序：进行中置顶、待办居中、已完成移到最后；同状态保持原始相对顺序 */
+export function sortTodosForDisplay<T extends { status?: string }>(todos: T[] | null | undefined): T[] {
+  const rank = (s?: string) => (s === 'in_progress' ? 0 : s === 'completed' ? 2 : 1)
+  return (Array.isArray(todos) ? todos : [])
+    .map((t, i) => ({ t, i }))
+    .sort((a, b) => (rank(a.t?.status) - rank(b.t?.status)) || (a.i - b.i))
+    .map((x) => x.t)
 }
 
 export function todoItemTitle(t: TodoItemLike | undefined): string {
@@ -18,13 +30,15 @@ export function todoSummaryOf(todos: TodoItemLike[] | null | undefined): TodoSum
   const list = Array.isArray(todos) ? todos.filter(Boolean) : []
   const total = list.length
   const done = list.filter(t => t.status === 'completed').length
+  const activeTitles = list.filter(t => t.status === 'in_progress').map(todoItemTitle).filter(Boolean)
   const cur = list.find(t => t.status === 'in_progress')
   let title = cur ? todoItemTitle(cur) : ''
   if (!title && total > 0) {
     title = done === total ? '全部任务已完成' : todoItemTitle(list.find(t => t.status !== 'completed'))
   }
+  const displayTitles = activeTitles.length ? activeTitles : (title ? [title] : [])
   const head = `当前进度 ${done}/${total}`
-  return { done, total, title, head, text: title ? `${head} ${title}` : head }
+  return { done, total, title, head, text: title ? `${head} ${title}` : head, activeTitles, displayTitles }
 }
 
 /** 以服务端全量投影 todos @ base.seq 为基准，续算其后成功的 TodoWrite tool.finished（含旧事件 argv.todos 回退） */

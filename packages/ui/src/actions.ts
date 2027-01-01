@@ -3,7 +3,7 @@ import { api } from './api'
 import { connect, subscribe } from './ws'
 import { permissionLabel, sessionTitle } from './utils'
 import { pickRestorableSessionId } from './sessionRestore'
-import { providerModels, THINKING_LEVELS, type ThinkingLevel } from '@aganto/schema'
+import { providerModels, THINKING_LEVELS, type ThinkingLevel, type PermissionMode, type ReviewMode } from '@aganto/schema'
 import type { ModelSelection } from './modelOptions'
 
 const LS = {
@@ -64,7 +64,8 @@ function clearSessionState() {
   store.queue = []
   store.run = null
   store.serverApproval = null
-  store.approvalGrace = {}
+  store.planModeLocked = false
+  store.permissionTemporary = false
   store.serverTodos = []
   store.serverTodosSeq = 0
   store.ctxTokens = 0
@@ -84,7 +85,7 @@ function applyProjectSelection(pid: string) {
   store.projectId = pid
   localStorage.setItem(LS.project, pid)
   const p = currentProject()
-  if (p) store.permission = p.permission || 'auto'
+  if (p) store.permission = p.permission || 'managed'
   store.projectId && syncProjectSessions()
   refreshProjectUsage()
 }
@@ -102,6 +103,8 @@ export async function bootstrap() {
     const b = await api.bootstrapState()
     store.projects = b.projects || []
     store.settings = b.settings || null
+    store.reviewMode = store.settings?.approval?.reviewMode === 'model' ? 'model' : 'rule'
+    store.globalApprovals = Array.isArray(b.pendingApprovals) ? b.pendingApprovals : []
     store.providers = b.providers || []
     store.profiles = b.profiles || []
     store.plugins = b.plugins || []
@@ -158,6 +161,7 @@ export async function bootstrap() {
       void refreshAgents().then(resubscribe)
       void refreshRunState()
       void refreshContextEstimate()
+      void refreshPendingApprovals()
     })
     window.addEventListener('aganto:session-deleted', (ev: Event) => {
       const sid = (ev as CustomEvent).detail?.sessionId
@@ -300,10 +304,11 @@ export async function openSession(id: string, quiet = false): Promise<boolean> {
     }
     store.queue = st.queue || []
     if (st.permission) store.permission = st.permission
+    store.permissionTemporary = !!st.permissionTemporary
+    store.planModeLocked = !!st.planModeLocked
     store.agents = st.agents || []
     store.serverTodos = st.todos || []
     store.serverApproval = st.pendingApproval || null
-    store.approvalGrace = { ...(st.approvalGrace || {}) }
     const maxEvSeq = st.events?.length ? st.events[st.events.length - 1].seq : 0
     const baseSeq = typeof st.usageSeq === 'number' && st.usageSeq >= maxEvSeq ? st.usageSeq : maxEvSeq
     store.planModeBase = { enabled: !!st.planMode, seq: baseSeq }
@@ -500,19 +505,36 @@ export async function refreshRunState() {
     if (Array.isArray(st?.queue)) store.queue = st.queue
     if (typeof st?.queueHold === 'boolean') store.queueHold = st.queueHold
     if (st && 'pendingApproval' in st) store.serverApproval = st.pendingApproval || null
-    if (st && 'approvalGrace' in st) store.approvalGrace = { ...(st.approvalGrace || {}) }
+    if (st && typeof st.planModeLocked === 'boolean') store.planModeLocked = st.planModeLocked
+    if (st?.permission) store.permission = st.permission
+    if (st && 'permissionTemporary' in st) store.permissionTemporary = !!st.permissionTemporary
     if (Array.isArray(st?.agents) && st.agents.length) store.agents = st.agents
   } catch { /* 刷新失败不影响主流程 */ }
 }
 
-export async function setPermission(mode: 'manual' | 'auto' | 'full') {
+export async function setPermission(mode: PermissionMode) {
   if (!store.projectId) return
   try {
     await api.permission(store.projectId, mode)
     store.permission = mode
+    store.permissionTemporary = false
     const p = currentProject()
     if (p) p.permission = mode
-  } catch (e: any) { toast('切换确认方式失败：' + e.message, true) }
+  } catch (e: any) { toast('切换权限失败：' + e.message, true) }
+}
+
+export async function setReviewMode(mode: ReviewMode) {
+  const prev = store.reviewMode
+  store.reviewMode = mode
+  try { await api.setReviewMode(mode) }
+  catch (e: any) { store.reviewMode = prev; toast('切换审核方式失败：' + e.message, true) }
+}
+
+export async function refreshPendingApprovals() {
+  try {
+    const r = await api.pendingApprovals()
+    if (Array.isArray(r?.items)) store.globalApprovals = r.items
+  } catch { /* 网络异常时保留 WS 推送列表 */ }
 }
 
 export async function refreshContextEstimate() {
@@ -590,6 +612,8 @@ export async function syncPlanStateFromServer(id: string) {
     const maxEv = st.events?.length ? st.events[st.events.length - 1].seq : 0
     const seq = typeof st.usageSeq === 'number' && st.usageSeq >= maxEv ? st.usageSeq : maxEv
     store.planModeBase = { enabled: !!st.planMode, seq }
+    if (typeof st.planModeLocked === 'boolean') store.planModeLocked = st.planModeLocked
+    if (st.permission) { store.permission = st.permission; store.permissionTemporary = !!st.permissionTemporary }
     store.serverPendingPlan = st.pendingPlan ?? null
     store.serverPendingQuestion = st.pendingQuestion ?? null
     store.serverTodos = st.todos || []
@@ -601,6 +625,7 @@ export async function togglePlanMode(force?: boolean): Promise<boolean> {
   const cur = store.sessionId ? planModeActive.value : store.draftPlanMode
   const next = force !== undefined ? force : !cur
   if (!store.sessionId) { store.draftPlanMode = next; return true }
+  if (!next && store.planModeLocked) return false
   try {
     await api.setPlanMode(store.sessionId, next)
     await syncPlanStateFromServer(store.sessionId)

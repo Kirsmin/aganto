@@ -106,7 +106,7 @@ function noticeText(ev: any, ctxOrdinal?: number): { text: string; tone: 'muted'
   }
   if (HIDDEN_SYS.has(t)) return null
   switch (t) {
-    case 'permission.change': return { text: `确认方式已切换为「${permissionLabel(p.to)}」`, tone: 'muted' }
+    case 'permission.change': return { text: `权限切换为「${permissionLabel(p.to)}」`, tone: 'muted' }
     case 'ctx.edit': {
       // payload.anchorSeq 是全局事件序号，不能当成「第几条消息」：能换算顺序号时用顺序号，否则只说操作类型
       const label = CTX_OP_LABELS[p.op] || '调整'

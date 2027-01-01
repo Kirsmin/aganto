@@ -7,6 +7,7 @@ import { initFontPrefs } from './fontPrefs'
 import { tip } from './utils'
 import Sidebar from './components/Sidebar.vue'
 import AddProjectDialog from './components/AddProjectDialog.vue'
+import DecisionModals from './components/chat/DecisionModals.vue'
 import Chat from './views/Chat.vue'
 import Context from './views/Context.vue'
 import Settings from './views/Settings.vue'
@@ -110,6 +111,7 @@ onUnmounted(() => {
     <Archived v-if="store.modal === 'archived'" @close="store.modal = ''" />
 
     <AddProjectDialog v-if="store.modal === 'project'" @close="store.modal = ''" />
+    <DecisionModals />
   </div>
 
   <div id="tip" v-show="tip.show" :style="{ left: tip.x + 'px', top: tip.y + 'px' }">{{ tip.text }}</div>

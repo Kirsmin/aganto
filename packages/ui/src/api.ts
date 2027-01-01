@@ -1,5 +1,5 @@
 import { store, toast } from './store'
-import type { PermissionMode, UserAttachment, ThinkingLevel } from '@aganto/schema'
+import type { PermissionMode, ReviewMode, UserAttachment, ThinkingLevel } from '@aganto/schema'
 
 async function parseRes<T>(res: Response): Promise<T> {
   if (res.status === 401) {
@@ -100,9 +100,13 @@ export const api = {
   patchQueue: (id: string, text: string) => req('PATCH', `/api/queue/${encodeURIComponent(id)}`, { text }),
   deleteQueue: (id: string) => req('DELETE', `/api/queue/${encodeURIComponent(id)}`),
   sendQueue: (id: string) => req('POST', `/api/queue/${encodeURIComponent(id)}/send`),
-  approval: (body: { approvalId: string; decision: 'approve' | 'reject'; remember?: boolean; sessionRemember?: boolean; feedback?: string }) =>
-    req('POST', '/api/approval', body),
+  approval: (body: {
+    approvalId: string; decision: 'approve' | 'reject'; remember?: boolean; sessionRemember?: boolean
+    feedback?: string; password?: string; scope?: 'temporary' | 'permanent'; targetMode?: PermissionMode
+  }) => req('POST', '/api/approval', body),
+  pendingApprovals: () => req('GET', '/api/approvals/pending'),
   permission: (projectId: string, mode: PermissionMode) => req('POST', '/api/permission', { projectId, mode }),
+  setReviewMode: (reviewMode: ReviewMode) => req('POST', '/api/permission/review-mode', { reviewMode }),
 
   journal: (sessionId: string) => req('GET', `/api/journal/${encodeURIComponent(sessionId)}`),
   diff: (sessionId: string, callId: string) =>

@@ -1,3 +1,7 @@
+export function planToggleDisabled(opts: { retired?: boolean; locked?: boolean }): boolean {
+  return !!(opts.retired || opts.locked)
+}
+
 export interface PendingPlanItem { planId: string; callId: string; plan: string; seq?: number }
 export interface PendingQuestionItem { questionId: string; callId: string; questions: any[]; seq?: number }
 
@@ -15,7 +19,11 @@ export function derivePlanState(
   let planMode = !!base.planMode
   let pendingPlan = base.pendingPlan ? { ...base.pendingPlan } : null
   const baseSeq = base.baseSeq || 0
-  for (const ev of events || []) {
+  const list = Array.isArray(events) ? events : []
+  let start = list.length
+  while (start > 0 && (list[start - 1]?.seq ?? 0) > baseSeq) start--
+  for (let i = start; i < list.length; i++) {
+    const ev = list[i]
     const seq = typeof ev?.seq === 'number' ? ev.seq : 0
     if (seq <= baseSeq) continue
     const p = ev?.payload || {}
@@ -36,7 +44,11 @@ export function derivePendingQuestion(
 ): PendingQuestionItem | null {
   let cur = base.pendingQuestion ? { ...base.pendingQuestion } : null
   const baseSeq = base.baseSeq || 0
-  for (const ev of events || []) {
+  const list = Array.isArray(events) ? events : []
+  let start = list.length
+  while (start > 0 && (list[start - 1]?.seq ?? 0) > baseSeq) start--
+  for (let i = start; i < list.length; i++) {
+    const ev = list[i]
     const seq = typeof ev?.seq === 'number' ? ev.seq : 0
     if (seq <= baseSeq) continue
     const p = ev?.payload || {}

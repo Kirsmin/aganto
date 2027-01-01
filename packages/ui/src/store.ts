@@ -1,4 +1,4 @@
-import { reactive, computed } from 'vue'
+import { reactive, computed, ref, markRaw } from 'vue'
 import { sessionTitle } from './utils'
 import type { TimelineItem } from './turns'
 import { buildTurnsCached, invalidateTurnsCache } from './turnsCache'
@@ -10,7 +10,7 @@ import type { ToolPair } from './toolsMeta'
 import type { ModelSelection } from './modelOptions'
 import type {
   Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
-  QueueItem, PermissionMode, SessionHeader, ThinkingLevel,
+  QueueItem, PermissionMode, ReviewMode, PendingApprovalWire, SessionHeader, ThinkingLevel,
 } from '@aganto/schema'
 
 export type ModalId = '' | 'settings' | 'context' | 'project' | 'archived'
@@ -56,12 +56,15 @@ export const store = reactive({
   queueHold: false,
   runtime: { bind: '', port: 0 },
   queue: [] as QueueItem[],
-  permission: 'auto' as PermissionMode,
+  permission: 'managed' as PermissionMode,
+  permissionTemporary: false,
+  reviewMode: 'rule' as ReviewMode,
+  globalApprovals: [] as PendingApprovalWire[],
+  planModeLocked: false,
   agents: [] as any[],
   serverTodos: [] as any[],
   serverTodosSeq: 0,
   serverApproval: null as any,
-  approvalGrace: {} as Record<string, number>,
   sessionRuns: {} as Record<string, { runId: string | null; status: string }>,
 
   // usage
@@ -126,23 +129,26 @@ export function pushEvents(list: any[]) {
   if (!Array.isArray(list) || !list.length) return
   // 草稿态（无 sessionId）不接收任何会话事件，避免旧会话事件灌入新会话草稿
   if (!store.sessionId) return
-  let added = false
+  const toAdd: any[] = []
   let ordered = true
   let maxSeq = store.events.length ? (store.events[store.events.length - 1].seq ?? 0) : 0
+  let maxLastSeq = store.lastSeq
   for (const ev of list) {
     const seq = ev?.seq
     if (typeof seq === 'number') {
       if (seenSeq.has(seq)) continue
       seenSeq.add(seq)
-      if (seq > store.lastSeq) store.lastSeq = seq
+      if (seq > maxLastSeq) maxLastSeq = seq
     }
     if (ev.sessionId && store.sessionId && ev.sessionId !== store.sessionId) continue
     if ((seq ?? 0) < maxSeq) ordered = false
     maxSeq = Math.max(maxSeq, seq ?? 0)
-    store.events.push(ev)
-    added = true
+    // 事件历史不可变：markRaw 避免 Vue 深代理大 payload 与嵌套属性追踪开销
+    toAdd.push(ev && typeof ev === 'object' ? markRaw(ev) : ev)
   }
-  if (added && !ordered) store.events.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+  for (let i = 0; i < toAdd.length; i += 1000) store.events.push(...toAdd.slice(i, i + 1000))
+  if (maxLastSeq > store.lastSeq) store.lastSeq = maxLastSeq
+  if (toAdd.length && !ordered) store.events.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
 }
 
 export function clearDelta() {
@@ -206,7 +212,9 @@ export const todos = computed<any[]>(() =>
 )
 
 // ---------- 派生：待审队列（多个待审时按事件顺序排队，决策完自动显示下一个）----------
-export const pendingApprovals = computed<ApprovalView[]>(() => derivePendingApprovals(store.events, store.serverApproval))
+export const pendingApprovals = computed<ApprovalView[]>(() =>
+  derivePendingApprovals(store.events, store.serverApproval).filter((a) => (a.kind ?? 'tool') === 'tool'),
+)
 export const pendingApproval = computed<ApprovalView | null>(() => pendingApprovals.value[0] || null)
 export const approvalQueueTotal = computed<number>(() => pendingApprovals.value.length)
 // approvalId → 审核失败原因（后端 approval.reviewer_failed）
@@ -224,8 +232,11 @@ export const pendingQuestion = computed<PendingQuestionItem | null>(() => derive
 // ---------- 派生：会话用量（服务端全量基线 + 水位之后增量，避免 tail 分页漏算早期用量） ----------
 export const sessionUsage = computed<UsageSum>(() => {
   const u: UsageSum = { ...store.usageBase }
-  for (const ev of store.events) {
-    if (ev.t === 'llm.response' && ev.payload?.usage && (ev.seq ?? 0) > store.usageSeq) {
+  // store.events 按 seq 升序：从尾部倒序累加，遇到水位即停，避免每步全量扫历史
+  for (let i = store.events.length - 1; i >= 0; i--) {
+    const ev = store.events[i]
+    if ((ev?.seq ?? 0) <= store.usageSeq) break
+    if (ev?.t === 'llm.response' && ev.payload?.usage) {
       const s = ev.payload.usage
       u.inputTokens += s.inputTokens || 0
       u.outputTokens += s.outputTokens || 0
@@ -235,6 +246,9 @@ export const sessionUsage = computed<UsageSum>(() => {
   }
   return u
 })
+
+// 流式增量经 LiveDelta 节流绘制后递增，供外层滚动吸底合帧跟随（不直接订阅每个 token）
+export const livePaintTick = ref(0)
 
 /** 子代理会话的 WS llm.response 增量累加（基线水位之后的事件才计入；当前会话走 sessionUsage） */
 export function applyAgentUsageEvents(evs: any[]) {

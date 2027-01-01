@@ -104,7 +104,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
         v-model="feedback"
         class="plan-feedback-input"
         rows="2"
-        placeholder="补充说明或修改意见（可选）：填写后点「批复」同意并按说明执行，或点「退回修改 / 拒绝」退回修改"
+        placeholder="修改意见（可选）"
         aria-label="计划补充说明或修改意见"
         :disabled="deciding"
         @keydown.enter="onFeedbackEnter"
@@ -114,7 +114,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true))
 
     <div class="pc-foot">
       <button class="btn sec plan-reject-btn" type="button" :disabled="!canApprove" title="拒绝该计划（附带上方修改意见，Esc）" data-action="reject-plan" @click="decide('reject')">
-        退回修改 / 拒绝 <span class="btn-cap">Esc</span>
+        退回修改 <span class="btn-cap">Esc</span>
       </button>
       <span class="sp"></span>
       <button

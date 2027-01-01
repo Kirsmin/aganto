@@ -33,8 +33,8 @@ const previewStack = computed(() => {
   return `var(${TARGET_CSS_VAR[target.value]})`
 })
 const sampleText = computed(() => target.value === 'mono'
-  ? 'assert_eq!("carved", "etched") /* Carve it in stone! 把字刻在石头上！*/'
-  : '把字刻在石头上！Carve it in stone! 6789102423')
+  ? 'assert_eq!("carved", "etched") /* 把字刻在石头上！*/'
+  : '把字刻在石头上！Carve it in stone! 0123456789')
 
 const importedFonts = ref<string[]>([])
 const importLoading = ref(false)

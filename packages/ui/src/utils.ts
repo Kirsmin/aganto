@@ -131,9 +131,15 @@ export function blobImageSrc(result: any): string {
 
 // ---------- 面向用户的文案映射 ----------
 export const PERMISSION_OPTIONS = [
-  { id: 'manual', label: '逐步确认', short: '每次操作均需确认', desc: '每次修改文件或执行命令前，都先征得你的同意。' },
-  { id: 'auto', label: '敏感操作确认', short: '仅风险操作需确认', desc: '常规操作自动执行，遇到风险或不可逆操作时请求确认。' },
-  { id: 'full', label: '完全权限', short: '所有操作自动执行', desc: '所有操作均自动执行，不再弹出确认。请确保项目已做好备份。' },
+  { id: 'readonly', label: '只读', short: '只读', desc: '不可修改磁盘文件' },
+  { id: 'workspace', label: '工作区', short: '工作区', desc: '修改工作区文件与执行命令' },
+  { id: 'full', label: '完全权限', short: '完全权限', desc: '当前用户权限自动执行' },
+  { id: 'managed', label: '托管权限', short: '托管权限', desc: '支持 sudo 提权，敏感项按规则/模型审核' },
+] as const
+
+export const REVIEW_MODE_OPTIONS = [
+  { value: 'rule', label: '规则模式' },
+  { value: 'model', label: '审核模式' },
 ] as const
 
 /** 保留末尾的头部省略截断：超长时返回 '...' + 末尾 (maxChars - 3) 个字符 */
@@ -185,12 +191,15 @@ export const API_STYLE_OPTIONS = [
 export const PASSBACK_OPTIONS = [
   { id: 'always', label: '始终回传' }, { id: 'when-tools', label: '仅工具调用时' }, { id: 'never', label: '不回传' },
 ]
-export const TIMEOUT_OPTIONS = [
-  { id: 'wait', label: '继续等待确认' }, { id: 'execute', label: '直接执行' }, { id: 'reviewer', label: '交由辅助模型审核' },
-]
-
 export function permissionLabel(mode: string): string {
   return PERMISSION_OPTIONS.find(p => p.id === mode)?.label || mode || '—'
+}
+
+/** 设备列表展示顺序：当前设备置顶，其余保持原顺序 */
+export function sortDevicesForDisplay<T extends { isCurrent?: boolean }>(list: T[]): T[] {
+  return (Array.isArray(list) ? list : []).map((d, i) => ({ d, i }))
+    .sort((a, b) => (Number(!!b.d.isCurrent) - Number(!!a.d.isCurrent)) || (a.i - b.i))
+    .map((x) => x.d)
 }
 
 export function stopReasonLabel(sr: string): string {
@@ -225,7 +234,7 @@ export function sysText(ev: any): string {
     case 'run.resume': return '继续处理'
     // anchorSeq 是全局事件序号（消息锚点），不是「第几条消息」：写成「锚点 #N」避免误导
     case 'ctx.edit': return `已${CTX_OP_LABELS[p.op] || '调整'}上下文 · 锚点 #${p.anchorSeq}`
-    case 'permission.change': return `确认方式调整为「${permissionLabel(p.to)}」`
+    case 'permission.change': return `权限切换为「${permissionLabel(p.to)}」`
     case 'plan.proposed': return `生成执行计划 · 共 ${(p.items || []).length} 项操作`
     case 'approval.requested': return `等待确认 · ${(p.reasons || []).map(translateGateReason).join('；') || '需要授权'}`
     case 'approval.decided': return `已${p.decision === 'approve' ? '允许' : '拒绝'}执行 · 由${DECISION_BY_LABELS[p.by] || p.by}`
@@ -287,28 +296,28 @@ export function fmtRelative(ts: number | undefined | null, now = Date.now()): st
 
 // ---------- 工具说明（设置页工具开关用） ----------
 export const TOOL_HINTS: Record<string, string> = {
-  Read: '读取文件内容（支持负行号读尾部与字符续读）',
-  Edit: '精确匹配替换文件内容（保留 CRLF/BOM）',
-  MultiEdit: '一次原子写入多处替换',
-  Write: '写入或覆盖文件',
-  Glob: '按通配符查找文件',
-  Grep: '按正则搜索文件内容',
-  Bash: '执行 shell 命令（只读命令免审；写操作按权限规则审批）',
-  git: 'git 操作（status/diff/commit/push 等）',
-  Delete: '删除文件（不可逆，需确认）',
-  Move: '移动或重命名文件',
-  TodoWrite: '维护任务清单',
-  expand: '读取被截断的完整结果',
-  subagent: '派生子代理执行子任务（可独立指定模型）',
-  send_message: '给子代理发送消息或新指令',
-  list_agents: '查看子代理列表、状态与最新活动',
-  agent_output: '查看子代理进度、工具活动与结果（可等待完成）',
-  agent_control: '中断子代理当前执行或退役子代理',
-  job_output: '读取后台任务输出',
+  Read: '读取文件',
+  Edit: '替换编辑文件',
+  MultiEdit: '多处替换',
+  Write: '写入文件',
+  Glob: '通配查找文件',
+  Grep: '搜索文件内容',
+  Bash: '执行命令',
+  git: 'Git 操作',
+  Delete: '删除文件',
+  Move: '移动/重命名',
+  TodoWrite: '任务清单',
+  expand: '读取完整结果',
+  subagent: '派生子代理',
+  send_message: '发送消息给子代理',
+  list_agents: '子代理列表',
+  agent_output: '查看子代理进度',
+  agent_control: '控制子代理',
+  job_output: '后台任务输出',
   job_kill: '终止后台任务',
-  web_fetch: '抓取公开网页文本',
-  skill: '按名称加载可用技能（SKILL.md）完整说明',
-  ask_user_question: '向用户发起结构化选项提问并等待回答',
+  web_fetch: '抓取网页',
+  skill: '加载技能说明',
+  ask_user_question: '向用户提问',
 }
 
 export const TOOL_GROUPS: Array<{ label: string; tools: string[] }> = [

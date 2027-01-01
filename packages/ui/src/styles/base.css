@@ -1,6 +1,7 @@
 /* 极简 reset + 全局字体/滚动条/焦点/动效（对齐 kimi-code app 端规则） */
 *, *::before, *::after { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; tab-size: 4; }
+html, body { margin: 0; padding: 0; }
 h1, h2, h3, h4, h5, h6 { font-size: inherit; font-weight: inherit; margin: 0; }
 p, blockquote, dl, dd, figure, pre { margin: 0; }
 ol, ul, menu { list-style: none; margin: 0; padding: 0; }

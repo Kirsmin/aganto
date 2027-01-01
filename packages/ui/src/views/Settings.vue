@@ -6,7 +6,8 @@ import { store, toast } from '../store'
 import { api } from '../api'
 import {
   fmtDate, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, PASSBACK_OPTIONS,
-  TIMEOUT_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
+  REVIEW_MODE_OPTIONS, RULE_KIND_OPTIONS, TOOL_HINTS, TOOL_GROUPS, API_STYLE_OPTIONS,
+  sortDevicesForDisplay,
 } from '../utils'
 import {
   parseKeyValueLines, formatKeyValueLines, parseJsonObject, formatJsonObject, normTiers, serializeTiers, tierErrors,
@@ -243,7 +244,6 @@ function validateAll(): string[] {
       if (n == null || !Number.isFinite(n) || n < min) { errs.push(`${label}需为不小于 ${min} 的数字`); return }
       if (integer && !Number.isInteger(n)) errs.push(`${label}需为整数`)
     }
-    check('确认超时时间', settings.value.approval?.timeoutSec, 0)
     check('授权记忆有效期', settings.value.approvalMemory?.ttlSec, 0)
     check('授权记忆最大次数', settings.value.approvalMemory?.maxUses, 1)
     check('子代理最大层级', settings.value.subagent?.maxDepth, 1)
@@ -280,8 +280,8 @@ function ensureSettingsShape(s: any): any {
   if (!s) return s
   s.messaging = { defaultMode: 'queue', ...(s.messaging || {}) }
   s.recovery = { autoResume: false, ...(s.recovery || {}) }
-  s.permission = { mode: 'auto', ...(s.permission || {}) }
-  s.approval = { timeoutSec: 0, onTimeout: 'wait', reviewerProviderId: '', ...(s.approval || {}) }
+  s.permission = { mode: 'managed', ...(s.permission || {}) }
+  s.approval = { ...(s.approval || {}), timeoutSec: 0, onTimeout: 'wait', reviewerProviderId: s.approval?.reviewerProviderId ?? '' }
   s.approvalMemory = { ttlSec: 1800, maxUses: 20, ...(s.approvalMemory || {}) }
   s.subagent = { maxDepth: 1, maxActive: 8, providerId: '', model: '', ...(s.subagent || {}) }
   s.journal = { retainPerPath: 20, ttlDays: 7, ...(s.journal || {}) }
@@ -376,6 +376,7 @@ async function saveSettingsInner() {
   const r = await api.putSettings(settings.value)
   store.settings = r.settings || settings.value
   settings.value = ensureSettingsShape(r.settings ? JSON.parse(JSON.stringify(r.settings)) : settings.value)
+  store.reviewMode = settings.value.approval?.reviewMode === 'model' ? 'model' : 'rule'
   takeSnapSlice('settings')
 }
 async function saveAll() {
@@ -544,10 +545,14 @@ async function revokeDevice(id: string) {
   try { await api.revokeDevice(id); devices.value = devices.value.filter(d => d.id !== id); toast('已撤销该设备') }
   catch (e: any) { toast('撤销失败：' + e.message, true) }
 }
-async function revokeAll() {
+const sortedDevices = computed(() => sortDevicesForDisplay(devices.value))
+async function revokeOthers() {
   confirmRevokeAll.value = false
-  try { await api.revokeAllDevices(); devices.value = []; toast('已撤销全部设备，当前连接将断开', true) }
-  catch (e: any) { toast('撤销失败：' + e.message, true) }
+  try {
+    const r = await api.revokeAllDevices()
+    devices.value = Array.isArray(r?.devices) ? r.devices : devices.value.filter(d => d.isCurrent)
+    toast('已撤销其他设备')
+  } catch (e: any) { toast('撤销失败：' + e.message, true) }
 }
 async function copyLink() {
   try {
@@ -932,23 +937,22 @@ const FONT_OPTS = [
             <!-- ============ 审批与安全 ============ -->
             <section v-else-if="active === 'approval' && settings" class="panel-root">
               <div class="sec">
-                <h3 class="sec-title">确认与超时</h3>
+                <h3 class="sec-title">审批</h3>
                 <div class="settings-group">
                   <div class="sg-row">
-                    <span class="rlabel">新项目默认确认</span>
+                    <span class="rlabel">新项目默认权限</span>
                     <select v-model="settings.permission.mode" class="ctl-select">
                       <option v-for="p in PERMISSION_OPTIONS" :key="p.id" :value="p.id">{{ p.label }}</option>
                     </select>
                   </div>
                   <div class="sg-row">
-                    <span class="rlabel">确认超时</span>
-                    <span class="row-ctl"><input type="number" min="0" v-model.number="settings.approval.timeoutSec" class="ctl-num" /><span class="dim unit">秒</span></span>
-                  </div>
-                  <div class="sg-row">
-                    <span class="rlabel">超时处理</span>
-                    <select v-model="settings.approval.onTimeout" class="ctl-select">
-                      <option v-for="o in TIMEOUT_OPTIONS" :key="o.id" :value="o.id">{{ o.label }}</option>
-                    </select>
+                    <span class="rlabel">审核方式</span>
+                    <SegmentedControl
+                      :model-value="settings.approval.reviewMode"
+                      :options="REVIEW_MODE_OPTIONS.map(o => ({ value: o.value, label: o.label }))"
+                      size="sm"
+                      @update:model-value="v => settings.approval.reviewMode = v"
+                    />
                   </div>
                   <div class="sg-row">
                     <span class="rlabel">辅助审核模型</span>
@@ -994,7 +998,7 @@ const FONT_OPTS = [
                 <div class="panel-title">敏感规则</div>
                 <div class="row-ctl">
                   <button class="btn sm outline" type="button" data-testid="open-rules-assisted" @click="openRulesAssisted"><Icon name="sparkles" size="sm" />辅助配置</button>
-                  <button class="btn sm sec" type="button" @click="addRule"><Icon name="plus" size="sm" />添加规则</button>
+                  <button class="btn sm sec add-rule-btn" type="button" @click="addRule"><Icon name="plus" size="sm" />添加规则</button>
                 </div>
               </div>
               <div class="settings-group">
@@ -1015,8 +1019,8 @@ const FONT_OPTS = [
               <div class="panel-head">
                 <div class="panel-title">设备管理</div>
                 <div class="row-ctl">
-                  <button class="btn sm sec" type="button" @click="copyLink"><Icon name="link" size="sm" />登录链接</button>
-                  <button class="btn sm danger" type="button" @click="confirmRevokeAll = true">全部撤销</button>
+                  <button class="btn sm sec login-link-btn" type="button" @click="copyLink"><Icon name="link" size="sm" />登录链接</button>
+                  <button class="btn sm danger revoke-others-btn" type="button" :disabled="!devices.some(d => !d.isCurrent)" @click="confirmRevokeAll = true">撤销其他设备</button>
                 </div>
               </div>
               <div v-if="linkUrl" class="field link-field">
@@ -1024,9 +1028,10 @@ const FONT_OPTS = [
                 <input type="text" readonly :value="linkUrl" class="mono" @click="(e: any) => e.target.select()" />
               </div>
               <div class="settings-group">
-                <div v-for="d in devices" :key="d.id" class="sg-row">
-                  <span class="rlabel">{{ d.label || d.id }}<span class="hint mono">{{ fmtDate(d.createdAt) }}</span></span>
-                  <button class="btn xs danger" type="button" @click="revokeDevice(d.id)">撤销</button>
+                <div v-for="d in sortedDevices" :key="d.id" class="sg-row">
+                  <span class="rlabel">{{ d.label || d.id }}<span class="hint mono"> · {{ fmtDate(d.createdAt) }}</span></span>
+                  <span v-if="d.isCurrent" class="cur-device">当前设备</span>
+                  <button v-else class="btn xs danger" type="button" @click="revokeDevice(d.id)">撤销</button>
                 </div>
                 <div v-if="!devices.length" class="empty-state">暂无设备</div>
               </div>
@@ -1037,7 +1042,7 @@ const FONT_OPTS = [
               <div class="panel-head">
                 <div class="panel-title">插件</div>
                 <div class="row-ctl">
-                  <button class="btn sm sec" type="button" @click="refreshPlugins"><Icon name="refresh" size="sm" />刷新</button>
+                  <button class="btn sm sec refresh-plugins-btn" type="button" @click="refreshPlugins"><Icon name="refresh" size="sm" />刷新</button>
                   <button class="btn pri upload-plugin-btn" type="button" :disabled="uploading" data-testid="upload-plugin-btn" @click="pickPluginFile">
                     <Icon name="arrow-up" size="sm" />{{ uploading ? '上传中' : '上传插件' }}
                   </button>
@@ -1095,9 +1100,8 @@ const FONT_OPTS = [
                     </template>
                     <div class="field"><label>超时（秒）</label><input type="number" min="1" v-model.number="m.timeoutSec" /></div>
                     <div class="field span2">
-                      <label>辅助配置</label>
+                      <label>补充描述</label>
                       <textarea v-model="m.description" rows="2" class="kv-ta" data-testid="mcp-description-input" placeholder="补充描述 MCP 服务"></textarea>
-                      <span class="mcp-desc-hint">描述会加入该服务工具的提示词</span>
                     </div>
                   </div>
                 </div>
@@ -1143,13 +1147,12 @@ const FONT_OPTS = [
   />
   <ConfirmDialog
     v-if="confirmRevokeAll"
-    title="撤销全部已授权设备？"
-    desc="当前连接也会断开。"
-    confirm-text="全部撤销"
+    title="撤销其他已授权设备？"
+    confirm-text="撤销其他设备"
     cancel-text="取消"
     danger
     @cancel="confirmRevokeAll = false"
-    @confirm="revokeAll"
+    @confirm="revokeOthers"
   />
 </template>
 
@@ -1212,9 +1215,15 @@ const FONT_OPTS = [
   display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
   min-height: 52px; padding: 10px 0; margin-bottom: 12px; box-sizing: border-box;
 }
-.panel-head .row-ctl { align-items: center; align-self: center; flex: none; }
-.panel-head .row-ctl .btn { flex: none; margin-top: 2px; }
-.panel-title { font-size: var(--text-base); font-weight: var(--weight-medium); color: var(--color-text); }
+.panel-head .row-ctl { display: inline-flex; align-items: center; align-self: center; flex: none; gap: var(--space-2); }
+.panel-head .btn {
+  height: 32px; min-height: 32px; box-sizing: border-box; padding: 0 14px;
+  flex: none; align-items: center; justify-content: center; white-space: nowrap;
+}
+.panel-head .btn.add-rule-btn, .panel-head .btn.login-link-btn { min-width: 100px; }
+.panel-head .btn.refresh-plugins-btn { min-width: 76px; }
+.cur-device { font-size: var(--text-xs); color: var(--color-text-muted); white-space: nowrap; }
+.panel-title { font-size: var(--text-base); font-weight: var(--weight-medium); color: var(--color-text); flex: none; white-space: nowrap; }
 
 .chg-ok { color: var(--color-text-muted); }
 .unit { font-size: var(--text-xs); }
@@ -1323,8 +1332,7 @@ const FONT_OPTS = [
 .pl-status { color: var(--color-text-muted); font-size: var(--text-xs); }
 .pl-restarts { color: var(--color-text-faint); font-size: var(--text-2xs); }
 .plugin-file-input { display: none; }
-.upload-plugin-btn { height: 34px; min-width: 104px; padding: 0 16px; }
-.mcp-desc-hint { font-size: var(--text-2xs); color: var(--color-text-faint); }
+.upload-plugin-btn { height: 32px; min-width: 104px; padding: 0 14px; }
 
 .save-bar {
   flex: none; display: flex; align-items: center; gap: var(--space-2);
