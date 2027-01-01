@@ -14,20 +14,11 @@ on:
 permissions:
   repository: write
 
-env:
-  BUN_VERSION: '1.4.5'
-
 jobs:
-  build:
-    name: 并行构建 Linux AMD64 与 ARM64
+  build_amd64:
+    name: 构建 Linux AMD64
     runs-on: [ubuntu-latest, x64, medium]
     timeout-minutes: 60
-    strategy:
-      matrix:
-        arch: [amd64, arm64]
-    env:
-      ARCH: ${{ matrix.arch }}
-      INPUT_TAG: ${{ inputs.tag }}
     steps:
       - name: 从 GitHub 拉取指定 Tag 源码
         env:
@@ -35,13 +26,12 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-}"
-          echo "收到目标 Tag 参数：${TAG}"
+          echo "AMD64 收到目标 Tag 参数：${TAG}"
           case "$TAG" in
             Ver.*) ;;
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
           echo "INPUT_TAG=$TAG" >> "$ATOMGIT_ENV"
-          export INPUT_TAG="$TAG"
           ok=0
           for i in 1 2 3 4 5; do
             rm -rf src
@@ -62,8 +52,8 @@ jobs:
           if [ ! -x "$HOME/.bun/bin/bun" ]; then
             ok=0
             for URL in \
-              "https://registry.npmmirror.com/-/binary/bun/bun-v${BUN_VERSION}/bun-linux-x64.zip" \
-              "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip"; do
+              "https://registry.npmmirror.com/-/binary/bun/bun-v${BUN_VERSION:-1.4.5}/bun-linux-x64.zip" \
+              "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip"; do
               if curl -fL --connect-timeout 10 --max-time 120 --retry 3 --retry-all-errors -o /tmp/bun.zip "$URL"; then
                 ok=1; break
               fi
@@ -82,10 +72,11 @@ jobs:
           export PATH="$HOME/.bun/bin:$PATH"
           bun --version
 
-      - name: 安装依赖并提取目标架构 ripgrep
+      - name: 安装依赖并提取 AMD64 ripgrep
         run: |
           set -euo pipefail
           export PATH="$HOME/.bun/bin:$PATH"
+          ARCH="amd64"
           cd src
           ok=0
           for i in 1 2 3; do
@@ -95,11 +86,7 @@ jobs:
             sleep 5
           done
           [ "$ok" = "1" ]
-          case "$ARCH" in
-            amd64) SHORT_PKG='ripgrep-linux-x64' ;;
-            arm64) SHORT_PKG='ripgrep-linux-arm64' ;;
-            *) echo "未知架构 $ARCH"; exit 1 ;;
-          esac
+          SHORT_PKG='ripgrep-linux-x64'
           RG_VER=$(bun -e 'const {createRequire}=require("node:module"); const p=require("path"); const fs=require("fs"); const req=createRequire(process.cwd()+"/packages/tools/package.json"); const entry=req.resolve("@vscode/ripgrep"); console.log(JSON.parse(fs.readFileSync(p.join(p.dirname(entry),"..","package.json"),"utf8")).version)')
           rm -rf /tmp/rg-target && mkdir -p /tmp/rg-target
           ok=0
@@ -114,15 +101,152 @@ jobs:
           chmod +x /tmp/rg-target/package/bin/rg
           python3 scripts/check_elf_arch.py /tmp/rg-target/package/bin/rg "$ARCH"
 
-      - name: 准备目标架构 Bun 运行时（预置缓存避免编译时下载失败）
+      - name: 构建前端并编译 AMD64 单文件二进制
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.bun/bin:$PATH"
+          export AGANTO_RG_BIN="/tmp/rg-target/package/bin/rg"
+          ARCH="amd64"
+          cd src
+          python3 scripts/check_elf_arch.py "$AGANTO_RG_BIN" "$ARCH"
+          bun run build:ui
+          bun scripts/embed-ui.ts
+          python3 - "$AGANTO_RG_BIN" <<'PY'
+          import os, re, sys
+          gen = open('packages/host/src/rg-embed.generated.ts', encoding='utf-8').read()
+          m = re.search(r"import rg from '([^']+)'", gen)
+          assert m, "未找到 rg 内嵌导入"
+          actual = os.path.realpath(os.path.join('packages/host/src', m.group(1)))
+          expect = os.path.realpath(sys.argv[1])
+          assert actual == expect, f"rg 内嵌路径不一致: {actual} != {expect}"
+          print("已确认内嵌 rg 指向目标架构二进制:", actual)
+          PY
+          OUT="aganto-linux-$ARCH"
+          ok=0
+          for i in 1 2 3; do
+            if bun build --compile --minify --target=bun-linux-x64 --outfile "$OUT" packages/host/src/main.ts; then
+              ok=1; break
+            fi
+            echo "编译第 $i 次失败，重试..."; sleep 5
+          done
+          [ "$ok" = "1" ]
+          python3 - "$OUT" "$AGANTO_RG_BIN" <<'PY'
+          import sys
+          bin_data = open(sys.argv[1], 'rb').read()
+          rg_data = open(sys.argv[2], 'rb').read()
+          probe = rg_data[4096:4096 + 262144]
+          assert probe in bin_data, "编译产物中未找到目标架构 rg 的原样字节，内嵌校验失败！"
+          print("产物内嵌字节校验通过：已确认内嵌目标架构 rg（256KB 逐字节匹配）")
+          PY
+          mkdir -p ../out
+          cp "$OUT" "../out/$OUT"
+          chmod +x "../out/$OUT"
+
+      - name: 校验 AMD64 产物并冒烟运行
+        run: |
+          set -euo pipefail
+          BIN="out/aganto-linux-amd64"
+          python3 src/scripts/check_elf_arch.py "$BIN" amd64
+          "./$BIN" --help
+          ls -lh "$BIN"
+
+      - name: 上传 AMD64 构建产物
+        uses: upload-artifact
+        with:
+          name: artifact-linux-amd64
+          path: out/
+
+  build_arm64:
+    name: 构建 Linux ARM64
+    runs-on: [ubuntu-latest, x64, medium]
+    timeout-minutes: 60
+    steps:
+      - name: 从 GitHub 拉取指定 Tag 源码
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          echo "ARM64 收到目标 Tag 参数：${TAG}"
+          case "$TAG" in
+            Ver.*) ;;
+            *) echo "Tag 格式不合法或为空"; exit 1 ;;
+          esac
+          echo "INPUT_TAG=$TAG" >> "$ATOMGIT_ENV"
+          ok=0
+          for i in 1 2 3 4 5; do
+            rm -rf src
+            if git clone https://github.com/Kirsmin/aganto.git src; then
+              ok=1; break
+            fi
+            echo "git clone 第 $i 次失败，稍后重试..."; sleep 5
+          done
+          [ "$ok" = "1" ]
+          cd src
+          git fetch --tags --force origin
+          git checkout "$TAG"
+          echo "已切到源码版本：$(git rev-parse HEAD)（Tag: $TAG）"
+
+      - name: 安装 Bun（固定版本）
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.bun/bin/bun" ]; then
+            ok=0
+            for URL in \
+              "https://registry.npmmirror.com/-/binary/bun/bun-v1.4.5/bun-linux-x64.zip" \
+              "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip"; do
+              if curl -fL --connect-timeout 10 --max-time 120 --retry 3 --retry-all-errors -o /tmp/bun.zip "$URL"; then
+                ok=1; break
+              fi
+              echo "Bun 下载失败（$URL），尝试下一地址..."
+            done
+            [ "$ok" = "1" ]
+            rm -rf /tmp/bun-extract
+            unzip -q -o /tmp/bun.zip -d /tmp/bun-extract
+            mkdir -p "$HOME/.bun/bin"
+            cp /tmp/bun-extract/bun-linux-x64/bun "$HOME/.bun/bin/bun"
+            chmod +x "$HOME/.bun/bin/bun"
+          fi
+          if [ -n "${ATOMGIT_PATH:-}" ]; then
+            echo "$HOME/.bun/bin" >> "$ATOMGIT_PATH"
+          fi
+          export PATH="$HOME/.bun/bin:$PATH"
+          bun --version
+
+      - name: 安装依赖并提取 ARM64 ripgrep
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.bun/bin:$PATH"
+          ARCH="arm64"
+          cd src
+          ok=0
+          for i in 1 2 3; do
+            if bun install --frozen-lockfile; then ok=1; break; fi
+            echo "bun install 默认源第 $i 次失败，尝试 npmmirror 镜像..."
+            if bun install --frozen-lockfile --registry=https://registry.npmmirror.com; then ok=1; break; fi
+            sleep 5
+          done
+          [ "$ok" = "1" ]
+          SHORT_PKG='ripgrep-linux-arm64'
+          RG_VER=$(bun -e 'const {createRequire}=require("node:module"); const p=require("path"); const fs=require("fs"); const req=createRequire(process.cwd()+"/packages/tools/package.json"); const entry=req.resolve("@vscode/ripgrep"); console.log(JSON.parse(fs.readFileSync(p.join(p.dirname(entry),"..","package.json"),"utf8")).version)')
+          rm -rf /tmp/rg-target && mkdir -p /tmp/rg-target
+          ok=0
+          for REG in https://registry.npmmirror.com https://registry.npmjs.org; do
+            if curl -fL --connect-timeout 10 --max-time 90 --retry 3 --retry-all-errors -o /tmp/rg-target/rg.tgz "${REG}/@vscode/${SHORT_PKG}/-/${SHORT_PKG}-${RG_VER}.tgz"; then
+              ok=1; break
+            fi
+            echo "从 ${REG} 下载 rg 失败，切换下一镜像源..."
+          done
+          [ "$ok" = "1" ]
+          tar -xzf /tmp/rg-target/rg.tgz -C /tmp/rg-target
+          chmod +x /tmp/rg-target/package/bin/rg
+          python3 scripts/check_elf_arch.py /tmp/rg-target/package/bin/rg "$ARCH"
+
+      - name: 准备 ARM64 Bun 运行时（预置缓存）
         run: |
           set -euo pipefail
           export PATH="$HOME/.bun/bin:$PATH"
           WS_DIR="$(pwd)"
-          if [ "$ARCH" = "amd64" ]; then
-            echo "AMD64 与构建机同架构，直接使用本机 Bun，无需交叉运行时"
-            exit 0
-          fi
           BUN_VER=$(bun --version)
           CACHE_NAME="bun-linux-aarch64-v${BUN_VER}"
           CACHE_DIR="$(bun pm cache)"
@@ -146,11 +270,12 @@ jobs:
           cp /tmp/bun-target/package/bin/bun "$CACHE_DIR/$CACHE_NAME"
           chmod +x "$CACHE_DIR/$CACHE_NAME"
 
-      - name: 构建前端并交叉编译单文件二进制
+      - name: 构建前端并交叉编译 ARM64 单文件二进制
         run: |
           set -euo pipefail
           export PATH="$HOME/.bun/bin:$PATH"
           export AGANTO_RG_BIN="/tmp/rg-target/package/bin/rg"
+          ARCH="arm64"
           cd src
           python3 scripts/check_elf_arch.py "$AGANTO_RG_BIN" "$ARCH"
           bun run build:ui
@@ -165,14 +290,10 @@ jobs:
           assert actual == expect, f"rg 内嵌路径不一致: {actual} != {expect}"
           print("已确认内嵌 rg 指向目标架构二进制:", actual)
           PY
-          case "$ARCH" in
-            amd64) TARGET=bun-linux-x64 ;;
-            arm64) TARGET=bun-linux-arm64 ;;
-          esac
           OUT="aganto-linux-$ARCH"
           ok=0
           for i in 1 2 3; do
-            if bun build --compile --minify --target="$TARGET" --outfile "$OUT" packages/host/src/main.ts; then
+            if bun build --compile --minify --target=bun-linux-arm64 --outfile "$OUT" packages/host/src/main.ts; then
               ok=1; break
             fi
             echo "交叉编译第 $i 次失败，重试..."; sleep 5
@@ -190,38 +311,29 @@ jobs:
           cp "$OUT" "../out/$OUT"
           chmod +x "../out/$OUT"
 
-      - name: 产物架构硬校验与冒烟测试
+      - name: 校验 ARM64 产物并冒烟运行
         run: |
           set -euo pipefail
-          BIN="out/aganto-linux-$ARCH"
-          python3 src/scripts/check_elf_arch.py "$BIN" "$ARCH"
-          if [ "$ARCH" = "amd64" ]; then
-            "./$BIN" --help
+          BIN="out/aganto-linux-arm64"
+          python3 src/scripts/check_elf_arch.py "$BIN" arm64
+          if sudo -n apt-get update -qq && sudo -n apt-get install -y -qq qemu-user-static; then
+            qemu-aarch64-static "./$BIN" --help || echo "警告：ARM64 在 qemu 模拟下冒烟未通过（模拟器限制），ELF 架构校验已通过"
           else
-            if sudo -n apt-get update -qq && sudo -n apt-get install -y -qq qemu-user-static; then
-              qemu-aarch64-static "./$BIN" --help || echo "警告：ARM64 在 qemu 模拟下冒烟未通过（可能为模拟器限制），ELF 架构校验已通过"
-            else
-              echo "警告：无法安装 qemu-user-static，跳过 ARM64 模拟运行（ELF 架构校验已通过）"
-            fi
+            echo "警告：无法安装 qemu-user-static，跳过 ARM64 模拟运行（ELF 架构校验已通过）"
           fi
           ls -lh "$BIN"
 
-      - name: 上传构建产物供发布阶段使用
+      - name: 上传 ARM64 构建产物
         uses: upload-artifact
         with:
-          name: artifact-linux-${{ matrix.arch }}
+          name: artifact-linux-arm64
           path: out/
 
   release:
     name: 发布 GitCode Release
-    needs: build
+    needs: [build_amd64, build_arm64]
     runs-on: [ubuntu-latest, x64, small]
     timeout-minutes: 45
-    env:
-      GC_RELEASE_TOKEN: ${{ secrets.GC_RELEASE_TOKEN }}
-      ATOMGIT_TOKEN_CTX: ${{ secrets.ATOMGIT_TOKEN }}
-      REPO_FULL: ${{ atomgit.repository }}
-      INPUT_TAG: ${{ inputs.tag }}
     steps:
       - name: 下载 AMD64 构建产物
         uses: download-artifact
@@ -247,7 +359,7 @@ jobs:
           chmod +x dist/aganto-linux-amd64 dist/aganto-linux-arm64
           ls -lh dist/
 
-      - name: 克隆 GitHub 仓库用于生成提交记录
+      - name: 克隆 GitHub 仓库并接收版本参数
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
@@ -259,7 +371,6 @@ jobs:
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
           echo "INPUT_TAG=$TAG" >> "$ATOMGIT_ENV"
-          export INPUT_TAG="$TAG"
           ok=0
           for i in 1 2 3 4 5; do
             rm -rf src
@@ -275,13 +386,15 @@ jobs:
 
       - name: 创建 GitCode Release 并上传附件和回填链接
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          GC_RELEASE_TOKEN: ${{ secrets.GC_RELEASE_TOKEN }}
+          ATOMGIT_TOKEN_CTX: ${{ secrets.ATOMGIT_TOKEN }}
+          REPO_FULL: ${{ atomgit.repository }}
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-}"
           case "$TAG" in
             Ver.*) ;;
-            *) echo "Tag 格式不合法或为空"; exit 1 ;;
+            *) echo "Tag 参数为空"; exit 1 ;;
           esac
           export GITCODE_TOKEN="${GC_RELEASE_TOKEN:-${ATOMGIT_TOKEN:-}}"
           if [ -z "$GITCODE_TOKEN" ] && [ -n "${ATOMGIT_TOKEN_CTX:-}" ]; then
