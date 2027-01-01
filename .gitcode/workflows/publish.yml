@@ -66,6 +66,7 @@ jobs:
             mkdir -p "$HOME/.bun/bin"
             cp /tmp/bun-extract/bun-linux-x64/bun "$HOME/.bun/bin/bun"
             chmod +x "$HOME/.bun/bin/bun"
+            ln -sf bun "$HOME/.bun/bin/bunx"
           fi
           if [ -n "$ATOMGIT_PATH" ]; then
             echo "$HOME/.bun/bin" >> "$ATOMGIT_PATH"
@@ -205,6 +206,7 @@ jobs:
             mkdir -p "$HOME/.bun/bin"
             cp /tmp/bun-extract/bun-linux-x64/bun "$HOME/.bun/bin/bun"
             chmod +x "$HOME/.bun/bin/bun"
+            ln -sf bun "$HOME/.bun/bin/bunx"
           fi
           if [ -n "$ATOMGIT_PATH" ]; then
             echo "$HOME/.bun/bin" >> "$ATOMGIT_PATH"
