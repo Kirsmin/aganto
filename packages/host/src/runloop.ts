@@ -10,7 +10,7 @@ import type { Host, ActiveRun, Injection, Runtime } from './host.js'
 import { permissionRuleSummary } from './gate.js'
 
 export const PLAN_MODE_PROMPT =
-  '当前处于计划模式：先充分调研现状，只做只读操作，不要修改文件或变更环境。调研中若存在影响方案的关键歧义，可先用 ask_user_question 向用户弹窗提问澄清（无需等 present_plan 之后）。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更（用户同意时可能附带补充说明，届时直接按补充说明与计划一并执行，无需重新呈递计划）。'
+  '当前处于计划模式（只读锁定）：Bash 命令一律在系统强制的只读沙箱中执行（本地文件系统只读、独立临时 /tmp，网络请求不受限制），可直接运行所需的只读与远端查询命令（如 git ls-remote、gh、curl 查询、脚本探测等），本地写盘会被系统层拒绝；沙箱 /tmp 每次独立且在命令结束后销毁，跨命令传递数据请直接读取 stdout。sudo 提权在只读沙箱内无效，直接运行普通命令即可。若命令访问了用户在设置中配置的受保护秘密文件（planRegionBlacklist），会挂起等待用户授权（用户可批准或拒绝）；若被拒绝，请根据返回的具体命中规则与反馈调整调研方式，不要原样重试。Write/Edit/Delete 等直接改盘工具在计划获批前不可用。调研中若存在影响方案的关键歧义，可先用 ask_user_question 向用户弹窗提问澄清（无需等 present_plan 之后）。调研完成后调用 present_plan 给出简要执行计划，经用户同意后方可执行变更（用户同意时可能附带补充说明，届时直接按补充说明与计划一并执行，无需重新呈递计划）。'
 
 export const TODO_PROMPT =
   '复杂多步任务用 TodoWrite 建立任务清单，并在开始/完成各项或调整计划时及时更新状态（一两步的简单任务不必使用；action 参数用法见工具描述）。'

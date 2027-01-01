@@ -288,6 +288,7 @@ function ensureSettingsShape(s: any): any {
   s.plugin = { idleKillSec: 300, maxHeapMB: 512, ...(s.plugin || {}) }
   s.tool = { deadlineSec: 120, ...(s.tool || {}) }
   s.sensitiveRules = Array.isArray(s.sensitiveRules) ? s.sensitiveRules : []
+  s.planRegionBlacklist = Array.isArray(s.planRegionBlacklist) ? s.planRegionBlacklist : []
   s.mcpServers = Array.isArray(s.mcpServers) ? s.mcpServers : []
   for (const m of s.mcpServers) {
     m.transport = m.transport === 'http' ? 'http' : 'stdio'
@@ -299,6 +300,12 @@ function ensureSettingsShape(s: any): any {
     if (typeof m.description !== 'string') m.description = ''
   }
   return s
+}
+
+function onPlanRegionChange(e: Event) {
+  if (!settings.value) return
+  const v = String((e.target as HTMLTextAreaElement)?.value ?? '')
+  settings.value.planRegionBlacklist = v.split('\n').map(s => s.trim()).filter(Boolean)
 }
 
 function takeSnapSlice(part: 'providers' | 'profiles' | 'settings') {
@@ -975,6 +982,21 @@ const FONT_OPTS = [
                     <span class="rlabel">最大次数</span>
                     <span class="row-ctl"><input type="number" min="1" v-model.number="settings.approvalMemory.maxUses" class="ctl-num" /><span class="dim unit">次</span></span>
                   </div>
+                </div>
+              </div>
+
+              <div class="sec">
+                <h3 class="sec-title">计划模式保护路径</h3>
+                <div class="settings-group" style="padding: 8px 12px">
+                  <p class="meta-line" style="margin-bottom: 6px">计划模式下 Bash 均在只读沙箱执行、不限制网络。每行填写一个秘密文件/目录路径或 glob（支持绝对路径、~/ 与相对工作区路径），命中后挂起等你批准；批准后也仅在只读沙箱运行。留空则不额外拦截（默认不注入规则）。</p>
+                  <textarea
+                    :value="(settings.planRegionBlacklist || []).join('\n')"
+                    rows="4"
+                    class="kv-ta mono"
+                    data-testid="plan-region-blacklist-input"
+                    placeholder="例如：/home/me/.ssh&#10;~/.config/my-app/token.json"
+                    @change="onPlanRegionChange"
+                  ></textarea>
                 </div>
               </div>
 
