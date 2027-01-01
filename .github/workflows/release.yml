@@ -55,21 +55,16 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          RG_VER=$(python3 -c "import json; print(json.load(open('node_modules/@vscode/ripgrep/package.json'))['version'])")
+          # 通过 packages/tools 的模块解析获取 @vscode/ripgrep 版本（兼容 Bun isolated 目录结构）
+          RG_VER=$(bun -e 'const {createRequire}=require("node:module"); const p=require("path"); const fs=require("fs"); const req=createRequire(process.cwd()+"/packages/tools/package.json"); const entry=req.resolve("@vscode/ripgrep"); console.log(JSON.parse(fs.readFileSync(p.join(p.dirname(entry),"..","package.json"),"utf8")).version)')
           SHORT_PKG="${RG_PKG#@vscode/}"
           rm -rf /tmp/rg-target
           mkdir -p /tmp/rg-target
-          cd /tmp/rg-target
-          ok=0
-          for REG in https://registry.npmjs.org https://registry.npmmirror.com; do
-            if curl -fL --connect-timeout 10 --max-time 90 --retry 2 -o rg.tgz "${REG}/@vscode/${SHORT_PKG}/-/${SHORT_PKG}-${RG_VER}.tgz"; then
-              ok=1; break
-            fi
-            echo "从 ${REG} 下载 rg 失败，切换下一镜像源..."
-          done
-          [ "$ok" = "1" ]
-          tar -xzf rg.tgz
-          chmod +x package/bin/rg
+          curl -fL --connect-timeout 10 --max-time 120 --retry 4 --retry-all-errors -o /tmp/rg-target/rg.tgz \
+            "https://registry.npmjs.org/@vscode/${SHORT_PKG}/-/${SHORT_PKG}-${RG_VER}.tgz"
+          tar -xzf /tmp/rg-target/rg.tgz -C /tmp/rg-target
+          chmod +x /tmp/rg-target/package/bin/rg
+          python3 scripts/check_elf_arch.py /tmp/rg-target/package/bin/rg "$ARCH"
           echo "RG_BIN=/tmp/rg-target/package/bin/rg" >> "$GITHUB_ENV"
           echo "目标架构 rg 版本: ${RG_VER} (${ARCH})"
 
@@ -92,14 +87,8 @@ jobs:
           fi
           rm -rf /tmp/bun-target && mkdir -p /tmp/bun-target
           cd /tmp/bun-target
-          ok=0
-          for REG in https://registry.npmmirror.com https://registry.npmjs.org; do
-            if curl -fL --connect-timeout 10 --max-time 180 --retry 2 -o bun-target.tgz "${REG}/@oven/bun-linux-aarch64/-/bun-linux-aarch64-${BUN_VER}.tgz"; then
-              ok=1; break
-            fi
-            echo "从 ${REG} 下载 Bun aarch64 运行时失败，切换下一镜像源..."
-          done
-          [ "$ok" = "1" ]
+          curl -fL --connect-timeout 10 --max-time 180 --retry 4 --retry-all-errors -o bun-target.tgz \
+            "https://registry.npmjs.org/@oven/bun-linux-aarch64/-/bun-linux-aarch64-${BUN_VER}.tgz"
           tar -xzf bun-target.tgz
           chmod +x package/bin/bun
           python3 "$GITHUB_WORKSPACE/scripts/check_elf_arch.py" /tmp/bun-target/package/bin/bun arm64
@@ -112,7 +101,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          export AGANTO_RG_BIN="$RG_BIN"
+          export AGANTO_RG_BIN="/tmp/rg-target/package/bin/rg"
           python3 scripts/check_elf_arch.py "$AGANTO_RG_BIN" "$ARCH"
           bun run build:ui
           bun scripts/embed-ui.ts

@@ -59,7 +59,13 @@ class GitCodeReleaser:
 
     def select_working_base(self) -> None:
         errs: list[str] = []
-        for base in self.candidates:
+        # 优先使用流水线运行期注入的 ATOMGIT_API_URL（更适配 ATOMGIT_TOKEN 作用域）
+        ordered = list(self.candidates)
+        atomgit_api = normalize_api_base(os.environ.get("ATOMGIT_API_URL", ""))
+        if atomgit_api in ordered:
+            ordered.remove(atomgit_api)
+            ordered.insert(0, atomgit_api)
+        for base in ordered:
             self.api_base = base
             try:
                 self._api_once("GET", f"/repos/{self.owner}/{self.repo}")
@@ -100,15 +106,24 @@ class GitCodeReleaser:
 
     def api(self, method: str, path: str, payload: dict | None = None, params: dict | None = None, retries: int = 4, timeout: int = 120):
         last_err: Exception | None = None
+        base_switches = 0
+        max_switches = max(0, len(self.candidates) - 1)
         for attempt in range(1, retries + 1):
             try:
                 return self._api_once(method, path, payload, params, timeout=timeout)
             except urllib.error.HTTPError as e:
                 raw = self._clean(e.read().decode("utf-8", errors="replace")[:1000])
                 err = ApiError(e.code, raw)
+                last_err = err
+                if e.code in (401, 403) and base_switches < max_switches and self.api_base in self.candidates:
+                    idx = self.candidates.index(self.api_base)
+                    next_base = self.candidates[idx + 1]
+                    base_switches += 1
+                    print(f"GitCode API 返回 HTTP {e.code}，切换 API 网关重试：{next_base}")
+                    self.api_base = next_base
+                    continue
                 if e.code < 500 and e.code not in (429,):
                     raise err from None
-                last_err = err
             except Exception as e:
                 last_err = RuntimeError(self._clean(str(e)))
             if attempt < retries:
