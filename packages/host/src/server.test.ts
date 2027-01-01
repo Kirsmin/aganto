@@ -524,6 +524,49 @@ describe('附件上传 API 与会话命名', () => {
     expect(afterBad.map((i) => i.seq)).toEqual(afterTrunc.map((i) => i.seq))
   })
 
+  test('含压缩摘要的批量 remove+truncate：报价与实际提交结果一致，压缩摘要随区间保留/移除', async () => {
+    const { base, token, host } = setup()
+    const cookie = await bootstrap(base, token)
+    const headers = { cookie, 'content-type': 'application/json' }
+    host.store.grant(host.store.deviceList()[0].id, 's1')
+    const committed = host.commit([
+      { t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: '第一条真实用户请求', source: 'user' } },
+      { t: 'llm.response', projectId: 'p1', sessionId: 's1', payload: { raw: { content: '早期探索输出 '.repeat(300) }, usage: {}, stopReason: 'stop' } },
+      { t: 'llm.response', projectId: 'p1', sessionId: 's1', payload: { raw: { content: '另一段早期探索 '.repeat(200) }, usage: {}, stopReason: 'stop' } },
+      { t: 'user.msg', projectId: 'p1', sessionId: 's1', payload: { text: '最近的真实用户请求', source: 'user' } },
+      { t: 'llm.response', projectId: 'p1', sessionId: 's1', payload: { raw: { content: '最新回复 '.repeat(100) }, usage: {}, stopReason: 'stop' } },
+    ] as any)
+    const [u0, a1, a2, uLast, aLast] = committed.map((e) => e.seq)
+    host.commit([{
+      t: 'ctx.compact', projectId: 'p1', sessionId: 's1',
+      payload: { fromSeq: a1, toSeq: a2, summary: '早期探索已压缩摘要', model: 'mock', usage: {}, trigger: 'manual' },
+    } as any])
+
+    const getItems = async () => (await (await fetch(`${base}/api/context/s1`, { headers })).json()).items as any[]
+    const before = await getItems()
+    const compItem = before.find((i) => i.isCompaction)
+    expect(compItem).toBeTruthy()
+    // 预期保留：u0、压缩摘要 compItem、uLast、aLast（remove 掉 a2 不在 items 中，改用 remove u0? u0 有 uLast 仍可留非摘要 user —— 这里 remove 第一条与最后一条之间不影响 uLast）
+    // 批量：移除压缩摘要前的第一条 user? 不删 u0 也行 —— 删 aLast? 用 truncate 在 uLast（含）截掉 aLast，再 remove u0（仍剩 uLast 用户消息）
+    const ops = [
+      { op: 'remove', anchorSeq: u0 },
+      { op: 'truncate', anchorSeq: uLast, inclusive: true },
+    ]
+    const q = await (await fetch(`${base}/api/ctx/quote`, {
+      method: 'POST', headers, body: JSON.stringify({ sessionId: 's1', ops }),
+    })).json()
+    expect(q.deltaTokens).toBeLessThan(0)
+
+    const r = await fetch(`${base}/api/ctxedit`, {
+      method: 'POST', headers, body: JSON.stringify({ sessionId: 's1', ops }),
+    })
+    expect(r.status).toBe(200)
+    const after = await getItems()
+    expect(after.map((i) => i.seq)).toEqual([compItem.seq, uLast])
+    const estAfter = await (await fetch(`${base}/api/context/estimate/s1`, { headers })).json()
+    expect(q.estimateTokens).toBe(estAfter.estimateTokens)
+  })
+
   test('回放接口已移除；/api/session/:id 返回 usageSeq 与 usage', async () => {
     const { base, token, host } = setup()
     const cookie = await bootstrap(base, token)

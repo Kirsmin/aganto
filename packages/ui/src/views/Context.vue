@@ -13,6 +13,8 @@ import { dialogStack } from '../dialogStack'
 import Icon from '../components/Icon.vue'
 import Dialog from '../components/ui/Dialog.vue'
 import SegmentedControl from '../components/ui/SegmentedControl.vue'
+import ContextAssistedPage from '../components/context/ContextAssistedPage.vue'
+import type { CtxEditOpPayload } from '../contextAssisted'
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -29,6 +31,7 @@ const quoting = ref(false)
 const busy = ref(false)
 const roleFilter = ref<RoleFilter>('all')
 const viewMode = ref<'edit' | 'model'>('edit')
+const subpage = ref<'' | 'assisted'>('')
 const focusSeq = ref<number | null>(null)
 const listEl = ref<HTMLElement | null>(null)
 
@@ -101,7 +104,7 @@ function navFocus(action: FocusNavAction) {
 function onCtxKeydown(e: KeyboardEvent) {
   if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
   if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
-  if (dialogStack.count > 1 || viewMode.value !== 'edit') return
+  if (dialogStack.count > 1 || viewMode.value !== 'edit' || subpage.value !== '') return
   const t = e.target as HTMLElement | null
   if (isEditableTarget(t?.tagName, !!t?.isContentEditable)) return
   const action = NAV_KEY_ACTION[String(e.key || '').toLowerCase()]
@@ -162,6 +165,25 @@ async function doTruncateRange() {
     toast(`已截断 ${ops.length} 条记录`)
     await load()
   } catch (e: any) { toast('截断失败：' + e.message, true) }
+  finally { busy.value = false }
+}
+
+function openAssisted() {
+  if (!store.sessionId) return
+  subpage.value = 'assisted'
+  void load()
+}
+
+async function doAssistedApply(ops: CtxEditOpPayload[]) {
+  if (!store.sessionId || !ops.length || busy.value) return
+  busy.value = true
+  try {
+    await api.ctxEditMany(store.sessionId, ops.map((o) => ({ ...o })))
+    toast('辅助裁切已应用')
+    subpage.value = ''
+    viewMode.value = 'edit'
+    await load()
+  } catch (e: any) { toast('辅助裁切失败：' + e.message, true) }
   finally { busy.value = false }
 }
 
@@ -290,13 +312,21 @@ onUnmounted(() => {
   <Dialog headless width="min(1080px, calc(100vw - 32px))" height="min(780px, calc(100dvh - 40px))" class="ctx-dialog" aria-label="上下文裁切" @close="emit('close')">
     <div class="cm">
       <header class="cm-head">
-        <Icon name="layers" size="md" class="cm-ic" />
-        <span class="cm-title">上下文裁切</span>
-        <span v-if="ctx" class="cm-sub">
-          ≈{{ fmtTok(ctx.estimateTokens) }} Token · {{ items.length }} 条上下文条目
-          <template v-if="ctx.removedCount"> · 已移除 {{ ctx.removedCount }} 条</template>
-        </span>
+        <template v-if="subpage === 'assisted'">
+          <button class="icon-btn" type="button" title="返回列表" data-testid="ctx-assisted-back" @click="subpage = ''"><Icon name="arrow-left" size="md" /></button>
+          <span class="cm-title">辅助裁切</span>
+          <span v-if="ctx" class="cm-sub">≈{{ fmtTok(ctx.estimateTokens) }} Token · {{ items.length }} 条</span>
+        </template>
+        <template v-else>
+          <Icon name="layers" size="md" class="cm-ic" />
+          <span class="cm-title">上下文裁切</span>
+          <span v-if="ctx" class="cm-sub">
+            ≈{{ fmtTok(ctx.estimateTokens) }} Token · {{ items.length }} 条上下文条目
+            <template v-if="ctx.removedCount"> · 已移除 {{ ctx.removedCount }} 条</template>
+          </span>
+        </template>
         <span class="sp"></span>
+        <button v-if="subpage !== 'assisted' && store.sessionId" class="btn xs outline ca-entry" type="button" data-testid="open-context-assisted" @click="openAssisted"><Icon name="sparkles" size="xs" />辅助配置</button>
         <button class="icon-btn" type="button" title="刷新" :disabled="loadingCtx" @click="load"><Icon name="refresh" size="sm" /></button>
         <button class="icon-btn" type="button" title="关闭" @click="emit('close')"><Icon name="close" size="sm" /></button>
       </header>
@@ -308,6 +338,12 @@ onUnmounted(() => {
           <button class="btn sm sec" type="button" @click="emit('close')">返回会话</button>
         </div>
       </div>
+
+      <ContextAssistedPage
+        v-else-if="subpage === 'assisted'"
+        :items="items" :estimate-tokens="ctx?.estimateTokens" :session-id="store.sessionId" :busy="busy"
+        @back="subpage = ''" @apply="doAssistedApply"
+      />
 
       <template v-else>
         <div class="cm-controls">
@@ -502,6 +538,7 @@ onUnmounted(() => {
   height: 52px; padding: 0 var(--space-5); border-bottom: var(--p-hairline) solid var(--color-line);
 }
 .cm-ic { color: var(--color-text-muted); }
+.ca-entry { flex: none; display: inline-flex; align-items: center; gap: 4px; }
 .cm-title { font-size: var(--text-lg); font-weight: var(--weight-medium); color: var(--color-text); }
 .cm-sub { font-size: var(--text-xs); color: var(--color-text-faint); margin-left: var(--space-2); }
 .cm-empty { flex: 1; display: flex; align-items: center; justify-content: center; }
