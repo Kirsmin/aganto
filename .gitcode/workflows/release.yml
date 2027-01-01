@@ -7,13 +7,12 @@ on:
     inputs:
       tag:
         description: '要构建的 GitHub Tag（如 Ver.0.0.1）'
-        required: true
+        required: false
         type: string
+        default: 'Ver.0.0.1'
 
 permissions:
   repository: write
-  project: write
-  action: write
 
 env:
   BUN_VERSION: '1.4.5'
@@ -36,13 +35,10 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-}"
-          if [ -z "$TAG" ] && [ -f "${ATOMGIT_EVENT_PATH:-/dev/null}" ]; then
-            TAG=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("inputs") or {}).get("tag") or "")' "$ATOMGIT_EVENT_PATH")
-          fi
           echo "收到目标 Tag 参数：${TAG}"
           case "$TAG" in
             Ver.*) ;;
-            *) echo "Tag 格式不合法或为空（ATOMGIT_EVENT_PATH=${ATOMGIT_EVENT_PATH:-}）"; exit 1 ;;
+            *) echo "Tag 格式不合法或为空"; exit 1 ;;
           esac
           echo "INPUT_TAG=$TAG" >> "$ATOMGIT_ENV"
           export INPUT_TAG="$TAG"
@@ -257,9 +253,6 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-}"
-          if [ -z "$TAG" ] && [ -f "${ATOMGIT_EVENT_PATH:-/dev/null}" ]; then
-            TAG=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("inputs") or {}).get("tag") or "")' "$ATOMGIT_EVENT_PATH")
-          fi
           echo "Release 阶段收到目标 Tag：${TAG}"
           case "$TAG" in
             Ver.*) ;;
@@ -286,9 +279,6 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-}"
-          if [ -z "$TAG" ] && [ -f "${ATOMGIT_EVENT_PATH:-/dev/null}" ]; then
-            TAG=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("inputs") or {}).get("tag") or "")' "$ATOMGIT_EVENT_PATH")
-          fi
           case "$TAG" in
             Ver.*) ;;
             *) echo "Tag 格式不合法或为空"; exit 1 ;;
