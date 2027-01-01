@@ -1,4 +1,43 @@
 import { resolveProviderModel, type ProviderProfile, type Usage } from '@aganto/schema'
+import { legalizeToolCalls, sanitizeToolCallId, TOOL_CALL_ID_MAX_LEN } from '@aganto/core'
+
+/** 规范化 message.tool_calls（安全唯一 id、字符串 arguments）并同步 responses_items 中的 function_call.call_id */
+export function normalizeMessageToolCallIds(message: AssembledMessage, extraUsed?: Iterable<string>): void {
+  const tcs = Array.isArray(message.tool_calls) ? message.tool_calls.filter((t) => t && typeof t === 'object') : []
+  if (!tcs.length && !Array.isArray(message.responses_items)) return
+  const used = new Set<string>(extraUsed ?? [])
+  const byRaw = new Map<string, string[]>()
+  const norm = tcs.map((tc: any, idx: number) => {
+    const rawId = tc?.id === undefined || tc?.id === null ? '' : String(tc.id)
+    const base = sanitizeToolCallId(rawId) || `call_${idx}`
+    let id = base
+    for (let n = 2; used.has(id); n++) {
+      const suffix = `_${n}`
+      id = base.slice(0, Math.max(1, TOOL_CALL_ID_MAX_LEN - suffix.length)) + suffix
+    }
+    used.add(id)
+    const rawArgs = tc?.function?.arguments
+    const args = typeof rawArgs === 'string' ? (rawArgs.trim() ? rawArgs : '{}')
+      : rawArgs === undefined || rawArgs === null ? '{}' : JSON.stringify(rawArgs)
+    const name = String(tc?.function?.name ?? '')
+    const list = byRaw.get(rawId) ?? []
+    list.push(id)
+    byRaw.set(rawId, list)
+    return { id, type: 'function' as const, function: { name, arguments: args } }
+  })
+  message.tool_calls = norm
+  if (Array.isArray(message.responses_items)) {
+    message.responses_items = message.responses_items.map((it: any) => {
+      if (!it || it.type !== 'function_call') return it
+      const cid = it.call_id ?? it.id
+      const key = cid === undefined || cid === null ? '' : String(cid)
+      const q = byRaw.get(key)
+      const nextId = q?.shift()
+      if (!nextId) return it
+      return { ...it, type: 'function_call', call_id: nextId }
+    })
+  }
+}
 
 export interface ChatTool { type: 'function'; function: { name: string; description: string; parameters: any } }
 export interface AssembledMessage {
@@ -88,7 +127,7 @@ export function buildRequestBody(
   params: { maxTokens?: number }, stream: boolean,
 ): any {
   if (profile.apiStyle === 'responses') return buildResponsesBody(profile, messages, tools, params, stream)
-  const cleaned = sanitizeChatMessages(messages)
+  const cleaned = sanitizeChatMessages(legalizeToolCalls(messages))
   // reasoning 内容回传由用户配置的 reasoningPassback 决定（never 时剔除，其余保留）
   if (profile.reasoningPassback === 'never') for (const m of cleaned) delete m.reasoning_content
   const body: any = { model: profile.model, messages: cleaned, stream }
@@ -115,7 +154,13 @@ export function chatToResponsesInput(messages: any[]): any[] {
       const seenCalls = new Set<string>()
       for (const it of m.responses_items) {
         if (!it) continue
-        if (it.type === 'function_call' && it.call_id) seenCalls.add(it.call_id)
+        if (it.type === 'function_call') {
+          const cid = it.call_id ?? it.id
+          if (!cid || seenCalls.has(String(cid))) continue
+          seenCalls.add(String(cid))
+          input.push({ ...it, call_id: String(cid) })
+          continue
+        }
         input.push(it)
       }
       if (m.content && !m.responses_items.some((it: any) => it?.type === 'message')) {
@@ -179,7 +224,7 @@ export function buildResponsesBody(
 ): any {
   const body: any = {
     model: profile.model,
-    input: chatToResponsesInput(messages),
+    input: chatToResponsesInput(legalizeToolCalls(messages)),
     stream,
     store: false,
   }
@@ -388,7 +433,59 @@ async function streamOnceChat(
   try {
     const res = await postSSE(profile, '/chat/completions', body, controller.signal)
     const msg: AssembledMessage = { role: 'assistant', content: '' }
-    const tcFrag = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>()
+    type Slot = { id: string; type: 'function'; function: { name: string; arguments: string } }
+    const slots: Slot[] = []
+    const byIndex = new Map<number, number>()
+    let lastSlot = -1
+    const mergeFrag = (frag: any, fallbackIndex?: number) => {
+      if (!frag || typeof frag !== 'object') return
+      const fid = typeof frag.id === 'string' && frag.id ? frag.id : ''
+      const rawIdx = frag.index ?? fallbackIndex
+      const numIdx = typeof rawIdx === 'number' && Number.isFinite(rawIdx) ? rawIdx
+        : typeof rawIdx === 'string' && rawIdx.trim() !== '' && Number.isFinite(Number(rawIdx)) ? Number(rawIdx) : undefined
+      let slotIdx = -1
+      if (numIdx !== undefined) {
+        const mapped = byIndex.get(numIdx)
+        if (mapped !== undefined) {
+          const existing = slots[mapped]
+          // provider 复用同一 index 推送不同 id 的新调用（如恒 index=0）：另开槽位而不是覆盖旧 id
+          if (fid && existing.id && fid !== existing.id) {
+            slotIdx = slots.length
+            slots.push({ id: fid, type: 'function', function: { name: '', arguments: '' } })
+            byIndex.set(numIdx, slotIdx)
+          } else slotIdx = mapped
+        } else {
+          slotIdx = slots.length
+          slots.push({ id: fid, type: 'function', function: { name: '', arguments: '' } })
+          byIndex.set(numIdx, slotIdx)
+        }
+      } else if (fid) {
+        if (lastSlot >= 0 && (!slots[lastSlot].id || slots[lastSlot].id === fid)) slotIdx = lastSlot
+        else {
+          slotIdx = slots.length
+          slots.push({ id: fid, type: 'function', function: { name: '', arguments: '' } })
+        }
+      } else {
+        if (lastSlot >= 0) slotIdx = lastSlot
+        else { slotIdx = slots.length; slots.push({ id: '', type: 'function', function: { name: '', arguments: '' } }) }
+      }
+      const tc = slots[slotIdx]
+      lastSlot = slotIdx
+      if (fid && !tc.id) tc.id = fid
+      const fn = frag.function
+      if (fn?.name) {
+        const fnName = String(fn.name)
+        if (!tc.function.name) tc.function.name = fnName
+        else if (tc.function.name !== fnName) tc.function.name += fnName
+      }
+      if (fn?.arguments !== undefined && fn?.arguments !== null) {
+        const argStr = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments)
+        if (argStr) {
+          tc.function.arguments += argStr
+          hooks.onDelta?.('tool-args', argStr, tc.id || undefined)
+        }
+      }
+    }
     let usage: Usage = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
     let finish = ''
     let parsedFrames = 0
@@ -402,10 +499,13 @@ async function streamOnceChat(
       if (m) {
         msg.content = m.content ?? ''
         if (m.reasoning_content !== undefined) msg.reasoning_content = m.reasoning_content
-        if (Array.isArray(m.tool_calls)) msg.tool_calls = m.tool_calls
+        if (Array.isArray(m.tool_calls)) m.tool_calls.forEach((tc: any, i: number) => mergeFrag(tc, i))
       }
       finish = j.choices?.[0]?.finish_reason ?? ''
       if (msg.content) hooks.onDelta?.('text', msg.content)
+      const assembled = slots.filter((tc) => tc.id || tc.function.name || tc.function.arguments)
+      if (assembled.length) msg.tool_calls = assembled
+      normalizeMessageToolCallIds(msg)
       const stopReason = msg.tool_calls?.length ? 'tool_calls'
         : finish === 'length' ? 'length'
         : finish === 'content_filter' ? 'error' : 'stop'
@@ -433,31 +533,20 @@ async function streamOnceChat(
         hooks.onDelta?.('text', d.content)
       }
       if (Array.isArray(d.tool_calls)) {
-        for (const frag of d.tool_calls) {
-          const idx = frag.index ?? 0
-          let tc = tcFrag.get(idx)
-          if (!tc) {
-            tc = { id: frag.id ?? `call_${idx}`, type: 'function', function: { name: '', arguments: '' } }
-            tcFrag.set(idx, tc)
-          }
-          if (frag.id) tc.id = frag.id
-          if (frag.function?.name) tc.function.name += frag.function.name
-          if (frag.function?.arguments) {
-            tc.function.arguments += frag.function.arguments
-            hooks.onDelta?.('tool-args', frag.function.arguments, tc.id)
-          }
-        }
+        for (const frag of d.tool_calls) mergeFrag(frag)
       }
       // 非流式兼容（包在 SSE data 里）
       if (ch.message) {
         msg.content = ch.message.content ?? ''
         if (ch.message.reasoning_content !== undefined) msg.reasoning_content = ch.message.reasoning_content
-        if (ch.message.tool_calls) for (const [i, tc] of ch.message.tool_calls.entries()) tcFrag.set(i, tc)
+        if (Array.isArray(ch.message.tool_calls)) ch.message.tool_calls.forEach((tc: any, i: number) => mergeFrag(tc, i))
       }
     }
     const { sawDone } = await readSSE(res, controller.signal, handle, () => controller.abort())
     if (parsedFrames === 0 && !sawDone) throw new Error('provider 返回了空流（没有有效数据帧）')
-    if (tcFrag.size) msg.tool_calls = [...tcFrag.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc)
+    const assembled = slots.filter((tc) => tc.id || tc.function.name || tc.function.arguments)
+    if (assembled.length) msg.tool_calls = assembled
+    normalizeMessageToolCallIds(msg)
     if (!finish && !sawDone && !msg.tool_calls?.length) {
       // 连接被提前干净关闭：不能把半截文本当成正常完成
       const e: any = new Error('provider 流提前结束（缺少 finish_reason/[DONE]），输出可能不完整')
@@ -484,9 +573,31 @@ async function streamOnceResponses(
   const res = await postSSE(profile, '/responses', body, controller.signal)
   const msg: AssembledMessage = { role: 'assistant', content: '' }
   const items: any[] = []
+  const doneItemIds = new Set<string>()
   const fnArgs = new Map<string, { call_id: string; name: string; arguments: string }>()
   let usage: Usage = { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 }
   let incomplete = false
+  const ingestItem = (it: any) => {
+    if (!it || typeof it !== 'object') return
+    if (it.type === 'function_call') {
+      const key = String(it.id ?? it.call_id ?? `fn_${items.length}`)
+      const f = fnArgs.get(key)
+      const callId = String(it.call_id ?? f?.call_id ?? it.id ?? '')
+      const name = String(it.name ?? f?.name ?? '')
+      const rawArgs = it.arguments ?? f?.arguments ?? ''
+      const args = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs)
+      fnArgs.set(key, { call_id: callId, name, arguments: args })
+      if (!doneItemIds.has(key)) {
+        doneItemIds.add(key)
+        items.push({ ...it, type: 'function_call', id: it.id ?? key, call_id: callId, name, arguments: args })
+      }
+    } else if (it.type === 'reasoning') {
+      items.push(it)
+    } else if (it.type === 'message') {
+      const text = (it.content ?? []).filter((c: any) => c.type === 'output_text').map((c: any) => c.text).join('')
+      if (text && !msg.content) msg.content = text
+    }
+  }
   const handle = (data: string) => {
     let j: any
     try { j = JSON.parse(data) } catch { return }
@@ -502,28 +613,26 @@ async function streamOnceResponses(
         hooks.onDelta?.('reasoning', j.delta ?? '')
         break
       case 'response.function_call_arguments.delta': {
-        const f = fnArgs.get(j.item_id) ?? { call_id: '', name: '', arguments: '' }
+        const key = String(j.item_id ?? j.output_index ?? '')
+        const f = fnArgs.get(key) ?? { call_id: '', name: '', arguments: '' }
         f.arguments += j.delta ?? ''
-        fnArgs.set(j.item_id, f)
+        fnArgs.set(key, f)
         hooks.onDelta?.('tool-args', j.delta ?? '', f.call_id || undefined)
         break
       }
-      case 'response.output_item.done': {
+      case 'response.output_item.added': {
+        // 记录早期 call_id/name，供仅有 delta 没有 output_item.done 的流补齐 call_id
         const it = j.item
-        if (!it) break
-        if (it.type === 'function_call') {
-          const f = fnArgs.get(it.id)
-          const callId = it.call_id ?? it.id
-          fnArgs.set(it.id, { call_id: callId, name: it.name ?? '', arguments: it.arguments ?? f?.arguments ?? '' })
-          items.push({ ...it, call_id: callId, arguments: it.arguments ?? f?.arguments ?? '' })
-        } else if (it.type === 'reasoning') {
-          items.push(it)
-        } else if (it.type === 'message') {
-          const text = (it.content ?? []).filter((c: any) => c.type === 'output_text').map((c: any) => c.text).join('')
-          if (text && !msg.content) msg.content = text
+        if (it?.type === 'function_call' && it.id) {
+          const key = String(it.id)
+          const f = fnArgs.get(key) ?? { call_id: '', name: '', arguments: '' }
+          fnArgs.set(key, { call_id: f.call_id || String(it.call_id ?? ''), name: f.name || String(it.name ?? ''), arguments: f.arguments || '' })
         }
         break
       }
+      case 'response.output_item.done':
+        ingestItem(j.item)
+        break
       case 'response.completed':
       case 'response.incomplete':
         if (j.response?.usage) usage = parseResponsesUsage(j.response.usage)
@@ -536,12 +645,29 @@ async function streamOnceResponses(
       default: break
     }
   }
-  await readSSE(res, controller.signal, handle, () => controller.abort())
-  const calls = [...fnArgs.values()].filter((f) => f.call_id && f.name)
-  if (calls.length) {
-    msg.tool_calls = calls.map((f) => ({ id: f.call_id, type: 'function' as const, function: { name: f.name, arguments: f.arguments } }))
+  const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+  if (ct.includes('application/json')) {
+    const j: any = await res.json()
+    if (j?.error) throw errorFromStream(j, 'responses error')
+    if (j?.usage) usage = parseResponsesUsage(j.usage)
+    if (j?.status === 'incomplete') incomplete = true
+    for (const it of Array.isArray(j?.output) ? j.output : []) ingestItem(it)
+  } else {
+    await readSSE(res, controller.signal, handle, () => controller.abort())
   }
-  if (items.length) msg.responses_items = items
+  // 补齐只有 delta、缺少 output_item.done 的 function_call，保证 items 与 tool_calls 严格 1:1 同序
+  for (const [key, f] of fnArgs) {
+    if (doneItemIds.has(key) || !f.call_id || !f.name) continue
+    doneItemIds.add(key)
+    items.push({ type: 'function_call', id: key, call_id: f.call_id, name: f.name, arguments: f.arguments })
+  }
+  const validItems = items.filter((it) => it?.type !== 'function_call' || (it.call_id && it.name))
+  if (validItems.length) msg.responses_items = validItems
+  const calls = validItems.filter((it) => it.type === 'function_call')
+  if (calls.length) {
+    msg.tool_calls = calls.map((f) => ({ id: String(f.call_id), type: 'function' as const, function: { name: String(f.name), arguments: f.arguments } }))
+  }
+  normalizeMessageToolCallIds(msg)
   // incomplete 优先于 tool_calls：截断的半截工具参数不应被当成正常调用
   const stopReason = incomplete ? 'length' : msg.tool_calls?.length ? 'tool_calls' : 'stop'
   return { message: msg, usage, stopReason, firstTokenMs, durationMs: Date.now() - t0 }

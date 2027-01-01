@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { isImageResult, type Event, type ToolResult, type ToolImageResult } from '@aganto/schema'
-import { lintMessages, stripInternal, SYNTHETIC_RESULT, TOOL_IMAGE_NOTE, type OpenAIMessage, type LintCapability, type ContentPart } from './linter.js'
+import { lintMessages, stripInternal, sanitizeToolCallId, SYNTHETIC_RESULT, TOOL_IMAGE_CARRIER_TEXT, type OpenAIMessage, type LintCapability, type ContentPart } from './linter.js'
 
 // 图片占位 URL：事件/日志中只存 blob 引用，发送前由 host 解析为 data URL
 export function blobImageUrl(ref: string, mediaType: string): string {
@@ -216,7 +216,7 @@ export interface RenderedContext {
 
 function isToolImageCarrier(m: OpenAIMessage): boolean {
   if (m.role !== 'user' || !Array.isArray(m.content)) return false
-  return m.content.some((p) => p.type === 'image_url') && m.content.some((p) => p.type === 'text' && p.text === TOOL_IMAGE_NOTE)
+  return m.content.some((p) => p.type === 'image_url') && m.content.some((p) => p.type === 'text' && p.text === TOOL_IMAGE_CARRIER_TEXT)
 }
 
 /** 纯函数投影：每次 LLM 请求前重算。历史 ≠ 上下文。 */
@@ -230,7 +230,10 @@ export function renderContext(events: Event[], opts: RenderOptions): RenderedCon
   const compactions = events.filter((e): e is Extract<Event, { t: 'ctx.compact' }> => e.t === 'ctx.compact')
   const edited = applyCompactions(editedByUser, compactions)
   const keptToolIds = new Set(edited.filter((m) => m.role === 'tool' && m.tool_call_id).map((m) => m.tool_call_id!))
-  const omittedToolIds = new Set([...originalToolIds].filter((id) => !keptToolIds.has(id)))
+  const omittedToolIds = new Set<string>()
+  for (const id of originalToolIds) {
+    if (!keptToolIds.has(id)) { omittedToolIds.add(id); omittedToolIds.add(sanitizeToolCallId(id)) }
+  }
   let msgs: OpenAIMessage[] = [
     { role: 'system', content: opts.systemPrompt, _seq: 0 },
     ...edited,

@@ -403,3 +403,78 @@ describe('协议与流式回归', () => {
     await expect(p).rejects.toThrow()
   })
 })
+
+describe('tool_call id 标准化与流式分片健壮性', () => {
+  const sseServer = (frames: any[]) => Bun.serve({
+    port: 0, hostname: '127.0.0.1',
+    fetch() {
+      const body = frames.map((f) => `data: ${typeof f === 'string' ? f : JSON.stringify(f)}\n\n`).join('') + 'data: [DONE]\n\n'
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+    },
+  })
+
+  test('缺少 index 的并行工具分片：续片归入当前调用、新 id 开新调用，不串参数也不拼错名称', async () => {
+    const srv = sseServer([
+      { choices: [{ index: 0, delta: { tool_calls: [{ id: 'Grep:162', type: 'function', function: { name: 'Grep', arguments: '' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: '{"pattern":"a"}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ id: 'Grep:163', type: 'function', function: { name: 'Grep', arguments: '' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: '{"pattern":"b"}' } }] }, finish_reason: 'tool_calls' }] },
+    ])
+    try {
+      const r = await streamChat({ ...base, baseURL: `http://127.0.0.1:${srv.port}/v1` }, { model: 'm', messages: [], stream: true }, new AbortController().signal, {}, [1])
+      expect(r.message.tool_calls?.length).toBe(2)
+      expect(r.message.tool_calls?.[0].function).toEqual({ name: 'Grep', arguments: '{"pattern":"a"}' })
+      expect(r.message.tool_calls?.[1].function).toEqual({ name: 'Grep', arguments: '{"pattern":"b"}' })
+      expect(r.message.tool_calls?.map((t) => t.id)).toEqual(['Grep_162', 'Grep_163'])
+    } finally { srv.stop(true) }
+  })
+
+  test('复用同一 index=0 推送不同 id 的新工具调用：不覆盖前一个调用 id/参数', async () => {
+    const srv = sseServer([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_a', function: { name: 'Read', arguments: '{"x":1}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_b', function: { name: 'Read', arguments: '{"x":2}' } }] }, finish_reason: 'tool_calls' }] },
+    ])
+    try {
+      const r = await streamChat({ ...base, baseURL: `http://127.0.0.1:${srv.port}/v1` }, { model: 'm', messages: [], stream: true }, new AbortController().signal, {}, [1])
+      expect(r.message.tool_calls?.map((t) => [t.id, t.function.arguments])).toEqual([['call_a', '{"x":1}'], ['call_b', '{"x":2}']])
+    } finally { srv.stop(true) }
+  })
+
+  test('buildRequestBody / buildResponsesBody wire 出口兜底：脏输入也满足安全唯一 ID 与 1:1 配对', () => {
+    const messy: any[] = [
+      { role: 'assistant', content: '', tool_calls: [{ id: 'Grep:162', function: { name: 'Grep', arguments: { pattern: 'x' } } }, { id: 'Grep:162', function: { name: 'Grep', arguments: '' } }] },
+      { role: 'user', content: '打断' },
+      { role: 'tool', tool_call_id: 'Grep:162', content: 'r1' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'Grep:162', function: { name: 'Grep', arguments: '{}' } }], responses_items: [
+        { type: 'reasoning', id: 'rs1' },
+        { type: 'function_call', call_id: 'Grep:162', name: 'Grep', arguments: '{}' },
+        { type: 'function_call', call_id: 'extra_unmatched', name: 'Bash', arguments: '{}' },
+      ] },
+    ]
+    const chat = buildRequestBody(base, messy, undefined, {}, true).messages
+    const seen = new Set<string>()
+    for (let i = 0; i < chat.length; i++) {
+      const m = chat[i]
+      if (m.role === 'assistant' && m.tool_calls?.length) {
+        for (let k = 0; k < m.tool_calls.length; k++) {
+          const id = m.tool_calls[k].id
+          expect(/^[a-zA-Z0-9_-]{1,64}$/.test(id)).toBe(true)
+          expect(seen.has(id)).toBe(false)
+          seen.add(id)
+          expect(chat[i + 1 + k].role).toBe('tool')
+          expect(chat[i + 1 + k].tool_call_id).toBe(id)
+        }
+        i += m.tool_calls.length
+      } else expect(m.role).not.toBe('tool')
+    }
+    expect(chat.find((m: any) => m.tool_calls)?.tool_calls[0].function.arguments).toBe('{"pattern":"x"}')
+
+    const resp = buildRequestBody({ ...base, apiStyle: 'responses' }, messy, undefined, {}, true).input
+    const calls = resp.filter((i: any) => i.type === 'function_call')
+    const outs = resp.filter((i: any) => i.type === 'function_call_output')
+    expect(calls.length).toBe(3)
+    expect(outs.length).toBe(3)
+    expect(new Set(calls.map((c: any) => c.call_id)).size).toBe(3)
+    for (const c of calls) expect(outs.filter((o: any) => o.call_id === c.call_id).length).toBe(1)
+  })
+})
