@@ -5,9 +5,11 @@ import {
   todos, pendingApproval, planModeActive, pendingPlan, toast, clearDelta,
   draftCache, draftAttachmentsCache, livePaintTick,
 } from '../store'
-import { forkSeqBeforeUser, userMessageForTurn } from '../turnActions'
+import { forkSeqBeforeUser } from '../turnActions'
 import { api } from '../api'
-import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession, refreshAgents, refreshRunState } from '../actions'
+import { classifyError, type ErrorAction } from '@aganto/schema'
+import { errorCardPresentation } from '../errorCard'
+import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession, refreshAgents, refreshRunState, openSettings } from '../actions'
 import { fmtBytes, blobImageSrc, sessionTitle, oneLine } from '../utils'
 import { resolveAgentStatus } from '../agentStatus'
 import { exportSessionById } from '../sessionExport'
@@ -292,18 +294,24 @@ async function undoLastRun() {
   } catch (e: any) { toast('撤销失败：' + e.message, true) }
 }
 
-// ---------- 重试（以失败回合自己的用户消息为界，而不是全 session 最后一条用户文本）----------
-async function retryTurn(turn: AssistantTurnType) {
-  if (!store.sessionId) return
-  const msg = userMessageForTurn(store.events, { runId: turn.runId, lastSeq: turn.lastSeq })
-  if (!msg || (!msg.text && !msg.attachments.length)) { toast('找不到该回合对应的用户消息', true); return }
+// ---------- 错误卡片恢复：继续/重试均走无损 resume 接口（不重发原 prompt，不覆盖上下文） ----------
+const errorBusy = ref(false)
+async function onTurnErrorAction(_turn: AssistantTurnType, action: ErrorAction) {
+  if (!store.sessionId || errorBusy.value) return
+  if (action === 'settings') { openSettings('providers'); return }
+  if (action === 'none') return
+  if (store.run?.status === 'running') { toast('当前已有任务正在运行', true); return }
+  const sid = store.sessionId
+  errorBusy.value = true
   try {
-    await api.run({
-      sessionId: store.sessionId, text: msg.text, mode: 'queue',
-      ...(msg.attachments.length ? { attachments: msg.attachments } : {}),
-    })
-    toast('已重新发送该回合的消息')
-  } catch (e: any) { toast('重发失败：' + e.message, true) }
+    if (action === 'compact') {
+      try { await api.compact(sid) }
+      catch (e: any) { toast('压缩上下文失败：' + (e?.message || e), true); return }
+    }
+    store.queueHold = false
+    await api.continueSession(sid)
+  } catch (e: any) { toast('继续失败：' + (e?.message || e), true) }
+  finally { errorBusy.value = false }
 }
 
 // ---------- dock 待办 / 子代理 / 后台任务面板 ----------
@@ -524,7 +532,7 @@ watch(() => store.run?.status, (n, o) => {
     if (n === 'idle') {
       void loadJobs()
       const last = [...store.events].reverse().find((e: any) => e.t === 'run.finished')
-      if (last?.payload?.stopReason === 'error') notify('Aganto 任务出错', last.payload.error || '运行失败')
+      if (last?.payload?.stopReason === 'error') notify('Aganto 任务出错', errorCardPresentation(classifyError(last.payload.error || ''), { hadProgress: true }).title)
       else if (last?.payload?.finalText) notify('Aganto 任务完成', last.payload.finalText)
     }
   }
@@ -710,7 +718,7 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <div v-for="item in visibleTimeline" :key="store.sessionId + ':' + item.key" class="tl-item-wrap" :data-item-key="item.key" :class="{ 'find-flash': flashKey === item.key }">
+            <div v-for="(item, idx) in visibleTimeline" :key="store.sessionId + ':' + item.key" class="tl-item-wrap" :data-item-key="item.key" :class="{ 'find-flash': flashKey === item.key }">
               <div v-if="item.kind === 'user'" class="u-turn">
                 <div class="u-bub">
                   <div v-if="item.attachments.length || item.contextRefs?.length" class="u-atts">
@@ -744,7 +752,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" :reveal="item.key === currentHitKey && findOpen" @fork="fork" @retry="retryTurn(item as AssistantTurnType)" @undo="undoRun" />
+              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" :reveal="item.key === currentHitKey && findOpen" :continued="idx < visibleTimeline.length - 1" :busy="errorBusy" @fork="fork" @error-action="(act: ErrorAction) => onTurnErrorAction(item as AssistantTurnType, act)" @undo="undoRun" />
 
               <BlockList
                 v-else-if="item.kind === 'cue'"

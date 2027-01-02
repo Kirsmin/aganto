@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { pendingApproval, pendingApprovals, approvalReviewFailures, store, toast } from '../../store'
 import { api } from '../../api'
 import { translateGateReason } from '../../utils'
+import { classifyError } from '@aganto/schema'
 import { previewRows, argSummary, gitKeyFlags, toolLabel, toolIcon, type DiffRow } from '../../toolsMeta'
 import { ACTIVATABLE_SELECTOR, approvalKeyAction, isApplePlatform, type ApprovalKeyAction } from '../../approvalKeys'
 import { isDialogOpen } from '../../dialogStack'
@@ -23,6 +24,20 @@ const queueTotal = computed(() => pendingApprovals.value.length)
 const reviewFailure = computed<string>(() => {
   const id = pendingApproval.value?.approvalId
   return (id && approvalReviewFailures.value.get(id)) || ''
+})
+const reviewFailureText = computed(() => {
+  const raw = reviewFailure.value
+  if (!raw) return ''
+  const info = classifyError(raw)
+  switch (info.kind) {
+    case 'quota-window': return '审核模型用量额度已用完，无法自动审核，请人工确认本次操作'
+    case 'rate-limit': return '审核模型触发限流，无法自动审核，请人工确认本次操作'
+    case 'auth': return '审核模型密钥或权限异常，请人工确认本次操作'
+    case 'network':
+    case 'timeout':
+    case 'server': return '审核模型暂时不可用（网络或服务异常），请人工确认本次操作'
+    default: return `审核模型未完成审核（${info.detail.slice(0, 80)}），请人工确认本次操作`
+  }
 })
 
 const title = computed(() => {
@@ -117,11 +132,11 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey, true) })
     </div>
 
     <div v-if="!minimized" class="ab">
-      <div v-if="reviewFailure" class="appr-review-failed" role="alert">
+      <div v-if="reviewFailure" class="appr-review-failed" role="alert" :title="reviewFailure">
         <Icon name="alert-triangle" size="sm" class="arf-ic" />
         <span class="arf-main">
           <span class="arf-title">审核失败</span>
-          <span class="arf-sub">请人工确认（{{ reviewFailure }}）</span>
+          <span class="arf-sub">{{ reviewFailureText }}</span>
         </span>
       </div>
       <div v-if="reasons.length" class="appr-reasons">
@@ -188,8 +203,8 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey, true) })
   display: flex; flex-direction: column; margin: 0 0 var(--space-2);
   background: var(--color-surface-raised);
   border: var(--p-hairline) solid var(--color-line); border-radius: var(--radius-2xl);
-  box-shadow: var(--shadow-input); max-height: min(460px, 54vh);
-  overflow: hidden auto; container-type: inline-size;
+  box-shadow: var(--shadow-input); max-height: min(560px, 62dvh);
+  overflow: hidden; container-type: inline-size;
   animation: card-in var(--duration-base) var(--ease-out);
 }
 .ah { display: flex; align-items: center; gap: var(--space-1-5); padding: var(--space-4) var(--space-4) 0; flex: none; }
@@ -201,7 +216,8 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey, true) })
 .apeek { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-faint); font-size: var(--text-xs); font-family: var(--font-mono); margin-left: var(--space-2); }
 .amin { margin-left: auto; }
 
-.ab { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: var(--space-2) var(--space-4) 0; gap: var(--space-2); }
+.ab { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: var(--space-2) var(--space-4) 0; gap: var(--space-2); }
+.ab > * { flex-shrink: 0; }
 .appr-review-failed {
   display: flex; align-items: flex-start; gap: var(--space-2);
   padding: 8px 10px; border-radius: var(--radius-md);
@@ -233,7 +249,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey, true) })
 .git-flags { display: flex; flex-wrap: wrap; gap: 4px; }
 .git-flag { padding: 1px 6px; border-radius: var(--radius-sm); background: var(--color-fill-1); color: var(--color-text-muted); font-size: var(--text-2xs); }
 
-.af { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); margin-top: 10px; padding: 0 var(--space-4) var(--space-4); flex: none; }
+.af { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); margin-top: 10px; padding: 0 var(--space-4) var(--space-4); flex: none; background: var(--color-surface-raised); }
 .appr-fb-input { width: 100%; height: 28px; font-size: var(--text-xs); }
 .appr-fb-input:focus { border-color: var(--color-line-strong); box-shadow: none; }
 .abtns { display: flex; justify-content: flex-end; gap: var(--space-2); width: 100%; flex-wrap: wrap; }
