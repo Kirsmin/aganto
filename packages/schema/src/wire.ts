@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { Event, QueueItem, UserAttachment, PlanItem } from './events.js'
 import { ThinkingLevel, PermissionMode, ReviewMode } from './config.js'
+import { ApprovalInsightSchema } from './errors.js'
 
 // ---------- WebSocket 协议 ----------
 // client → server
@@ -21,6 +22,7 @@ export const PendingApprovalWire = z.object({
   reasons: z.array(z.string()),
   items: z.array(PlanItem),
   seq: z.number(),
+  insight: ApprovalInsightSchema.optional(),
 })
 export type PendingApprovalWire = z.infer<typeof PendingApprovalWire>
 

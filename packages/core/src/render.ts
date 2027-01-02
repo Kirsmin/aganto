@@ -219,6 +219,24 @@ function isToolImageCarrier(m: OpenAIMessage): boolean {
   return m.content.some((p) => p.type === 'image_url') && m.content.some((p) => p.type === 'text' && p.text === TOOL_IMAGE_CARRIER_TEXT)
 }
 
+/** 是否真实用户任务指令（排除 system-reminder 注入、压缩摘要、预算省略说明、工具图片载体） */
+export function isPrimaryUserMessage(m: { role?: string; content?: unknown }): boolean {
+  if (m.role !== 'user') return false
+  if (isToolImageCarrier(m as OpenAIMessage)) return false
+  const c = m.content
+  if (typeof c === 'string') {
+    const s = c.trimStart()
+    if (s.startsWith('<system-reminder>') || s.startsWith('[上下文摘要') || s.startsWith('[context-budget]')) return false
+  }
+  return true
+}
+
+/** 最后一条真实用户任务指令的下标（找不到返回 -1） */
+export function lastPrimaryUserIndex(msgs: ReadonlyArray<{ role?: string; content?: unknown }>): number {
+  for (let i = msgs.length - 1; i >= 1; i--) if (isPrimaryUserMessage(msgs[i])) return i
+  return -1
+}
+
 /** 纯函数投影：每次 LLM 请求前重算。历史 ≠ 上下文。 */
 export function renderContext(events: Event[], opts: RenderOptions): RenderedContext {
   const expandAvailable = Object.prototype.hasOwnProperty.call(opts.toolVersions, 'expand')
@@ -253,7 +271,7 @@ export function renderContext(events: Event[], opts: RenderOptions): RenderedCon
     }
     let lastUserGroup = -1
     for (let g = 0; g < groups.length; g++) {
-      if (groups[g].some((idx) => msgs[idx].role === 'user' && !isToolImageCarrier(msgs[idx]))) lastUserGroup = g
+      if (groups[g].some((idx) => isPrimaryUserMessage(msgs[idx]))) lastUserGroup = g
     }
     const boundary = lastUserGroup >= 0 ? lastUserGroup : groups.length
     const hasTool = (g: number[]) => g.some((idx) => msgs[idx].role === 'tool')

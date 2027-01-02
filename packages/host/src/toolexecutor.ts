@@ -494,7 +494,9 @@ export class ToolExecutor {
     host.commit([{ t: 'approval.requested', ...base, payload: { approvalId, planId, reasons, callIds: [it.callId], kind: 'sudo' } }])
     active.status = 'waiting-approval'
     host.broadcastRun(sessionId, runId, 'waiting-approval')
-    const d = await host.waitApproval(sessionId, approvalId, [it], reasons, active, { kind: 'sudo' })
+    const waitP = host.waitApproval(sessionId, approvalId, [it], reasons, active, { kind: 'sudo' })
+    host.requestSudoInsight(sessionId, approvalId, { command: String(it.argv?.command ?? ''), active })
+    const d = await waitP
 
     if (active.soft || active.abort.signal.aborted) {
       this.synthesizeAborted(sessionId, runId, remaining, active.soft ? '软中断：未执行' : '中断：未执行')

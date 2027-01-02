@@ -7,10 +7,10 @@ import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   NewEvent, JournalEntry, SessionHeader, SessionWorktree, QueueItem, PlanItem,
   PermissionMode, WsServer, WorkProfile, DEFAULT_PROFILE, EventSchemas, newId, isUntitledSessionName, resolveProviderModel, type ProviderProfile,
-  type Event, type UserAttachment, type QuestionItem, type ThinkingLevel, type PendingApprovalWire,
+  type Event, type UserAttachment, type QuestionItem, type ThinkingLevel, type PendingApprovalWire, type ApprovalInsight,
 } from '@aganto/schema'
 import { Store, type JobRecord } from '@aganto/store'
-import { Folder, emptyProjection, seedEvents, renderContext, type SessionProjection } from '@aganto/core'
+import { Folder, emptyProjection, seedEvents, renderContext, lastPrimaryUserIndex, type SessionProjection } from '@aganto/core'
 import {
   createBuiltinTools, decodeTextBytes, verifySudoPassword, resolveSudoBinary, probeSystemdRun, stopSystemdUnit,
   type ToolDef, type ToolContext, type FileOpMeta,
@@ -28,6 +28,7 @@ import { TitleGenerator } from './title.js'
 import { killOrphanJobProcess } from './jobs.js'
 import { createWorktree, removeWorktree } from './worktree.js'
 import { summarizeMessages } from './compact.js'
+import { buildSudoInsightPrompt, parseSudoInsight, pickInsightProviders, requestSudoInsightText } from './sudo-insight.js'
 import { hookMatches, parsePreHookDecision, runHook } from './hooks.js'
 import { McpManager } from './mcp.js'
 import type { CachedStamp } from './wssnapshot.js'
@@ -124,6 +125,7 @@ export interface HostOptions {
   interactive?: boolean // 缺省 true；无头 CLI 传 false，禁用需要用户界面点击的交互工具
   sudoBinary?: string // 可信 sudo 绝对路径覆盖（测试注入用）
   sudoVerifier?: (password: string) => Promise<boolean> // 测试注入密码校验器；默认调用真实 sudo -v
+  sudoInsight?: (provider: ProviderProfile, prompt: string, signal?: AbortSignal) => Promise<string>
 }
 
 export class Host {
@@ -149,6 +151,9 @@ export class Host {
   sudoVerifierFn: ((password: string) => Promise<boolean>) | null
   sessionApprovalRules = new Map<string, MemoryRule[]>()
   reviewerFn: (providerId: string, prompt: string) => Promise<string>
+  sudoInsightRunner: (provider: ProviderProfile, prompt: string, signal?: AbortSignal) => Promise<string> = requestSudoInsightText
+  private sudoInsightCache = new Map<string, ApprovalInsight>()
+  private sudoInsightInFlight = new Set<string>()
   fsService: ReturnType<typeof makeFsService>
   runLoop: RunLoop
   toolExecutor: ToolExecutor
@@ -161,6 +166,7 @@ export class Host {
     this.interactive = opts.interactive !== false
     this.sudoBinary = opts.sudoBinary || resolveSudoBinary()
     this.sudoVerifierFn = opts.sudoVerifier ?? null
+    if (opts.sudoInsight) this.sudoInsightRunner = opts.sudoInsight
     this.store = new Store(opts.dataDir)
     this.config = new Config(this.store)
     this.retryDelays = opts.retryDelays ?? [2000, 5000, 15000, 30000, 60000]
@@ -377,6 +383,7 @@ export class Host {
           sessionLabel: name, kind: pa.kind ?? 'tool',
           ...(pa.targetMode ? { targetMode: pa.targetMode } : {}),
           reasons: pa.reasons, items: pa.items, seq: pa.seq,
+          ...(pa.insight ? { insight: pa.insight } : {}),
         })
       }
     }
@@ -970,8 +977,98 @@ export class Host {
   decideApproval(approvalId: string, decision: 'approve' | 'reject', modifiedPlan?: PlanItem[], remember = false, by: ApprovalDecisionInternal['by'] = 'user', feedback?: string, opts?: Parameters<ApprovalGate['decideApproval']>[6]): { ok: boolean; error?: string } {
     return this.approvalGate.decideApproval(approvalId, decision, modifiedPlan, remember, by, feedback, opts)
   }
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[]; resume?: boolean } = {}): string {
     return this.runLoop.startRun(sessionId, text, opts)
+  }
+
+  /** 无损续跑：不追加新用户消息，直接基于已有上下文继续主循环（避免重发原任务提示导致重做或触发历史折叠） */
+  continueSession(sessionId: string): { ok: true; runId: string } {
+    const s = this.store.getSession(sessionId)
+    if (!s) throw new Error('未知 session')
+    if (s.retiredAt) throw new Error('会话已归档，请先恢复会话')
+    const rt = this.runtime(sessionId)
+    if (rt.activeRun) throw new Error('会话正在运行，请稍候')
+    const hasMsg = this.store.sessionEvents(sessionId).some((e) => e.t === 'user.msg' || e.t === 'llm.response' || e.t === 'tool.finished')
+    if (!hasMsg) throw new Error('当前会话还没有可继续的对话上下文')
+    rt.queueHold = false
+    const runId = this.startRun(sessionId, '', { resume: true })
+    return { ok: true, runId }
+  }
+
+  /** sudo 命令意图/风险异步解读：优先审核模型，未配置则当前会话模型；失败自动回退当前模型。不阻塞弹窗与密码输入。 */
+  requestSudoInsight(sessionId: string, approvalId: string, opts: { command?: string; active?: ActiveRun | null; force?: boolean } = {}): void {
+    if (this.sudoInsightInFlight.has(approvalId)) return
+    const item = this.projection(sessionId).pendingApprovals.find((a) => a.approvalId === approvalId)
+    const command = String(opts.command ?? (item?.items?.[0] as any)?.argv?.command ?? '').trim()
+    if (!command) return
+    const rt = this.runtime(sessionId)
+    const projectId = rt.header.projectId
+    let runId: string | null = opts.active?.runId ?? null
+    const allEv = this.store.sessionEvents(sessionId)
+    if (!runId) {
+      for (let i = allEv.length - 1; i >= 0; i--) {
+        const e = allEv[i]
+        if (e.t === 'approval.requested' && (e.payload as any).approvalId === approvalId) { runId = e.runId; break }
+      }
+    }
+    const emitInsight = (insight: ApprovalInsight) => {
+      if (this.closed) return
+      if (!this.projection(sessionId).pendingApprovals.some((a) => a.approvalId === approvalId)) return
+      this.commit([{ t: 'approval.explained', projectId, sessionId, runId, payload: { approvalId, insight } }])
+      this.broadcastPendingApprovals()
+    }
+
+    let reviewerProv: ProviderProfile | null = null
+    const reviewerPid = this.config.settings.approval.reviewerProviderId || ''
+    if (reviewerPid) { try { reviewerProv = this.config.resolveModelProvider(reviewerPid) } catch { reviewerProv = null } }
+    const sessionProv = opts.active?.provider ?? this.resolveSessionProvider(sessionId)
+    const candidates = pickInsightProviders(reviewerProv, sessionProv)
+    if (!candidates.length) {
+      emitInsight({ intent: '', riskLevel: 'low', error: '未配置可用模型' })
+      return
+    }
+    const cacheKey = `${candidates.map((c) => `${c.provider.id}:${c.provider.model}`).join('|')}::${rt.header.cwd}::${command}`
+    if (!opts.force && this.sudoInsightCache.has(cacheKey)) {
+      emitInsight({ ...this.sudoInsightCache.get(cacheKey)! })
+      return
+    }
+    this.sudoInsightInFlight.add(approvalId)
+    let userGoal = ''
+    for (let i = allEv.length - 1; i >= 0; i--) {
+      const e = allEv[i]
+      if (e.t === 'user.msg' && (e.payload as any).source === 'user' && String((e.payload as any).text || '').trim()) { userGoal = String((e.payload as any).text); break }
+    }
+    const prompt = buildSudoInsightPrompt({ command, cwd: rt.header.cwd, permission: this.sessionPermission(sessionId), userGoal })
+    void (async () => {
+      let lastErr = ''
+      try {
+        for (const c of candidates) {
+          if (this.closed || opts.active?.abort.signal.aborted) return
+          try {
+            const rawText = await this.sudoInsightRunner(c.provider, prompt, opts.active?.abort.signal)
+            const parsed = parseSudoInsight(rawText)
+            const insight: ApprovalInsight = {
+              intent: parsed.intent,
+              riskLevel: parsed.riskLevel,
+              ...(parsed.risk ? { risk: parsed.risk } : {}),
+              model: c.provider.model,
+              via: c.via,
+            }
+            if (this.sudoInsightCache.size >= 200) this.sudoInsightCache.delete(this.sudoInsightCache.keys().next().value!)
+            this.sudoInsightCache.set(cacheKey, insight)
+            emitInsight(insight)
+            return
+          } catch (e: any) {
+            if (opts.active?.abort.signal.aborted || (e?.name === 'AbortError' && opts.active?.abort.signal.aborted)) return
+            lastErr = String(e?.message ?? e).slice(0, 160)
+          }
+        }
+        if (this.closed || opts.active?.abort.signal.aborted) return
+        emitInsight({ intent: '', riskLevel: 'low', error: lastErr || '分析请求失败' })
+      } finally {
+        this.sudoInsightInFlight.delete(approvalId)
+      }
+    })()
   }
 
   /** 更新会话标题/名称并广播（自动生成标题使用；保留用户手动改名的空间） */
@@ -1376,11 +1473,8 @@ export class Host {
       })
       msgs = rendered.anchored as any[]
     }
-    // 保留最新用户请求（及其之后的工具/助手消息），压缩之前的历史
-    let lastUserIdx = -1
-    for (let i = msgs.length - 1; i >= 1; i--) {
-      if (msgs[i].role === 'user') { lastUserIdx = i; break }
-    }
+    // 保留最新真实用户请求（及其之后的工具/助手消息），压缩之前的历史
+    const lastUserIdx = lastPrimaryUserIndex(msgs)
     let old = lastUserIdx > 1 ? msgs.slice(1, lastUserIdx) : msgs.slice(1, Math.max(1, msgs.length - 1))
     old = old.filter((m: any) => typeof m?._seq === 'number' && m._seq > 0)
     if (!old.length) throw new Error('没有可压缩的早期历史')

@@ -1,4 +1,4 @@
-import { resolveProviderModel, type ProviderProfile, type Usage } from '@aganto/schema'
+import { resolveProviderModel, classifyError, type ProviderProfile, type Usage } from '@aganto/schema'
 import { legalizeToolCalls, sanitizeToolCallId, TOOL_CALL_ID_MAX_LEN } from '@aganto/core'
 
 /** 规范化 message.tool_calls（安全唯一 id、字符串 arguments）并同步 responses_items 中的 function_call.call_id */
@@ -747,13 +747,15 @@ export async function streamChat(
       lastErr = err
       if (signal.aborted || err?.name === 'AbortError') throw err
       const status = err?.status
-      const retryable = !err?.permanent && (status === undefined || status === 408 || status === 409 || status === 425 || status === 429 || status >= 500)
-      if (!retryable || attempt === retryDelays.length) throw err
-      // 尊重 Retry-After（秒或 HTTP 日期）
-      let delay = retryDelays[attempt]
+      const info = classifyError({ status, code: err?.code, message: String(err?.message ?? err), retryAfterMs: err?.retryAfterMs })
+      let retryable = !err?.permanent && (status === undefined || status === 408 || status === 409 || status === 425 || status === 429 || (typeof status === 'number' && status >= 500))
       const raMs = typeof err?.retryAfterMs === 'number'
         ? err.retryAfterMs
         : typeof err?.retryAfter === 'number' && err.retryAfter > 0 ? err.retryAfter * 1000 : undefined
+      if (info.kind === 'quota-window' || info.kind === 'quota-billing') retryable = raMs !== undefined && raMs > 0 && raMs <= 60_000
+      if (!retryable || attempt === retryDelays.length) throw err
+      // 尊重 Retry-After（秒或 HTTP 日期）
+      let delay = retryDelays[attempt]
       if (raMs !== undefined && raMs > 0) delay = Math.max(delay, Math.min(raMs, 120_000))
       // jitter ±20%，避免惊群
       delay = Math.round(delay * (0.8 + Math.random() * 0.4))
