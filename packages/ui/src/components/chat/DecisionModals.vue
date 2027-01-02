@@ -3,10 +3,12 @@ import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { store } from '../../store'
 import { api } from '../../api'
 import { PERMISSION_OPTIONS, translateGateReason } from '../../utils'
+import { extractSudoCommands, type ApprovalInsight } from '@aganto/schema'
 import { selectGlobalModalApprovals } from '../../approvals'
 import { refreshPendingApprovals } from '../../actions'
 import type { PermissionMode } from '@aganto/schema'
 import Dialog from '../ui/Dialog.vue'
+import Spinner from '../ui/Spinner.vue'
 
 const busy = ref(false)
 const password = ref('')
@@ -36,6 +38,47 @@ const sudoCommand = computed(() => {
   const it = current.value?.items?.[0]
   return String(it?.argv?.command ?? '')
 })
+const rootCommands = computed(() => current.value?.kind === 'sudo' ? extractSudoCommands(sudoCommand.value) : [])
+const commandCwd = computed(() => String(current.value?.items?.[0]?.argv?.cwd || ''))
+
+const insight = computed<ApprovalInsight | null>(() => current.value?.kind === 'sudo' ? current.value?.insight || null : null)
+const insightTimedOut = ref(false)
+const retryingInsight = ref(false)
+let insightTimer: ReturnType<typeof setTimeout> | null = null
+function clearInsightTimer() { if (insightTimer) { clearTimeout(insightTimer); insightTimer = null } }
+function armInsightTimer() {
+  clearInsightTimer()
+  if (current.value?.kind !== 'sudo') return
+  insightTimer = setTimeout(() => { insightTimedOut.value = true }, 22_000)
+}
+
+const insightState = computed<'loading' | 'ok' | 'error'>(() => {
+  const ins = insight.value
+  if (ins && !ins.error && ins.intent) return 'ok'
+  if (insightTimedOut.value || (ins && ins.error)) return 'error'
+  return 'loading'
+})
+const riskColorLevel = computed<'high' | 'medium' | null>(() => {
+  const ins = insight.value
+  if (!ins || ins.error || !ins.intent) return null
+  if (ins.riskLevel === 'high') return 'high'
+  if (ins.riskLevel === 'medium') return 'medium'
+  return null
+})
+const hasSeparateRisk = computed(() => !!(insight.value?.risk && insight.value?.riskLevel !== 'low'))
+const sudoApproveClass = computed(() => riskColorLevel.value === 'high' ? 'pri danger' : riskColorLevel.value === 'medium' ? 'pri warn' : 'pri')
+
+async function retryInsight() {
+  const c = current.value
+  if (!c || c.kind !== 'sudo' || retryingInsight.value) return
+  retryingInsight.value = true
+  insightTimedOut.value = false
+  try {
+    await api.retrySudoInsight(c.sessionId, c.approvalId)
+    armInsightTimer()
+  } catch { insightTimedOut.value = true }
+  finally { retryingInsight.value = false }
+}
 
 function summaryOf(it: any): string {
   if (!it) return ''
@@ -50,12 +93,22 @@ watch(() => current.value?.approvalId, () => {
   password.value = ''
   feedback.value = ''
   errorText.value = ''
+  retryingInsight.value = false
+  insightTimedOut.value = false
+  clearInsightTimer()
   const tm = current.value?.targetMode
   targetMode.value = tm && PERMISSION_OPTIONS.some((o) => o.id === tm) ? tm : 'managed'
-  if (current.value?.kind === 'sudo') nextTick(() => passwordInput.value?.focus())
+  if (current.value?.kind === 'sudo') {
+    if (!insight.value) armInsightTimer()
+    nextTick(() => passwordInput.value?.focus())
+  }
 }, { immediate: true })
 
-onBeforeUnmount(() => { password.value = '' })
+watch(() => current.value?.insight, (v) => {
+  if (v) { insightTimedOut.value = false; clearInsightTimer() }
+})
+
+onBeforeUnmount(() => { password.value = ''; clearInsightTimer() })
 
 function removeLocal(id: string) {
   store.globalApprovals = store.globalApprovals.filter((x) => x.approvalId !== id)
@@ -132,6 +185,7 @@ async function approveTool() {
   <Dialog
     v-if="current"
     size="md"
+    :width="current.kind === 'sudo' ? 'min(780px, 100%)' : undefined"
     :title="titleText"
     :close-on-esc="false"
     :close-on-overlay="false"
@@ -145,7 +199,30 @@ async function approveTool() {
       </div>
 
       <template v-if="current.kind === 'sudo'">
-        <pre class="dm-cmd mono">{{ sudoCommand }}</pre>
+        <div v-if="rootCommands.length" class="sudo-roots">
+          <div class="sudo-label">将以 root 权限执行的命令</div>
+          <div class="sudo-root-box">
+            <code v-for="(rc, i) in rootCommands" :key="i" class="sudo-root-line mono">{{ rc }}</code>
+          </div>
+        </div>
+
+        <div class="sudo-insight" :data-state="insightState">
+          <div v-if="insightState === 'loading'" class="si-loading">
+            <Spinner size="xs" /><span>正在分析命令意图…</span>
+          </div>
+          <template v-else-if="insightState === 'ok' && insight">
+            <div class="si-intent" :class="!hasSeparateRisk && riskColorLevel ? 'rk-' + riskColorLevel : ''">{{ insight.intent }}</div>
+            <div v-if="hasSeparateRisk" class="si-risk" :class="riskColorLevel ? 'rk-' + riskColorLevel : ''">{{ insight.risk }}</div>
+          </template>
+          <div v-else class="si-fail-row">
+            <span class="si-fail-text">{{ insight?.error || '意图分析暂不可用' }}</span>
+            <button class="btn xs outline" type="button" data-action="sudo-insight-retry" :disabled="retryingInsight" @click="retryInsight">重新分析</button>
+          </div>
+        </div>
+
+        <div class="sudo-label">完整命令</div>
+        <pre class="dm-cmd sudo-dm-cmd mono">{{ sudoCommand }}</pre>
+        <div v-if="commandCwd" class="dm-cwd mono">工作目录：{{ commandCwd }}</div>
         <input
           ref="passwordInput"
           v-model="password"
@@ -201,7 +278,7 @@ async function approveTool() {
       <template v-if="current.kind === 'sudo'">
         <button class="btn sec" type="button" data-action="sudo-reject" :disabled="busy" @click="rejectCurrent">拒绝</button>
         <span class="sp"></span>
-        <button class="btn pri" type="button" data-action="sudo-approve" :disabled="busy || !password" @click="submitSudo">{{ busy ? '验证中…' : '授权并执行' }}</button>
+        <button class="btn" :class="sudoApproveClass" type="button" data-action="sudo-approve" :data-risk="riskColorLevel || 'low'" :disabled="busy || !password" @click="submitSudo">{{ busy ? '验证中…' : '授权并执行' }}</button>
       </template>
       <template v-else-if="current.kind === 'escalate'">
         <button class="btn sec" type="button" data-action="escalate-reject" :disabled="busy" @click="rejectCurrent">拒绝</button>
@@ -239,4 +316,19 @@ async function approveTool() {
 .dm-item-tool { flex: none; font-weight: var(--weight-medium); }
 .dm-item-sum { min-width: 0; overflow-wrap: anywhere; color: var(--color-text-muted); }
 .dm-error { font-size: var(--text-xs); color: var(--color-danger); overflow-wrap: anywhere; }
+.sudo-label { font-size: var(--text-xs); font-weight: var(--weight-medium); color: var(--color-text-muted); }
+.sudo-roots { display: flex; flex-direction: column; gap: 6px; }
+.sudo-root-box { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow: auto; padding: 10px 12px; border-radius: var(--radius-md); background: var(--color-surface); border: var(--p-hairline) solid var(--color-line); }
+.sudo-root-line { display: block; font-size: var(--code-font-size); line-height: 1.55; color: var(--color-text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.sudo-dm-cmd { max-height: 300px; }
+.dm-cwd { font-size: var(--text-xs); color: var(--color-text-faint); overflow-wrap: anywhere; }
+.sudo-insight { display: flex; flex-direction: column; gap: 4px; padding: 2px 0; min-height: 20px; }
+.si-loading { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--color-text-faint); }
+.si-intent { font-size: var(--text-sm); line-height: 1.55; color: var(--color-text); overflow-wrap: anywhere; }
+.si-risk { font-size: var(--text-xs); line-height: 1.55; color: var(--color-text-muted); overflow-wrap: anywhere; }
+.rk-high { color: var(--color-danger); font-weight: var(--weight-medium); }
+.rk-medium { color: var(--color-warning); font-weight: var(--weight-medium); }
+html[data-color-scheme="dark"] .rk-medium { color: #e5b03b; }
+.si-fail-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.si-fail-text { font-size: var(--text-xs); color: var(--color-text-faint); }
 </style>
