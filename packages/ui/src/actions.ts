@@ -70,6 +70,7 @@ function clearSessionState() {
   store.serverTodosSeq = 0
   store.ctxTokens = 0
   store.ctxWindow = 0
+  store.ctxBudgetTokens = 0
   store.agentUsage = {}
   store.agentUsageSeq = {}
   store.agentCtx = {}
@@ -538,13 +539,14 @@ export async function refreshPendingApprovals() {
 }
 
 export async function refreshContextEstimate() {
-  if (!store.sessionId) { store.ctxTokens = 0; store.ctxWindow = 0; return }
+  if (!store.sessionId) { store.ctxTokens = 0; store.ctxWindow = 0; store.ctxBudgetTokens = 0; return }
   const sid = store.sessionId
   try {
     const r = await api.contextEstimate(sid)
     if (store.sessionId === sid) {
       store.ctxTokens = r?.estimateTokens || 0
       store.ctxWindow = r?.contextWindow || 0
+      store.ctxBudgetTokens = r.budgetTokens || 0
     }
   } catch { /* 估算失败不影响主流程 */ }
 }

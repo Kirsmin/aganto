@@ -708,7 +708,7 @@ onUnmounted(() => {
         <button class="icon-btn xs find-close-btn" type="button" title="关闭查找（Esc）" @click="closeFind"><Icon name="close" size="sm" /></button>
       </div>
 
-      <div class="chat-body">
+      <div class="chat-body" :class="{ 'wi-pinned': busy }">
         <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll" @click="onScrollAreaClick" @mouseup="onSelectMouseUp">
           <div class="content-wrap">
             <div v-if="hiddenRowCount > 0 || store.hasMore" class="top-sentinel">
@@ -770,9 +770,6 @@ onUnmounted(() => {
               <LiveDelta variant="standalone" />
             </div>
 
-            <!-- 全窗口唯一一个「正在工作」指示器（回合内不再重复渲染） -->
-            <WorkingIndicator />
-
             <div v-if="store.queueHold && !running" class="q-stack">
               <div class="q-head q-hold">
                 <Icon name="pause" size="sm" />
@@ -823,6 +820,8 @@ onUnmounted(() => {
             <Icon name="arrow-down" size="sm" /><span>回到底部</span>
           </button>
         </Transition>
+
+        <WorkingIndicator />
       </div>
 
       <button
@@ -1109,6 +1108,7 @@ onUnmounted(() => {
 }
 .jp-enter-active, .jp-leave-active { transition: opacity var(--duration-base), transform var(--duration-base); }
 .jp-enter-from, .jp-leave-to { opacity: 0; transform: translateX(-50%) translateY(8px); }
+.chat-body.wi-pinned .jump-pill { bottom: 38px; }
 
 /* dock */
 .dock { flex: none; position: relative; padding: 0 var(--space-4) var(--space-3); background: transparent; }

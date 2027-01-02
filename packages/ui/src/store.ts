@@ -8,6 +8,7 @@ import { resolveAgentStatus } from './agentStatus'
 import { deriveTodos } from './todoSummary'
 import type { ToolPair } from './toolsMeta'
 import { applyToolSlotDelta, type LiveToolSlot } from './toolStream'
+import { tokenMeter } from './statusBar'
 import type { ModelSelection } from './modelOptions'
 import type {
   Project, Settings, ProviderProfile, WorkProfile, DeviceInfo,
@@ -72,6 +73,7 @@ export const store = reactive({
   projectUsage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, byModel: [] as any[] },
   ctxTokens: 0,
   ctxWindow: 0,
+  ctxBudgetTokens: 0,
   usageBase: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 } as UsageSum,
   usageSeq: 0,
   // 子代理用量/上下文：sessionState 基线 + WS llm.response 增量；ctx 来自 context/estimate
@@ -161,6 +163,7 @@ export function clearDelta() {
 
 export function applyDelta(d: { kind: string; callId?: string; text: string; toolIndex?: number; toolName?: string }) {
   store.delta.active = true
+  if (d.kind === 'text' || d.kind === 'reasoning') tokenMeter.record(d.text)
   if (d.kind === 'text') store.delta.text += d.text
   else if (d.kind === 'reasoning') store.delta.reasoning += d.text
   else if (d.kind === 'tool-args') {

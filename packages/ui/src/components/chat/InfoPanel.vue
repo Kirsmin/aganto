@@ -13,6 +13,7 @@ import { providerModels } from '@aganto/schema'
 import { copyTextSafe } from '../../clipboard'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
+import ContextUsageTip from '../ui/ContextUsageTip.vue'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import Dialog from '../ui/Dialog.vue'
 import FolderPicker from '../FolderPicker.vue'
@@ -57,10 +58,8 @@ async function applyCwd(paths: string[]) {
   finally { cwdBusy.value = false }
 }
 const ctxPctText = computed(() => ctxPct.value.toFixed(1) + '%')
-const cachePctText = computed(() => {
-  if (!sessionUsage.value.inputTokens) return '0%'
-  return ((sessionUsage.value.cacheHitTokens / sessionUsage.value.inputTokens) * 100).toFixed(1) + '%'
-})
+const ctxThresholdPct = computed(() => (ctxWindow.value > 0 && store.ctxBudgetTokens > 0) ? Math.min(100, store.ctxBudgetTokens / ctxWindow.value * 100) : undefined)
+
 
 const profileName = computed(() => prof.value?.name || store.session?.profileId || '—')
 const curModelDisplayText = computed(() => curModelSel.value?.model || '—')
@@ -88,8 +87,6 @@ const subagents = computed(() => {
 })
 const subagentsWithUsage = computed(() => subagents.value.filter(a => a.usage))
 const totalUsage = computed(() => sumUsage([sessionUsage.value, ...subagentsWithUsage.value.map(a => a.usage)]))
-// 有 Todo 或子代理时用量改为单行紧凑格式
-const compactUsage = computed(() => todos.value.length > 0 || subagents.value.length > 0)
 function usageLine(u: { inputTokens: number; outputTokens: number; cacheHitTokens: number }): string {
   const pct = u.inputTokens ? (u.cacheHitTokens / u.inputTokens * 100).toFixed(1) + '%' : '0%'
   return `↑ ${fmtCompact(u.inputTokens)} ↓ ${fmtCompact(u.outputTokens)} ${pct}`
@@ -157,32 +154,24 @@ async function confirmDelete() {
     <div class="pr-body">
       <section class="sec">
         <h3 class="sec-title">上下文占用</h3>
-        <div class="ctx-usage-box">
-          <ContextRing :pct="ctxPct" :size="20" :stroke="2.6" class="ctx-panel-ring" />
-          <span v-if="ctxWindow" class="ctx-pct">{{ ctxPctText }}</span>
-          <span class="ctx-sub"><template v-if="ctxWindow">≈{{ fmtTok(store.ctxTokens) }} / {{ fmtTok(ctxWindow) }} Token</template><template v-else>≈{{ fmtTok(store.ctxTokens) }} Token · 未设上限</template></span>
-        </div>
+        <ContextUsageTip :tokens="store.ctxTokens" :window-tokens="ctxWindow" placement="bottom">
+          <div class="ctx-usage-box">
+            <ContextRing :pct="ctxPct" :threshold-pct="ctxThresholdPct" :size="20" :stroke="2.6" class="ctx-panel-ring" />
+            <span v-if="ctxWindow" class="ctx-pct">{{ ctxPctText }}</span>
+            <span class="ctx-sub"><template v-if="ctxWindow">≈{{ fmtTok(store.ctxTokens) }} / {{ fmtTok(ctxWindow) }} Token</template><template v-else>≈{{ fmtTok(store.ctxTokens) }} Token</template></span>
+          </div>
+        </ContextUsageTip>
       </section>
 
-      <section class="sec">
+      <section v-if="subagents.length" class="sec" data-testid="usage-section">
         <h3 class="sec-title">用量</h3>
         <div class="settings-group usage-group">
-          <template v-if="compactUsage">
-            <div v-if="subagents.length" class="sg-row compact usage-row total-usage-row"><span class="rlabel">总用量</span><span class="v mono usage-compact">{{ usageLine(totalUsage) }}</span></div>
-            <div class="sg-row compact usage-row"><span class="rlabel">本会话</span><span class="v mono usage-compact">{{ usageLine(sessionUsage) }}</span></div>
-            <div v-for="a in subagentsWithUsage" :key="a.id" class="sg-row compact usage-row">
-              <span class="rlabel usage-agent-name" :title="a.name">{{ a.name }}</span>
-              <span class="v mono usage-compact">{{ usageLine(a.usage!) }}</span>
-            </div>
-          </template>
-          <template v-else>
-            <div class="sg-row compact usage-row"><span class="rlabel">输入 Token</span><span class="v mono usage-compact">{{ fmtTok(sessionUsage.inputTokens) }}</span></div>
-            <div class="sg-row compact usage-row"><span class="rlabel">输出 Token</span><span class="v mono usage-compact">{{ fmtTok(sessionUsage.outputTokens) }}</span></div>
-            <div class="sg-row compact usage-row">
-              <span class="rlabel">缓存命中</span>
-              <span class="v mono usage-compact">{{ fmtTok(sessionUsage.cacheHitTokens) }}<span class="v-sub">（{{ cachePctText }}）</span></span>
-            </div>
-          </template>
+          <div class="sg-row compact usage-row total-usage-row"><span class="rlabel">总用量</span><span class="v mono usage-compact">{{ usageLine(totalUsage) }}</span></div>
+          <div class="sg-row compact usage-row"><span class="rlabel">本会话</span><span class="v mono usage-compact">{{ usageLine(sessionUsage) }}</span></div>
+          <div v-for="a in subagentsWithUsage" :key="a.id" class="sg-row compact usage-row">
+            <span class="rlabel usage-agent-name" :title="a.name">{{ a.name }}</span>
+            <span class="v mono usage-compact">{{ usageLine(a.usage!) }}</span>
+          </div>
         </div>
       </section>
 

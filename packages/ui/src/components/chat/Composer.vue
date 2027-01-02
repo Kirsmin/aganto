@@ -18,6 +18,7 @@ import { planToggleDisabled } from '../../planState'
 import { listModelOptions, resolveEffectiveModelSelection, resolveEffectiveThinkingLevel } from '../../modelOptions'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
+import ContextUsageTip from '../ui/ContextUsageTip.vue'
 import Spinner from '../ui/Spinner.vue'
 
 const emit = defineEmits<{ sent: []; openContext: [] }>()
@@ -622,10 +623,7 @@ const ctxWindow = computed(() => {
   return providerModels(prov).find(m => m.model === sel.model)?.contextWindow ?? prov.contextWindow ?? 0
 })
 const ctxWindowPct = computed(() => ctxWindow.value ? Math.min(100, store.ctxTokens / ctxWindow.value * 100) : 0)
-const ctxTitle = computed(() => {
-  const base = `≈${Math.round(store.ctxTokens)} Token`
-  return ctxWindow.value ? `${base} / ${Math.round(ctxWindow.value / 1000)}k（${ctxWindowPct.value.toFixed(1)}%）` : base
-})
+const ctxThresholdPct = computed(() => (ctxWindow.value > 0 && store.ctxBudgetTokens > 0) ? Math.min(100, store.ctxBudgetTokens / ctxWindow.value * 100) : undefined)
 
 function closeArchExp() { openArchExp.value = false }
 async function exportArchived(fmt: SessionExportFormat) {
@@ -865,9 +863,11 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <button v-if="store.sessionId" class="ctx-btn" type="button" :title="ctxTitle" @click="store.modal = 'context'">
-            <ContextRing :pct="ctxWindowPct" />
-          </button>
+          <ContextUsageTip v-if="store.sessionId" :tokens="store.ctxTokens" :window-tokens="ctxWindow" placement="top">
+            <button class="ctx-btn" type="button" aria-label="上下文用量" @click="store.modal = 'context'">
+              <ContextRing :pct="ctxWindowPct" :threshold-pct="ctxThresholdPct" />
+            </button>
+          </ContextUsageTip>
 
           <div v-if="running" class="stop-wrap">
             <button class="stop" :class="{ 'is-armed': store.stopArmed }" type="button" :title="store.stopArmed ? '再次点击立即中断' : '停止（Esc）'" @click="doInterrupt('hard')">

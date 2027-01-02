@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { ringTone } from '../../contextMeter'
 
 const props = withDefaults(defineProps<{
   pct: number
   size?: number
   stroke?: number
   indeterminate?: boolean
-}>(), { size: 16, stroke: 2.5, indeterminate: false })
+  thresholdPct?: number | null
+}>(), { size: 16, stroke: 2.5, indeterminate: false, thresholdPct: null })
 
 const r = 7
 const circumference = computed(() => 2 * Math.PI * r)
@@ -16,7 +18,10 @@ const dashArray = computed(() => props.indeterminate
 const dashOffset = computed(() => props.indeterminate
   ? 0
   : circumference.value * (1 - Math.min(100, Math.max(0, props.pct || 0)) / 100))
-const fillColor = computed(() => props.pct >= 90 ? 'var(--color-danger)' : props.pct >= 75 ? 'var(--color-warning)' : 'var(--color-accent)')
+const fillColor = computed(() => {
+  const t = ringTone(props.pct, props.thresholdPct)
+  return t === 'danger' ? 'var(--color-danger)' : t === 'warn' ? 'var(--color-warning-stroke)' : 'var(--color-accent)'
+})
 </script>
 
 <template>
