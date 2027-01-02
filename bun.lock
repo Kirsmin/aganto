@@ -13,7 +13,7 @@
     },
     "packages/core": {
       "name": "@aganto/core",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "dependencies": {
         "@aganto/schema": "workspace:*",
         "zod": "^3.24.0",
@@ -21,7 +21,7 @@
     },
     "packages/host": {
       "name": "@aganto/host",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "dependencies": {
         "@aganto/core": "workspace:*",
         "@aganto/schema": "workspace:*",
@@ -35,14 +35,14 @@
     },
     "packages/schema": {
       "name": "@aganto/schema",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "dependencies": {
         "zod": "^3.24.0",
       },
     },
     "packages/store": {
       "name": "@aganto/store",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "dependencies": {
         "@aganto/core": "workspace:*",
         "@aganto/schema": "workspace:*",
@@ -52,7 +52,7 @@
     },
     "packages/tools": {
       "name": "@aganto/tools",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "dependencies": {
         "@aganto/schema": "workspace:*",
         "@vscode/ripgrep": "^1.15.9",
@@ -61,7 +61,7 @@
     },
     "packages/ui": {
       "name": "@aganto/ui",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "dependencies": {
         "@aganto/schema": "workspace:*",
         "vue": "^3.5.13",
