@@ -10,6 +10,7 @@ import { exportSessionById, type SessionExportFormat } from '../../sessionExport
 import { fmtBytes, blobImageSrc, PERMISSION_OPTIONS, MESSAGE_MODE_OPTIONS, THINKING_OPTIONS, permissionLabel } from '../../utils'
 import { slashQuery, matchCommands, slashEnterAction, slashCompletion, type SlashCommand } from '../../commands'
 import { inputPrefs, detectTouchMobile } from '../../inputPrefs'
+import { loadComposerCollapsed, saveComposerCollapsed, applyCollapseAction } from '../../composerCollapse'
 import { composerKeyAction } from '../../composerKeys'
 import { mentionTokenAt, insertMentionAt } from '../../mention'
 import { loadInputHistory, appendInputHistory, createHistoryBrowser } from '../../inputHistory'
@@ -18,6 +19,7 @@ import { planToggleDisabled } from '../../planState'
 import { listModelOptions, resolveEffectiveModelSelection, resolveEffectiveThinkingLevel } from '../../modelOptions'
 import Icon from '../Icon.vue'
 import ContextRing from '../ui/ContextRing.vue'
+import ContextUsageTip from '../ui/ContextUsageTip.vue'
 import Spinner from '../ui/Spinner.vue'
 
 const emit = defineEmits<{ sent: []; openContext: [] }>()
@@ -36,6 +38,38 @@ const awaitingApproval = computed(() => store.run?.status === 'waiting-approval'
 const running = computed(() => store.run?.status === 'running' || awaitingApproval.value)
 const isRetired = computed(() => !!store.session?.retiredAt)
 const isTouchMobile = ref(detectTouchMobile())
+const isNarrowMobile = ref(false)
+const mobileCollapsed = ref(loadComposerCollapsed())
+const collapsedView = computed(() => isNarrowMobile.value && mobileCollapsed.value && !isRetired.value)
+const collapsedPreview = computed(() => {
+  const d = draft.value.trim().replace(/\s+/g, ' ')
+  return d ? d.slice(0, 36) + (d.length > 36 ? '…' : '') : placeholder.value
+})
+
+function collapseMobileComposer() {
+  mobileCollapsed.value = applyCollapseAction(mobileCollapsed.value, 'collapse')
+  saveComposerCollapsed(mobileCollapsed.value)
+  closeMenus()
+  if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) document.activeElement.blur()
+}
+function expandMobileComposer() {
+  mobileCollapsed.value = applyCollapseAction(mobileCollapsed.value, 'expand')
+  saveComposerCollapsed(mobileCollapsed.value)
+  nextTick(() => { autosize(); phRef.value?.focus() })
+}
+
+let mobileMq: MediaQueryList | null = null
+function onMobileMqChange() { isNarrowMobile.value = mobileMq ? mobileMq.matches : false }
+onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMq = window.matchMedia('(max-width: 760px)')
+    isNarrowMobile.value = mobileMq.matches
+    mobileMq.addEventListener('change', onMobileMqChange)
+  } else if (typeof window !== 'undefined') {
+    isNarrowMobile.value = window.innerWidth <= 760
+  }
+})
+onUnmounted(() => { mobileMq?.removeEventListener('change', onMobileMqChange) })
 const sendButtonTitle = computed(() => {
   if (isTouchMobile.value) return '发送'
   return inputPrefs.value.sendKey === 'enter' ? '发送（Enter）' : '发送（Shift/Ctrl+Enter）'
@@ -622,10 +656,7 @@ const ctxWindow = computed(() => {
   return providerModels(prov).find(m => m.model === sel.model)?.contextWindow ?? prov.contextWindow ?? 0
 })
 const ctxWindowPct = computed(() => ctxWindow.value ? Math.min(100, store.ctxTokens / ctxWindow.value * 100) : 0)
-const ctxTitle = computed(() => {
-  const base = `≈${Math.round(store.ctxTokens)} Token`
-  return ctxWindow.value ? `${base} / ${Math.round(ctxWindow.value / 1000)}k（${ctxWindowPct.value.toFixed(1)}%）` : base
-})
+const ctxThresholdPct = computed(() => (ctxWindow.value > 0 && store.ctxBudgetTokens > 0) ? Math.min(100, store.ctxBudgetTokens / ctxWindow.value * 100) : undefined)
 
 function closeArchExp() { openArchExp.value = false }
 async function exportArchived(fmt: SessionExportFormat) {
@@ -665,12 +696,22 @@ onUnmounted(() => {
     v-else
     ref="composerEl"
     class="composer"
-    :class="{ 'drag-over': dragActive }"
+    :class="{ 'drag-over': dragActive && !collapsedView, 'is-collapsed': collapsedView }"
     @click.stop
     @dragover="onDragOver"
     @dragleave="onDragLeave"
     @drop.prevent="onDrop"
   >
+    <button
+      v-if="collapsedView" type="button" class="composer-collapsed-bar"
+      data-testid="composer-collapsed-bar" :aria-expanded="false" @click="expandMobileComposer"
+    >
+      <Icon name="message" size="sm" class="ccb-ic" />
+      <span class="ccb-text">{{ collapsedPreview }}</span>
+      <span class="ccb-expand">展开<Icon name="chevron-up" size="xs" /></span>
+    </button>
+
+    <div v-show="!collapsedView" class="composer-expanded">
     <div v-if="dragActive" class="drop-hint" aria-hidden="true">松开鼠标添加附件</div>
     <div class="composer-context-bar">
       <div class="pop-pos profile-wrap">
@@ -699,6 +740,12 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
+      <button
+        v-if="isNarrowMobile" class="icon-btn composer-collapse-btn" type="button"
+        data-testid="composer-collapse-btn" aria-label="收起输入框" title="收起输入框" @click.stop="collapseMobileComposer"
+      >
+        <Icon name="chevron-down" size="sm" />
+      </button>
     </div>
     <div class="composer-card" :class="{ 'has-media': attachments.length }">
       <!-- 斜杠补全菜单（Kimi §8.3） -->
@@ -865,9 +912,11 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <button v-if="store.sessionId" class="ctx-btn" type="button" :title="ctxTitle" @click="store.modal = 'context'">
-            <ContextRing :pct="ctxWindowPct" />
-          </button>
+          <ContextUsageTip v-if="store.sessionId" :tokens="store.ctxTokens" :window-tokens="ctxWindow" placement="top">
+            <button class="ctx-btn" type="button" aria-label="上下文用量" @click="store.modal = 'context'">
+              <ContextRing :pct="ctxWindowPct" :threshold-pct="ctxThresholdPct" />
+            </button>
+          </ContextUsageTip>
 
           <div v-if="running" class="stop-wrap">
             <button class="stop" :class="{ 'is-armed': store.stopArmed }" type="button" :title="store.stopArmed ? '再次点击立即中断' : '停止（Esc）'" @click="doInterrupt('hard')">
@@ -899,13 +948,25 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
-
+    </div>
   </div>
 </template>
 
 <style scoped>
 .composer { position: relative; width: 100%; }
 .composer.drag-over { background: transparent; }
+.composer-collapse-btn { margin-left: auto; flex: none; color: var(--color-text-muted); }
+.composer-collapsed-bar {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  height: 38px; padding: 0 12px; cursor: pointer;
+  border: var(--p-hairline) solid var(--color-composer-line); border-radius: var(--radius-lg);
+  background: var(--color-composer-bg); color: var(--color-text-muted);
+  box-shadow: var(--shadow-input); font-family: var(--font-ui);
+}
+.composer-collapsed-bar:hover { border-color: var(--color-composer-focus-line); }
+.ccb-ic { flex: none; color: var(--color-text-faint); }
+.ccb-text { flex: 1; min-width: 0; text-align: left; font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ccb-expand { flex: none; display: inline-flex; align-items: center; gap: 2px; font-size: var(--text-xs); color: var(--color-accent); }
 
 .composer-context-bar {
   position: relative; z-index: 4; display: flex; align-items: center; gap: 6px;

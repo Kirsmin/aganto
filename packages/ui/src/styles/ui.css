@@ -29,6 +29,10 @@
 .btn.danger:not(:disabled):hover, .btn.sec.danger:not(:disabled):hover { background: var(--color-danger-soft); }
 .btn.pri.danger { background: var(--color-danger); color: #ffffff; }
 .btn.pri.danger:not(:disabled):hover { background: color-mix(in srgb, var(--color-danger) 90%, #000000); }
+.btn.pri.warn { background: #e6a100; color: #1f1f1f; }
+.btn.pri.warn:not(:disabled):hover { background: #d29100; }
+html[data-color-scheme="dark"] .btn.pri.warn { background: #d29922; color: #1b1b1b; }
+html[data-color-scheme="dark"] .btn.pri.warn:not(:disabled):hover { background: #c28b1b; }
 .btn.danger.armed { background: var(--color-danger); color: #ffffff; }
 .btn-cap {
   display: inline-flex; align-items: center; justify-content: center;

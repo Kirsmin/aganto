@@ -6,9 +6,15 @@ import Icon from '../Icon.vue'
 import BlockList from './BlockList.vue'
 import LiveDelta from './LiveDelta.vue'
 import { copyTextSafe } from '../../clipboard'
+import { turnErrorInfo, turnHasProgress } from '../../errorCard'
+import type { ErrorAction } from '@aganto/schema'
+import ErrorCard from './ErrorCard.vue'
 
-const props = withDefaults(defineProps<{ turn: AssistantTurn; reveal?: boolean }>(), { reveal: false })
-const emit = defineEmits<{ fork: [seq: number]; retry: []; undo: [runId: string] }>()
+const props = withDefaults(defineProps<{ turn: AssistantTurn; reveal?: boolean; continued?: boolean; busy?: boolean }>(), { reveal: false, continued: false, busy: false })
+const emit = defineEmits<{ fork: [seq: number]; 'error-action': [action: ErrorAction]; undo: [runId: string] }>()
+
+const errorInfo = computed(() => turnErrorInfo(props.turn))
+const hasProgress = computed(() => turnHasProgress(props.turn))
 
 const open = ref(false)
 watch(() => props.reveal, (v) => { if (v) open.value = true })
@@ -73,15 +79,10 @@ const showUsage = computed(() => props.turn.usage.inputTokens > 0 || props.turn.
     <!-- 正在流式输出的增量（独立子组件节流，避免整棵回合树随 token 重渲染） -->
     <LiveDelta v-if="turn.live" variant="turn" />
 
-    <!-- 失败卡（kimi turn-failed：soft 底 + bd 描边 + raised chip + 重试按钮） -->
-    <div v-if="turn.error && !turn.live" class="turn-failed" role="alert">
-      <span class="tf-chip" aria-hidden="true"><Icon name="alert-triangle" size="sm" /></span>
-      <div class="tf-main">
-        <span class="tf-title">任务出错</span>
-        <span class="tf-sub">{{ turn.error }}</span>
-      </div>
-      <button class="btn outline sm" type="button" @click="emit('retry')">重试</button>
-    </div>
+    <ErrorCard
+      v-if="errorInfo && !turn.live" :info="errorInfo" :had-progress="hasProgress"
+      :superseded="continued" :busy="busy" @action="(a) => emit('error-action', a)"
+    />
 
     <!-- 手动中断标记（kimi compact-divider-interrupted） -->
     <div v-if="turn.interrupted && !turn.live" class="compact-divider interrupted" role="separator">
@@ -135,22 +136,6 @@ const showUsage = computed(() => props.turn.usage.inputTokens > 0 || props.turn.
 .tf-body.open { grid-template-rows: minmax(0, 1fr); }
 .tf-body-inner { min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding-top: 0; }
 .turn-fold.open:not(.streaming) .tf-body-inner { padding-top: var(--space-3); }
-
-.turn-failed {
-  display: flex; align-items: center; gap: var(--space-3);
-  margin-top: var(--space-3); padding: var(--space-3);
-  border: var(--p-hairline) solid var(--color-danger-bd); border-radius: var(--radius-lg);
-  background: var(--color-danger-soft); box-shadow: var(--shadow-xs);
-  animation: card-in var(--duration-slow) var(--ease-out);
-}
-.tf-chip {
-  width: 24px; height: 24px; border-radius: var(--radius-md); flex: none;
-  background: var(--color-surface-raised); box-shadow: var(--shadow-xs); color: var(--color-danger);
-  display: inline-flex; align-items: center; justify-content: center;
-}
-.tf-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.tf-title { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--color-text); line-height: var(--leading-normal); }
-.tf-sub { font-size: var(--text-xs); color: var(--color-text-muted); line-height: var(--leading-normal); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .interrupted { margin-top: var(--space-3); }
 

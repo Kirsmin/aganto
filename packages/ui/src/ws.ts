@@ -1,4 +1,5 @@
 import { store, pushEvents, applyDelta, clearDelta, toast, applyAgentUsageEvents } from './store'
+import { tokenMeter } from './statusBar'
 
 // 会改变上下文占用的事件（工具结果也计入：长工具阶段上下文持续增长，不能只等 llm.response）
 const CTX_AFFECTING = new Set([
@@ -95,8 +96,9 @@ export function applyRunEvents(evs: any[]) {
       : { runId: ev.runId ?? null, status: 'idle' as const }
     if (sid) store.sessionRuns[sid] = next
     if (isCur) {
+      if (ev.t === 'run.started' && store.run?.runId !== next.runId) tokenMeter.reset()
       store.run = next
-      if (ev.t === 'run.finished') { clearDelta(); store.llmRetry = null; store.planModeLocked = false }
+      if (ev.t === 'run.finished') { clearDelta(); tokenMeter.reset(); store.llmRetry = null; store.planModeLocked = false }
     }
     changed = true
   }
@@ -173,13 +175,16 @@ export function handleWsMessage(msg: any) {  switch (msg?.type) {
         if (msg.status === 'idle') window.dispatchEvent(new Event('aganto:sessions-changed'))
         break
       }
+      const prevRunId = store.run?.runId
       store.run = { runId: msg.runId ?? null, status: msg.status }
+      if (msg.status === 'running' && prevRunId !== (msg.runId ?? null)) tokenMeter.reset()
       if (typeof msg.planModeLocked === 'boolean') store.planModeLocked = msg.planModeLocked
       else if (msg.status === 'idle') store.planModeLocked = false
       if (msg.permission) store.permission = msg.permission
       if (typeof msg.permissionTemporary === 'boolean') store.permissionTemporary = msg.permissionTemporary
       if (msg.status === 'idle') {
         clearDelta()
+        tokenMeter.reset()
         store.llmRetry = null
         window.dispatchEvent(new Event('aganto:sessions-changed'))
       }

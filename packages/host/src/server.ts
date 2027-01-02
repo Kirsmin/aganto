@@ -13,6 +13,7 @@ import { renderContext, applyCtxEdits, applyCompactions, baseMessages, parseBlob
 import { Host, diffText } from './host.js'
 import { Auth, COOKIE_NAME } from './auth.js'
 import { probeProvider, fetchProviderModels } from './llm.js'
+import { computeContextBudget } from './runloop.js'
 import { browseDir, homeInfo, mkdirDir, suggestEntries, FsBrowseError, expandHome } from './fsbrowse.js'
 import { MAX_ATTACHMENTS, MAX_UPLOAD_BYTES, buildAttachment } from './attachments.js'
 import { createSessionJsonlStream, prepareExportEvent } from './session-export.js'
@@ -397,6 +398,25 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     } catch (e: any) { return c.json({ error: e.message }, 400) }
   })
 
+  app.post('/api/session/:id/continue', async (c) => {
+    const id = c.req.param('id')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    try { return c.json(host.continueSession(id)) }
+    catch (e: any) { return c.json({ error: e.message }, 400) }
+  })
+
+  app.post('/api/session/:id/sudo-insight', async (c) => {
+    const id = c.req.param('id')
+    if (!requireGrant(c, id)) return c.json({ error: '未授权' }, 403)
+    const body = await c.req.json().catch(() => ({} as any))
+    const approvalId = String(body?.approvalId || '')
+    if (!approvalId) return c.json({ error: '缺少 approvalId' }, 400)
+    if (host.approvalGate.kindOf(approvalId) !== 'sudo' || !host.approvalGate.hasWaiter(approvalId)) return c.json({ error: '该 sudo 授权已结束' }, 400)
+    const command = String(host.approvalGate.metaOf(approvalId)?.items?.[0]?.argv?.command ?? '')
+    host.requestSudoInsight(id, approvalId, { command, force: true })
+    return c.json({ ok: true })
+  })
+
   app.post('/api/interrupt', async (c) => {
     const body = InterruptRequest.parse(await c.req.json())
     if (!requireGrant(c, body.sessionId)) return c.json({ error: '未授权' }, 403)
@@ -600,10 +620,13 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const r = renderEventsFor(id, events)
     const provider = providerForContext(id)
     const calib = provider ? host.config.calibration(provider.id, provider.model) : 1
+    const tools = host.hostTools(id).map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.jsonSchema } }))
+    const budgetTokens = computeContextBudget(provider, tools) ?? 0
     return c.json({
       estimateTokens: Math.round(r.estimateTokens * calib),
       rawEstimateTokens: r.estimateTokens,
       contextWindow: provider?.contextWindow ?? 0,
+      budgetTokens,
       calibrated: calib,
     })
   })
@@ -762,6 +785,7 @@ export function buildApp(host: Host, opts: { uiDist: string; embedMap?: Record<s
     const rt = host.store.getSession(id)
     if (!rt) return c.json({ error: '未知 session' }, 404)
     if (rt.retiredAt) return c.json({ error: '会话已归档，请先恢复会话' }, 400)
+    if (host.runtime(id).activeRun) return c.json({ error: '会话正在运行中，请结束后再手动压缩上下文' }, 400)
     const j = await c.req.json().catch(() => ({} as any))
     const instructions = typeof j?.instructions === 'string' ? j.instructions : undefined
     try { return c.json(await host.compactSession(id, { trigger: 'manual', instructions })) }

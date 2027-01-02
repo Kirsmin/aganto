@@ -1,6 +1,6 @@
 import {
   normalizeTodoItems,
-  type Event, type PlanItem, type PermissionMode, type Usage, type ToolResult, type ToolIntent, type QuestionItem, type TodoItem,
+  type Event, type PlanItem, type PermissionMode, type Usage, type ToolResult, type ToolIntent, type QuestionItem, type TodoItem, type ApprovalInsight,
 } from '@aganto/schema'
 
 export interface ToolCallView {
@@ -57,6 +57,7 @@ export interface PendingApproval {
   seq: number
   kind: 'tool' | 'sudo' | 'escalate'
   targetMode?: PermissionMode
+  insight?: ApprovalInsight
 }
 
 export interface InboxItem { messageId: string; from: string; text: string; seq: number }
@@ -185,6 +186,11 @@ export class Folder {
             if (pa) pa.items = e.payload.modifiedPlan
           }
           break
+        case 'approval.explained': {
+          const pa = p.pendingApprovals.find((a) => a.approvalId === e.payload.approvalId)
+          if (pa) pa.insight = e.payload.insight
+          break
+        }
         case 'permission.change': p.permission = e.payload.to; break
         case 'session.plan_mode': p.planMode = e.payload.enabled; break
         case 'plan.presented':

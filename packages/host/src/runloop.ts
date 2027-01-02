@@ -1,7 +1,7 @@
 // RunLoop：主循环（无步数上限）+ 环境上下文 + 注入排空。
 import * as os from 'node:os'
-import { newId, formatTodoList, type NewEvent, type UserAttachment, type WorkProfile, type ThinkingLevel, type TodoItem } from '@aganto/schema'
-import { renderContext, sanitizeToolCallId } from '@aganto/core'
+import { newId, formatTodoList, classifyError, type NewEvent, type UserAttachment, type WorkProfile, type ThinkingLevel, type TodoItem, type ErrorInfo } from '@aganto/schema'
+import { renderContext, lastPrimaryUserIndex, sanitizeToolCallId } from '@aganto/core'
 import { discoverSkills, formatSkillsIndex } from '@aganto/tools'
 import { buildRequestBody, inlineBlobImages, streamChat, normalizeMessageToolCallIds } from './llm.js'
 import { enrichAttachment } from './attachments.js'
@@ -19,6 +19,15 @@ export const SUBAGENT_PROMPT =
   '子代理特性：subagent 默认（run_in_background=false）会同步等待并直接返回子代理结果；后台模式（run_in_background=true）启动后立即返回，子代理完成后会自动以消息召回（唤醒）你并附上结果。若串行任务只是等待后台子代理的结果，不要调用 agent_output 反复轮询，直接结束本轮回答即可，完成后会自动唤醒你继续（也可趁此并行推进互不依赖的工作）。'
 
 export const TODO_REMINDER_INTERVAL = 8
+
+/** 上下文预算：contextWindow × 0.8 − 输出预留 − 工具 schema 粗估（未配置 contextWindow 则禁用自动裁剪） */
+export function computeContextBudget(provider: { contextWindow?: number; defaultMaxTokens?: number } | null | undefined, tools: unknown[]): number | undefined {
+  const cw = provider?.contextWindow
+  if (!cw || cw <= 0) return undefined
+  const outReserve = provider?.defaultMaxTokens ?? 4096
+  const toolTokens = Math.ceil(JSON.stringify(tools ?? []).length / 4)
+  return Math.max(4000, Math.floor(cw * 0.8) - outReserve - toolTokens)
+}
 
 export function buildTodoReminderText(todos: TodoItem[]): string {
   const total = todos.length
@@ -147,12 +156,12 @@ export class RunLoop {
   }
 
   // ---------- 主循环 ----------
-  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[] } = {}): string {
+  startRun(sessionId: string, text: string, opts: { source?: Injection['source']; causationId?: string; from?: string; providerIdOverride?: string; modelOverride?: string; thinkingOverride?: ThinkingLevel; attachments?: UserAttachment[]; contextRefs?: string[]; queueDeleteIds?: string[]; resume?: boolean } = {}): string {
     const host = this.host
     const rt = host.runtime(sessionId)
     if (rt.header.retiredAt || host.store.getSession(sessionId)?.retiredAt) throw new Error('会话已归档，请先恢复会话')
     if (rt.activeRun) throw new Error('session busy')
-    const attachments = this.prepareAttachments(opts.attachments)
+    const attachments = opts.resume ? undefined : this.prepareAttachments(opts.attachments)
     const runId = newId('run')
     const profile = host.profileFor(sessionId)
     const provider = host.resolveSessionProvider(sessionId, { providerIdOverride: opts.providerIdOverride, modelOverride: opts.modelOverride, thinkingOverride: opts.thinkingOverride })
@@ -167,32 +176,51 @@ export class RunLoop {
     rt.pinnedTools = host.buildToolList(sessionId)
     rt.lastEnv = this.buildEnvContext(rt, profile)
     rt.todoSteps = 0
-    void host.ensureSessionStartHook(sessionId, text)
+    if (!opts.resume) void host.ensureSessionStartHook(sessionId, text)
 
     const base = { projectId: rt.header.projectId, sessionId, runId }
     const source = opts.source ?? 'user'
-    host.commit([
-      {
+    const initEvents: NewEvent[] = []
+    if (!opts.resume) {
+      initEvents.push({
         t: 'user.msg', ...base, causationId: opts.causationId,
         payload: {
           text, source, from: opts.from,
           ...(attachments?.length ? { attachments } : {}),
           ...(opts.contextRefs?.length ? { contextRefs: opts.contextRefs.slice(0, 20) } : {}),
         },
-      },
-      { t: 'run.started', ...base, payload: { profileId: profile.id, model: provider?.model ?? '(未配置)', providerId: provider?.id ?? '' } },
-    ], [], { queueDelete: opts.queueDeleteIds })
-    // 第一次发送成功：为尚无标题的根会话自动生成标题（兜底即时生效，模型结果异步覆盖）
-    if (source === 'user') host.titleGen.maybeGenerate(sessionId, text, attachments, opts.providerIdOverride)
+      })
+    }
+    initEvents.push({
+      t: 'run.started', ...base,
+      payload: { profileId: profile.id, model: provider?.model ?? '(未配置)', providerId: provider?.id ?? '', ...(opts.resume ? { resume: true } : {}) },
+    })
+    host.commit(initEvents, [], { queueDelete: opts.queueDeleteIds })
+    if (source === 'user' && !opts.resume) host.titleGen.maybeGenerate(sessionId, text, attachments, opts.providerIdOverride)
     host.broadcastRun(sessionId, runId, 'running')
+
+    // 同 kind 的 text/reasoning 增量在 24ms 窗口内合并推送，避免每 token 一条 WS 消息
+    let dKind: 'text' | 'reasoning' | null = null
+    let dParts: string[] = []
+    let dChars = 0
+    let dTimer: ReturnType<typeof setTimeout> | null = null
+    const flushDelta = () => {
+      if (dTimer) { clearTimeout(dTimer); dTimer = null }
+      if (!dKind || !dParts.length) { dKind = null; dChars = 0; return }
+      const text = dParts.join('')
+      const kind = dKind
+      dKind = null; dParts = []; dChars = 0
+      host.broadcast({ type: 'delta', sessionId, runId, kind, text })
+    }
 
     const loop = async () => {
       let stopReason: any = 'stop'
       let finalText = ''
       let errorText: string | undefined
+      let errorInfo: ErrorInfo | undefined
+      let resumeTailChecked = !opts.resume
       try {
         if (!provider) throw new Error('未配置 provider：请在设置页添加并选择')
-        // 不设步数上限；由用户中断 / soft 停止 / provider 错误终止
         while (true) {
           this.maybePushTodoReminder(sessionId, profile)
           this.drainInjections(sessionId, runId)
@@ -201,7 +229,7 @@ export class RunLoop {
           const thinking = provider.thinking !== 'off'
           const activeTools = host.hostTools(sessionId)
           const tools = activeTools.map((t) => ({ type: 'function' as const, function: { name: t.name, description: t.description, parameters: t.jsonSchema } }))
-          const budgetTokens = this.contextBudget(provider, tools)
+          const budgetTokens = computeContextBudget(provider, tools)
           const renderOpts = {
             systemPrompt: this.systemPromptFor(sessionId, profile),
             capability: { thinking, reasoningPassback: provider.reasoningPassback, supportsTools: provider.supportsTools, vision: provider.vision },
@@ -209,13 +237,24 @@ export class RunLoop {
             modelParams: { model: provider.model, thinking: provider.thinking },
           }
           const plain = renderContext(events, renderOpts)
+          if (!resumeTailChecked) {
+            resumeTailChecked = true
+            const last = plain.messages[plain.messages.length - 1]
+            if (!last || last.role === 'system') throw new Error('当前会话没有可继续的上下文')
+            if (last.role === 'assistant' && !(Array.isArray(last.tool_calls) && last.tool_calls.length)) {
+              host.commit([{
+                t: 'user.msg', ...base,
+                payload: { text: '上次模型输出因错误未能完成，请基于当前已有进度继续完成剩余工作，不要重复已完成的步骤。', source: 'system-reminder' },
+              }])
+              continue
+            }
+          }
           let rendered = plain
           if (budgetTokens && plain.estimateTokens > budgetTokens) {
-            // 1) 先确定性裁剪（renderContext 内置：保留 system + 最后用户消息，优先删旧工具/助手）
+            // 1) 先确定性裁剪（renderContext 内置：保留 system + 最后真实用户任务消息，优先删旧工具/助手）
             const trimmed = renderContext(events, { ...renderOpts, budgetTokens })
             // 2) 仍超阈值：用当前 provider（强制 thinking off、小预算）对旧消息生成摘要并 commit ctx.compact
-            let lastUserIdx = -1
-            for (let i = plain.anchored.length - 1; i >= 1; i--) if ((plain.anchored[i] as any).role === 'user') { lastUserIdx = i; break }
+            const lastUserIdx = lastPrimaryUserIndex(plain.anchored)
             const oldPrefix = lastUserIdx > 1 ? plain.anchored.slice(1, lastUserIdx) : []
             const onlySummary = oldPrefix.length > 0 && oldPrefix.every((m: any) => String(m.content ?? '').startsWith('[上下文摘要'))
             if (oldPrefix.length && !onlySummary) {
@@ -236,9 +275,7 @@ export class RunLoop {
             }
           }
           const body = buildRequestBody(provider, rendered.messages, tools.length ? tools : undefined, {}, true)
-          // 发送体：图片占位 → data URL（日志仍存占位，保持逐消息去重）
           const sendBody = inlineBlobImages(body, (ref) => host.store.blobGetBytes(ref))
-          // 存储瘦身：逐消息 CAS 去重（相同消息跨 step 共享 blob）
           const rawForLog = {
             ...body,
             ...(Array.isArray(body.messages) ? {
@@ -248,16 +285,33 @@ export class RunLoop {
               }),
             } : {}),
           }
+          flushDelta()
           host.commit([{ t: 'llm.request', ...base, payload: { ctxHash: rendered.ctxHash, model: provider.model, raw: rawForLog } }])
           const result = await streamChat(provider, sendBody, active.abort.signal, {
-            onDelta: (kind, textDelta, callId, meta) => host.broadcast({
-              type: 'delta', sessionId, runId, kind, text: textDelta,
-              ...(callId ? { callId } : {}),
-              ...(meta?.toolIndex !== undefined ? { toolIndex: meta.toolIndex } : {}),
-              ...(meta?.toolName !== undefined ? { toolName: meta.toolName } : {}),
-            }),
-            onRetry: (info) => host.broadcast({ type: 'llm-retry', sessionId, runId, ...info }),
+            onDelta: (kind, textDelta, callId, meta) => {
+              if ((kind === 'text' || kind === 'reasoning') && textDelta) {
+                if (dKind && dKind !== kind) flushDelta()
+                dKind = kind
+                dParts.push(textDelta)
+                dChars += textDelta.length
+                if (dParts.length >= 64 || dChars >= 4096) flushDelta()
+                else if (!dTimer) dTimer = setTimeout(() => { dTimer = null; flushDelta() }, 24)
+                return
+              }
+              flushDelta()
+              host.broadcast({
+                type: 'delta', sessionId, runId, kind, text: textDelta,
+                ...(callId ? { callId } : {}),
+                ...(meta?.toolIndex !== undefined ? { toolIndex: meta.toolIndex } : {}),
+                ...(meta?.toolName !== undefined ? { toolName: meta.toolName } : {}),
+              })
+            },
+            onRetry: (info: any) => {
+              flushDelta()
+              host.broadcast({ type: 'llm-retry', sessionId, runId, ...info })
+            },
           }, host.retryDelays)
+          flushDelta()
           host.config.calibrate(provider.id, rendered.estimateTokens, result.usage.inputTokens, provider.model)
           this.normalizeCallIds(sessionId, result.message)
           host.commit([{ t: 'llm.response', ...base, payload: { raw: result.message, usage: result.usage, stopReason: result.stopReason } }])
@@ -268,7 +322,8 @@ export class RunLoop {
             if (active.soft) { stopReason = 'interrupted'; break }
             stopReason = 'error'
             errorText = 'provider 终止生成（content_filter 或流错误）'
-            finalText = result.message.content
+            errorInfo = classifyError(errorText)
+            finalText = result.message.content ?? ''
             break
           }
           if (result.message.tool_calls?.length) {
@@ -277,7 +332,7 @@ export class RunLoop {
             if (active.soft) { stopReason = 'interrupted'; break }
             continue
           }
-          finalText = result.message.content
+          finalText = result.message.content ?? ''
           stopReason = result.stopReason === 'length' ? 'length' : 'stop'
           if (stopReason === 'length') errorText = '输出达到 max_tokens 上限被截断，可在设置中调大'
           break
@@ -288,23 +343,33 @@ export class RunLoop {
         } else {
           stopReason = 'error'
           errorText = String(err?.message ?? err)
+          errorInfo = classifyError({ status: err?.status, code: err?.code, message: errorText, retryAfterMs: err?.retryAfterMs })
         }
-        // 补合成 result：所有 started 未 finished 的 tool（会话已删除则跳过）
         if (!host.closed) {
           try { if (host.store.getSession(sessionId)) this.synthesizeUnfinished(sessionId, runId, 'aborted') } catch {}
         }
       } finally {
+        flushDelta()
         active.tempPermission = undefined
         rt.activeRun = null
         rt.pinnedTools = null
         if (active.stopIntent === 'shutdown') errorText = errorText ?? 'host shutdown'
         if (!host.closed) {
-          host.commit([{ t: 'run.finished', ...base, payload: { stopReason, finalText, error: errorText } }])
+          host.commit([{
+            t: 'run.finished', ...base,
+            payload: {
+              stopReason, finalText, error: errorText,
+              ...(stopReason === 'error' && errorText ? { errorInfo: errorInfo ?? classifyError(errorText) } : {}),
+            },
+          }])
           host.broadcastRun(sessionId, null, 'idle')
           try { host.onRunSettled(sessionId, runId, stopReason, finalText || errorText || '') } catch {}
           try { await host.runStopHooks(sessionId, { stopReason, finalText: finalText || '', error: errorText || '' }) } catch {}
-          // 队列推进：硬停（queueHold）或宿主停机时不自动推进
-          if (!rt.queueHold && active.stopIntent !== 'shutdown') {
+          if (stopReason === 'error') {
+            const hasQueued = host.store.queueList(rt.header.projectId).some((q) => q.sessionId === sessionId)
+            if (hasQueued || rt.injections.length) rt.queueHold = true
+          }
+          if (!rt.queueHold && active.stopIntent !== 'shutdown' && stopReason !== 'error') {
             setTimeout(() => { try { host.drainQueue(sessionId) } catch (e) { console.error('drainQueue failed', e) } }, 0)
           }
         }
@@ -331,15 +396,6 @@ export class RunLoop {
       if (more.length < 5000) break
     }
     return rt.contextCache
-  }
-
-  /** 上下文预算：contextWindow × 0.8 − 输出预留 − 工具 schema 粗估（未配置 contextWindow 则禁用自动裁剪） */
-  private contextBudget(provider: any, tools: any[]): number | undefined {
-    const cw = provider?.contextWindow
-    if (!cw || cw <= 0) return undefined
-    const outReserve = provider.defaultMaxTokens ?? 4096
-    const toolTokens = Math.ceil(JSON.stringify(tools ?? []).length / 4)
-    return Math.max(4000, Math.floor(cw * 0.8) - outReserve - toolTokens)
   }
 
   /** 入口规范化 tool_call id：字符集标准化（[a-zA-Z0-9_-] ≤64）且相对会话内全部历史调用/响应唯一，同步 responses_items */

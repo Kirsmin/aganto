@@ -1,6 +1,7 @@
 // 回合（turn）模型：对齐 kimi-code chatTurnRendering.ts 的分组、活动条带与回合折叠语义
 import { respText, respReasoning, sysText, translateGateReason, permissionLabel, oneLine, CTX_OP_LABELS } from './utils'
 import { argSummary, baseName, filePathOf, toolLabel, type ToolPair } from './toolsMeta'
+import type { ErrorInfo } from '@aganto/schema'
 
 export interface ThinkingBlockData { kind: 'thinking'; key: string; text: string; durationMs?: number }
 export interface TextBlockData { kind: 'text'; key: string; text: string; final?: boolean }
@@ -46,6 +47,8 @@ export interface AssistantTurn {
   visible: RenderBlock[]
   stopReason: string
   error: string
+  errorInfo?: ErrorInfo
+  sawResponse?: boolean
   interrupted: boolean
   live: boolean
   usage: TokenUsage
@@ -88,7 +91,7 @@ export function formatWorkDuration(ms: number | undefined | null): string {
 
 // ---------- 系统事件可见性（大幅降噪） ----------
 const HIDDEN_SYS = new Set([
-  'run.started', 'run.finished', 'plan.proposed', 'approval.requested',
+  'run.started', 'run.finished', 'plan.proposed', 'approval.requested', 'approval.explained', 'approval.reviewer_failed',
   'subagent/catalog', 'subagent/retired', 'subagent/descriptor', 'message.accepted', 'run.resume',
   'plan.presented', 'plan.decided', 'question.presented', 'question.decided',
 ])
@@ -362,6 +365,7 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
       }
       case 'llm.response': {
         const t = ensureTurn(ev)
+        t.sawResponse = true
         noteMsgSeq(ev)
         if (!t.model && ev.payload?.model) t.model = ev.payload.model
         const raw = ev.payload?.raw
@@ -425,6 +429,7 @@ export function buildTurns(evs: any[], running = false, opts: { ordinalBase?: nu
         state.cur.endedMs = ev.ts
         state.cur.stopReason = p.stopReason || 'stop'
         state.cur.error = p.error || ''
+        if (p.errorInfo) state.cur.errorInfo = p.errorInfo
         if (ev.seq) state.cur.lastSeq = Math.max(state.cur.lastSeq, ev.seq)
         const hasText = state.cur.blocks.some(b => b.kind === 'text' && b.text.trim())
         if (!hasText && p.finalText && String(p.finalText).trim()) {

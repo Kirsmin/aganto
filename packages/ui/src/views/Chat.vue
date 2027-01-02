@@ -5,9 +5,11 @@ import {
   todos, pendingApproval, planModeActive, pendingPlan, toast, clearDelta,
   draftCache, draftAttachmentsCache, livePaintTick,
 } from '../store'
-import { forkSeqBeforeUser, userMessageForTurn } from '../turnActions'
+import { forkSeqBeforeUser } from '../turnActions'
 import { api } from '../api'
-import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession, refreshAgents, refreshRunState } from '../actions'
+import { classifyError, type ErrorAction } from '@aganto/schema'
+import { errorCardPresentation } from '../errorCard'
+import { openSession, retireSession, restoreSession, deleteSession, refreshProjectUsage, refreshContextEstimate, loadOlderEvents, renameSession, refreshAgents, refreshRunState, openSettings } from '../actions'
 import { fmtBytes, blobImageSrc, sessionTitle, oneLine } from '../utils'
 import { resolveAgentStatus } from '../agentStatus'
 import { exportSessionById } from '../sessionExport'
@@ -292,18 +294,24 @@ async function undoLastRun() {
   } catch (e: any) { toast('撤销失败：' + e.message, true) }
 }
 
-// ---------- 重试（以失败回合自己的用户消息为界，而不是全 session 最后一条用户文本）----------
-async function retryTurn(turn: AssistantTurnType) {
-  if (!store.sessionId) return
-  const msg = userMessageForTurn(store.events, { runId: turn.runId, lastSeq: turn.lastSeq })
-  if (!msg || (!msg.text && !msg.attachments.length)) { toast('找不到该回合对应的用户消息', true); return }
+// ---------- 错误卡片恢复：继续/重试均走无损 resume 接口（不重发原 prompt，不覆盖上下文） ----------
+const errorBusy = ref(false)
+async function onTurnErrorAction(_turn: AssistantTurnType, action: ErrorAction) {
+  if (!store.sessionId || errorBusy.value) return
+  if (action === 'settings') { openSettings('providers'); return }
+  if (action === 'none') return
+  if (store.run?.status === 'running') { toast('当前已有任务正在运行', true); return }
+  const sid = store.sessionId
+  errorBusy.value = true
   try {
-    await api.run({
-      sessionId: store.sessionId, text: msg.text, mode: 'queue',
-      ...(msg.attachments.length ? { attachments: msg.attachments } : {}),
-    })
-    toast('已重新发送该回合的消息')
-  } catch (e: any) { toast('重发失败：' + e.message, true) }
+    if (action === 'compact') {
+      try { await api.compact(sid) }
+      catch (e: any) { toast('压缩上下文失败：' + (e?.message || e), true); return }
+    }
+    store.queueHold = false
+    await api.continueSession(sid)
+  } catch (e: any) { toast('继续失败：' + (e?.message || e), true) }
+  finally { errorBusy.value = false }
 }
 
 // ---------- dock 待办 / 子代理 / 后台任务面板 ----------
@@ -444,12 +452,18 @@ async function revealOlder() {
   } finally { topBusy = false }
 }
 
+let lastSetTop = -1
 function onScroll() {
   const el = scrollEl.value
   if (!el) return
   quotePop.show = false
-  userScrolled.value = el.scrollTop + el.clientHeight < el.scrollHeight - 120
+  const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+  if (fromBottom <= 32) userScrolled.value = false
+  else if (lastSetTop < 0 || Math.abs(el.scrollTop - lastSetTop) > 4) userScrolled.value = true
   if (el.scrollTop < 80) void revealOlder()
+}
+function onWheel(e: WheelEvent) {
+  if (e.deltaY < 0) { lastSetTop = -1; userScrolled.value = true }
 }
 
 let stickTimer: any = null
@@ -463,7 +477,7 @@ function applyStickToBottom() {
   stickTimer = null
   if (userScrolled.value) return
   const el = scrollEl.value
-  if (el) el.scrollTop = el.scrollHeight
+  if (el) { el.scrollTop = el.scrollHeight; lastSetTop = el.scrollTop }
 }
 function scheduleStickToBottom() {
   if (userScrolled.value || stickTimer !== null) return
@@ -477,9 +491,19 @@ function scrollToBottom() {
   userScrolled.value = false
   nextTick(() => {
     const el = scrollEl.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (el) { el.scrollTop = el.scrollHeight; lastSetTop = el.scrollTop }
   })
 }
+
+const contentWrapEl = ref<HTMLElement | null>(null)
+let resizeObserver: ResizeObserver | null = null
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined' && contentWrapEl.value) {
+    resizeObserver = new ResizeObserver(() => { if (!userScrolled.value) scheduleStickToBottom() })
+    resizeObserver.observe(contentWrapEl.value)
+  }
+})
+onUnmounted(() => { resizeObserver?.disconnect(); resizeObserver = null })
 
 watch([() => store.events.length, livePaintTick], () => {
   if (!userScrolled.value) scheduleStickToBottom()
@@ -524,7 +548,7 @@ watch(() => store.run?.status, (n, o) => {
     if (n === 'idle') {
       void loadJobs()
       const last = [...store.events].reverse().find((e: any) => e.t === 'run.finished')
-      if (last?.payload?.stopReason === 'error') notify('Aganto 任务出错', last.payload.error || '运行失败')
+      if (last?.payload?.stopReason === 'error') notify('Aganto 任务出错', errorCardPresentation(classifyError(last.payload.error || ''), { hadProgress: true }).title)
       else if (last?.payload?.finalText) notify('Aganto 任务完成', last.payload.finalText)
     }
   }
@@ -700,9 +724,9 @@ onUnmounted(() => {
         <button class="icon-btn xs find-close-btn" type="button" title="关闭查找（Esc）" @click="closeFind"><Icon name="close" size="sm" /></button>
       </div>
 
-      <div class="chat-body">
-        <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll" @click="onScrollAreaClick" @mouseup="onSelectMouseUp">
-          <div class="content-wrap">
+      <div class="chat-body" :class="{ 'wi-pinned': busy }">
+        <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll" @wheel.passive="onWheel" @click="onScrollAreaClick" @mouseup="onSelectMouseUp">
+          <div ref="contentWrapEl" class="content-wrap">
             <div v-if="hiddenRowCount > 0 || store.hasMore" class="top-sentinel">
               <button class="top-sentinel-btn" type="button" :disabled="store.loadingOlder" @click="revealOlder">
                 <Spinner v-if="store.loadingOlder" size="xs" />
@@ -710,7 +734,7 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <div v-for="item in visibleTimeline" :key="store.sessionId + ':' + item.key" class="tl-item-wrap" :data-item-key="item.key" :class="{ 'find-flash': flashKey === item.key }">
+            <div v-for="(item, idx) in visibleTimeline" :key="store.sessionId + ':' + item.key" class="tl-item-wrap" :data-item-key="item.key" :class="{ 'find-flash': flashKey === item.key }">
               <div v-if="item.kind === 'user'" class="u-turn">
                 <div class="u-bub">
                   <div v-if="item.attachments.length || item.contextRefs?.length" class="u-atts">
@@ -744,7 +768,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" :reveal="item.key === currentHitKey && findOpen" @fork="fork" @retry="retryTurn(item as AssistantTurnType)" @undo="undoRun" />
+              <AssistantTurn v-else-if="item.kind === 'assistant'" :turn="item as AssistantTurnType" :reveal="item.key === currentHitKey && findOpen" :continued="idx < visibleTimeline.length - 1" :busy="errorBusy" @fork="fork" @error-action="(act: ErrorAction) => onTurnErrorAction(item as AssistantTurnType, act)" @undo="undoRun" />
 
               <BlockList
                 v-else-if="item.kind === 'cue'"
@@ -761,9 +785,6 @@ onUnmounted(() => {
             <div v-if="running && !hasLiveTurn" class="a-msg-standalone">
               <LiveDelta variant="standalone" />
             </div>
-
-            <!-- 全窗口唯一一个「正在工作」指示器（回合内不再重复渲染） -->
-            <WorkingIndicator />
 
             <div v-if="store.queueHold && !running" class="q-stack">
               <div class="q-head q-hold">
@@ -815,6 +836,8 @@ onUnmounted(() => {
             <Icon name="arrow-down" size="sm" /><span>回到底部</span>
           </button>
         </Transition>
+
+        <WorkingIndicator />
       </div>
 
       <button
@@ -1101,6 +1124,7 @@ onUnmounted(() => {
 }
 .jp-enter-active, .jp-leave-active { transition: opacity var(--duration-base), transform var(--duration-base); }
 .jp-enter-from, .jp-leave-to { opacity: 0; transform: translateX(-50%) translateY(8px); }
+.chat-body.wi-pinned .jump-pill { bottom: 38px; }
 
 /* dock */
 .dock { flex: none; position: relative; padding: 0 var(--space-4) var(--space-3); background: transparent; }

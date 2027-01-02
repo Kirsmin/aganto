@@ -8,7 +8,7 @@ import type { Host } from './host.js'
 export const COMPACT_MAX_TOKENS = 2048
 export const COMPACT_TIMEOUT_MS = 60_000
 
-export function compactionPrompt(messages: any[], instructions?: string): string {
+export function compactionPrompt(messages: any[], instructions?: string, opts: { maxChars?: number } = {}): string {
   const lines: string[] = [
     '你负责压缩较早的对话历史，供后续继续任务使用。',
     '要求：用紧凑要点保留：1) 用户目标与明确约束；2) 关键决定与已确认事实；3) 涉及的文件完整路径及各自修改要点；4) 关键命令、测试/验证结果；5) 遇到的错误与原因/解法；6) 未完成事项与下一步。不要编造，不要复述客套话，只输出摘要正文（中文或与原文一致）。',
@@ -16,8 +16,13 @@ export function compactionPrompt(messages: any[], instructions?: string): string
     '',
     '对话历史：',
   ]
-  let budget = 120_000
-  for (const m of messages) {
+  // 优先保留靠近当前任务的最近历史：从后往前装入预算，超出的远古消息整体省略并注明条数
+  const maxChars = opts.maxChars ?? 120_000
+  let budget = maxChars
+  const chunks: string[] = []
+  let omitted = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
     const role = String(m?.role ?? '?')
     let body = ''
     if (typeof m?.content === 'string') body = m.content
@@ -27,11 +32,17 @@ export function compactionPrompt(messages: any[], instructions?: string): string
     }
     if (m?.tool_call_id) body = `(tool ${m.tool_call_id}) ${body}`
     const chunk = `\n[${role}] ${body}\n`
-    if (budget - chunk.length <= 0) { lines.push(`\n…[更早内容已截断 ${chunk.length} 字符]`); break }
-    lines.push(chunk)
+    if (chunks.length === 0 && chunk.length > budget) {
+      chunks.unshift(chunk.slice(0, Math.max(0, budget - 32)) + '\n…[单条内容过长已截尾]\n')
+      omitted = i
+      break
+    }
+    if (budget - chunk.length <= 0) { omitted = i + 1; break }
+    chunks.unshift(chunk)
     budget -= chunk.length
   }
-  return lines.join('')
+  const bodyLines = omitted > 0 ? [`\n…[更早 ${omitted} 条历史消息已省略以控制摘要长度]\n`, ...chunks] : chunks
+  return lines.join('') + bodyLines.join('')
 }
 
 export interface CompactSummaryResult { summary: string; usage: Usage }

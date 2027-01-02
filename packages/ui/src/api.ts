@@ -133,6 +133,10 @@ export const api = {
 
   compact: (sessionId: string, instructions?: string) =>
     req('POST', `/api/compact/${encodeURIComponent(sessionId)}`, instructions ? { instructions } : undefined),
+  continueSession: (sessionId: string) =>
+    req('POST', `/api/session/${encodeURIComponent(sessionId)}/continue`),
+  retrySudoInsight: (sessionId: string, approvalId: string) =>
+    req('POST', `/api/session/${encodeURIComponent(sessionId)}/sudo-insight`, { approvalId }),
   undoRun: (sessionId: string, runId?: string) => req('POST', '/api/checkpoint/undo', { sessionId, ...(runId ? { runId } : {}) }),
   ctxEdit: (body: any) => req('POST', '/api/ctxedit', body),
   ctxEditMany: (sessionId: string, ops: any[]) => req('POST', '/api/ctxedit', { sessionId, ops }),

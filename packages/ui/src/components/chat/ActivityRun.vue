@@ -5,9 +5,10 @@ import ThinkingBlock from './ThinkingBlock.vue'
 import ToolLine from './ToolLine.vue'
 import { summarizeRun, type ActivityItem } from '../../turns'
 
-const props = withDefaults(defineProps<{ items: ActivityItem[]; live?: boolean }>(), { live: false })
+const props = withDefaults(defineProps<{ items: ActivityItem[]; live?: boolean; turnLive?: boolean }>(), { live: false, turnLive: undefined })
 
 const open = ref(props.live)
+const userToggled = ref(false)
 const everOpen = ref(props.live)
 const settledSpanMs = ref<number | undefined>(undefined)
 const nowMs = ref(Date.now())
@@ -38,11 +39,10 @@ function stopTimer() {
 
 watch(() => props.live, (now, prev) => {
   if (now) {
-    open.value = true
+    if (!userToggled.value) open.value = true
     everOpen.value = true
     startTimer()
   } else if (prev) {
-    open.value = false
     stopTimer()
     const a = firstTs(); const b = lastTs()
     if (a && b && b >= a) settledSpanMs.value = b - a
@@ -65,6 +65,7 @@ const fragments = computed(() => summarizeRun(props.items, { live: props.live, d
 const plainTitle = computed(() => fragments.value.map(f => f.text).join(''))
 
 function toggle() {
+  userToggled.value = true
   open.value = !open.value
   if (open.value) everOpen.value = true
 }
@@ -87,7 +88,7 @@ function fragCls(tone: string) {
     <div v-if="everOpen" class="ar-body" :class="{ open }" :inert="!open">
       <div class="ar-body-inner">
         <template v-for="(it, i) in items" :key="it.key">
-          <ThinkingBlock v-if="it.kind === 'thinking'" :text="it.text" :streaming="live && i === items.length - 1" :duration-ms="it.durationMs" />
+          <ThinkingBlock v-if="it.kind === 'thinking'" :text="it.text" :streaming="(turnLive ?? live) && i === items.length - 1" :duration-ms="it.durationMs" />
           <ToolLine v-else :tool="it.tool" />
         </template>
       </div>

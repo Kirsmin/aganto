@@ -35,7 +35,7 @@ function isLiveRun(b: RenderBlock, i: number): boolean {
         <Markdown :text="b.text" />
       </div>
       <ToolLine v-else-if="b.kind === 'tool'" :tool="b.tool" />
-      <ActivityRun v-else-if="b.kind === 'activity-run'" :items="b.items" :live="isLiveRun(b, i)" />
+      <ActivityRun v-else-if="b.kind === 'activity-run'" :items="b.items" :live="isLiveRun(b, i)" :turn-live="live" />
 
       <div v-else-if="b.kind === 'notice'" class="cue-row">
         <button class="cue-head" type="button" @click="cueOpen[b.key] = !cueOpen[b.key]">

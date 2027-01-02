@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { QuestionListSchema } from './tools.js'
 import { TodoItemSchema } from './todo.js'
 import { ThinkingLevel, PermissionMode } from './config.js'
+import { ErrorInfoSchema, ApprovalInsightSchema } from './errors.js'
 
 export const SCHEMA_VERSION = 1
 
@@ -85,8 +86,8 @@ const P = {
     attachments: z.array(UserAttachment).optional(),
     contextRefs: z.array(z.string()).optional(),
   }),
-  'run.started': z.object({ profileId: z.string(), model: z.string(), providerId: z.string() }),
-  'run.finished': z.object({ stopReason: StopReason, finalText: z.string().optional(), error: z.string().optional() }),
+  'run.started': z.object({ profileId: z.string(), model: z.string(), providerId: z.string(), resume: z.boolean().optional() }),
+  'run.finished': z.object({ stopReason: StopReason, finalText: z.string().optional(), error: z.string().optional(), errorInfo: ErrorInfoSchema.optional() }),
   'llm.request': z.object({ ctxHash: z.string(), model: z.string(), raw: z.any() }),
   'llm.response': z.object({ raw: z.any(), usage: Usage, stopReason: StopReason }),
   'ctx.edit': z.object({
@@ -137,6 +138,7 @@ const P = {
   }),
   'session.config': z.object({ profileId: z.string().optional(), cwd: z.string().optional() }),
   'approval.reviewer_failed': z.object({ approvalId: z.string(), error: z.string() }),
+  'approval.explained': z.object({ approvalId: z.string(), insight: ApprovalInsightSchema }),
   'permission.change': z.object({ from: PermissionMode, to: PermissionMode, by: z.literal('user') }),
   'tool.started': z.object({
     callId: z.string(), tool: z.string(), toolVersion: z.string(),

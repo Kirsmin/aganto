@@ -22,7 +22,7 @@ export { decodeTextBytes, materializeContent } from './text-codec.js'
 export { grepBackend, setRgPath, rgBinary } from './grep.js'
 export { bashResourceKeys } from './bash.js'
 export { analyzeBashReadOnly, type BashReadOnlyResult } from './bash-readonly.js'
-export { containsSudoCommand, verifySudoPassword, buildSudoWrapperArgv, resolveSudoBinary } from './sudo.js'
+export { containsSudoCommand, extractSudoCommands, verifySudoPassword, buildSudoWrapperArgv, resolveSudoBinary } from './sudo.js'
 export {
   buildBashSpawnPlan, buildSystemdBashArgv, probeSystemdRun, resetSystemdRunCache, stopSystemdUnit, newSystemdUnitName,
   type BashSpawnPlan, type BuildBashSpawnOpts, type SystemdBashArgvOpts, type SystemdRuntime,
