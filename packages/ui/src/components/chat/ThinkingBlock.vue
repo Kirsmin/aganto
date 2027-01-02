@@ -5,7 +5,10 @@ import { formatWorkDuration } from '../../turns'
 
 const props = withDefaults(defineProps<{ text: string; streaming?: boolean; durationMs?: number }>(), { streaming: false, durationMs: undefined })
 const open = ref(props.streaming)
+const userToggled = ref(false)
+function toggleOpen() { userToggled.value = true; open.value = !open.value }
 watch(() => props.streaming, (now, prev) => {
+  if (userToggled.value) return
   if (now && !prev) open.value = true
   if (prev && !now) open.value = false
 })
@@ -13,7 +16,7 @@ watch(() => props.streaming, (now, prev) => {
 
 <template>
   <div class="think" :class="{ open, streaming }">
-    <button class="think-head" type="button" :aria-expanded="open" @click="open = !open">
+    <button class="think-head" type="button" :aria-expanded="open" @click="toggleOpen">
       <span class="think-ic" aria-hidden="true"><Icon name="thinking" size="md" /></span>
       <span class="think-title">{{ streaming ? '思考中…' : '思考过程' }}</span>
       <span v-if="!streaming && durationMs && durationMs >= 1000" class="think-time">· {{ formatWorkDuration(durationMs) }}</span>

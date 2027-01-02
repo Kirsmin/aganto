@@ -452,12 +452,18 @@ async function revealOlder() {
   } finally { topBusy = false }
 }
 
+let lastSetTop = -1
 function onScroll() {
   const el = scrollEl.value
   if (!el) return
   quotePop.show = false
-  userScrolled.value = el.scrollTop + el.clientHeight < el.scrollHeight - 120
+  const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+  if (fromBottom <= 32) userScrolled.value = false
+  else if (lastSetTop < 0 || Math.abs(el.scrollTop - lastSetTop) > 4) userScrolled.value = true
   if (el.scrollTop < 80) void revealOlder()
+}
+function onWheel(e: WheelEvent) {
+  if (e.deltaY < 0) { lastSetTop = -1; userScrolled.value = true }
 }
 
 let stickTimer: any = null
@@ -471,7 +477,7 @@ function applyStickToBottom() {
   stickTimer = null
   if (userScrolled.value) return
   const el = scrollEl.value
-  if (el) el.scrollTop = el.scrollHeight
+  if (el) { el.scrollTop = el.scrollHeight; lastSetTop = el.scrollTop }
 }
 function scheduleStickToBottom() {
   if (userScrolled.value || stickTimer !== null) return
@@ -485,9 +491,19 @@ function scrollToBottom() {
   userScrolled.value = false
   nextTick(() => {
     const el = scrollEl.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (el) { el.scrollTop = el.scrollHeight; lastSetTop = el.scrollTop }
   })
 }
+
+const contentWrapEl = ref<HTMLElement | null>(null)
+let resizeObserver: ResizeObserver | null = null
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined' && contentWrapEl.value) {
+    resizeObserver = new ResizeObserver(() => { if (!userScrolled.value) scheduleStickToBottom() })
+    resizeObserver.observe(contentWrapEl.value)
+  }
+})
+onUnmounted(() => { resizeObserver?.disconnect(); resizeObserver = null })
 
 watch([() => store.events.length, livePaintTick], () => {
   if (!userScrolled.value) scheduleStickToBottom()
@@ -709,8 +725,8 @@ onUnmounted(() => {
       </div>
 
       <div class="chat-body" :class="{ 'wi-pinned': busy }">
-        <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll" @click="onScrollAreaClick" @mouseup="onSelectMouseUp">
-          <div class="content-wrap">
+        <div class="chat-scroll" ref="scrollEl" @scroll.passive="onScroll" @wheel.passive="onWheel" @click="onScrollAreaClick" @mouseup="onSelectMouseUp">
+          <div ref="contentWrapEl" class="content-wrap">
             <div v-if="hiddenRowCount > 0 || store.hasMore" class="top-sentinel">
               <button class="top-sentinel-btn" type="button" :disabled="store.loadingOlder" @click="revealOlder">
                 <Spinner v-if="store.loadingOlder" size="xs" />
